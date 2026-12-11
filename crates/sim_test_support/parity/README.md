@@ -47,8 +47,12 @@ checks have separate acceptance criteria.
 
 ## Anthropic private worker recovery
 
-Build the two test workers with
-`cargo build --locked -p sim_test_support --bin sim_plugin_worker_fixture --bin sim_test_worker_fixture`.
+Build the private plugin and native image test workers.
+
+```sh
+cargo build --locked -p sim_test_support \
+  --bin sim_plugin_worker_fixture --bin sim_native_image_worker_fixture
+```
 Set `SIM_PROVIDER_PROCESS_WORKER` and `SIM_PROVIDER_CONTROLLER_WORKER` to their
 absolute paths, respectively, and `SIM_PROVIDER_PROCESS_SCRATCH` to a new
 directory path in an isolated profile. Run the test with network access denied.
@@ -79,6 +83,20 @@ The test encodes the native image using the canonical Claude input adapter,
 then checks the upload, request, cost, retries, and materialized text against
 the scripted fixture. Production graph execution and release qualification
 have separate acceptance criteria.
+
+With a new scratch directory, run the native provider graph with a provider
+authority that denies the request.
+
+```sh
+cargo test --locked -p sim_plugin_host --features test-support \
+  --test provider_component_conformance \
+  anthropic_private_worker::native_provider_graph_reports_canonical_authority_denial \
+  -- --exact --ignored
+```
+
+The controller queues the graph through the real native image worker. The
+attempt reports the canonical capability denial, the actuator receives no
+request, and the output directory stays empty.
 
 ## SD15 model and sampler recovery in GPUI
 

@@ -169,8 +169,19 @@ impl WorkerCapabilityBridge {
         cancellation
             .check()
             .map_err(|_| WorkerPluginRuntimeError::InvocationFailed)?;
-        NativeProviderWorkerResponse::from_bytes(&response)
-            .map_err(|_| WorkerPluginRuntimeError::InvocationFailed)
+        match NativeProviderWorkerResponse::from_bytes(&response)
+            .map_err(|_| WorkerPluginRuntimeError::InvocationFailed)?
+        {
+            NativeProviderWorkerResponse::Failure(failure) => {
+                Err(PluginError::Invocation(map_wire_failure(
+                    failure,
+                    CapabilityKind::NetworkProvider,
+                    "native provider session",
+                ))
+                .into())
+            }
+            response => Ok(response),
+        }
     }
 
     #[allow(
@@ -603,16 +614,17 @@ impl NativeNode for WorkerNativeProviderNode {
                     .to_owned(),
                 maximum_response_bytes: sim_runtime::MAX_PLUGIN_SERVICE_RESPONSE_BYTES,
             };
-            match self.bridge.native_provider_control(
-                NativeProviderWorkerRequest::Begin(start),
-                &context.cancellation,
-            ) {
-                Ok(NativeProviderWorkerResponse::Begun) => {}
-                _ => {
-                    return Err(provider_node_failure(
-                        WorkerPluginRuntimeError::InvocationFailed,
-                    ));
-                }
+            let response = self
+                .bridge
+                .native_provider_control(
+                    NativeProviderWorkerRequest::Begin(start),
+                    &context.cancellation,
+                )
+                .map_err(provider_node_failure)?;
+            if !matches!(response, NativeProviderWorkerResponse::Begun) {
+                return Err(provider_node_failure(
+                    WorkerPluginRuntimeError::InvocationFailed,
+                ));
             }
             let invocation = (|| {
                 let provider_bridge = Arc::new(self.bridge.for_native_provider(session_id.clone()));
@@ -669,19 +681,19 @@ impl NativeNode for WorkerNativeProviderNode {
                     &component.plugin_identifier,
                     &context,
                 )?;
-                match self.bridge.native_provider_control(
+                let finish = match self.bridge.native_provider_control(
                     NativeProviderWorkerRequest::Finish {
                         session_id: session_id.clone(),
                     },
                     &context.cancellation,
                 ) {
-                    Ok(NativeProviderWorkerResponse::Finished) => {}
-                    _ => {
-                        rollback_native_provider_outputs(&context, &values)?;
-                        return Err(provider_node_failure(
-                            WorkerPluginRuntimeError::InvocationFailed,
-                        ));
-                    }
+                    Ok(NativeProviderWorkerResponse::Finished) => Ok(()),
+                    Ok(_) => Err(WorkerPluginRuntimeError::InvocationFailed),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = finish {
+                    rollback_native_provider_outputs(&context, &values)?;
+                    return Err(provider_node_failure(error));
                 }
                 Ok(NativeNodeOutcome::Values {
                     outputs: values,
@@ -1229,7 +1241,7 @@ mod tests {
         let bridge = WorkerCapabilityBridge::new(sender);
         let service = std::thread::spawn(move || {
             let mut previous_call_id = 0;
-            for expected in ["begin", "call", "resolve", "finish", "abort"] {
+            for expected in ["begin", "call", "resolve", "finish", "abort", "denied"] {
                 let request = receiver
                     .recv_blocking()
                     .expect("native provider bridge request is available");
@@ -1272,6 +1284,12 @@ mod tests {
                         assert_eq!(session_id, "provider-session");
                         NativeProviderWorkerResponse::Aborted
                     }
+                    ("denied", NativeProviderWorkerRequest::Begin(start)) => {
+                        assert_eq!(start.session_id, "provider-session");
+                        NativeProviderWorkerResponse::Failure(
+                            PluginServiceWireFailure::ProviderDenied,
+                        )
+                    }
                     _ => panic!("native provider session phase changed"),
                 };
                 request
@@ -1304,7 +1322,7 @@ mod tests {
             });
         assert_eq!(
             bridge
-                .native_provider_control(begin, &cancellation)
+                .native_provider_control(begin.clone(), &cancellation)
                 .expect("provider session begins"),
             NativeProviderWorkerResponse::Begun
         );
@@ -1354,7 +1372,17 @@ mod tests {
                 .expect("provider session abort is idempotently routable"),
             NativeProviderWorkerResponse::Aborted
         );
+        let denied = bridge.native_provider_control(begin, &cancellation);
         service.join().expect("provider bridge service joins");
+        assert!(matches!(
+            denied,
+            Err(WorkerPluginRuntimeError::Plugin(PluginError::Invocation(
+                InvocationError::CapabilityDenied {
+                    kind: CapabilityKind::NetworkProvider,
+                    ..
+                },
+            ))),
+        ));
     }
 
     #[test]

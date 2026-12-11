@@ -81,14 +81,33 @@ fn native_claude_image_crosses_the_private_worker_as_typed_input() -> Result<(),
     run_anthropic_private_worker(AnthropicScenario::NativeImage)
 }
 
+#[test]
+#[ignore = "requires the built private worker fixture and isolated scratch directory"]
+fn native_provider_graph_reports_canonical_authority_denial() -> Result<(), Box<dyn Error>> {
+    run_anthropic_private_worker(AnthropicScenario::GraphDenial)
+}
+
+struct DenyProviderInvocation;
+
+impl sim_runtime::NativeProviderInvocationAuthority for DenyProviderInvocation {
+    fn begin(
+        &self,
+        _scope: sim_runtime::NativeProviderInvocationScope,
+    ) -> Result<sim_runtime::PluginCapabilityInvocation, sim_runtime::PluginServiceError> {
+        Err(sim_runtime::PluginServiceError::ProviderPolicyDenied)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnthropicScenario {
     TextRecovery,
     NativeImage,
+    GraphDenial,
 }
 
 fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<dyn Error>> {
     let native_image = scenario == AnthropicScenario::NativeImage;
+    let graph_denial = scenario == AnthropicScenario::GraphDenial;
     smol::block_on(async {
         let (descriptor, fixture) = discover_fixtures()?
             .into_iter()
@@ -119,10 +138,10 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
             env::var_os("SIM_PROVIDER_PROCESS_WORKER")
                 .ok_or("SIM_PROVIDER_PROCESS_WORKER must point to sim_plugin_worker_fixture")?,
         );
-        let controller_worker = PathBuf::from(
-            env::var_os("SIM_PROVIDER_CONTROLLER_WORKER")
-                .ok_or("SIM_PROVIDER_CONTROLLER_WORKER must point to sim_test_worker_fixture")?,
-        );
+        let controller_worker =
+            PathBuf::from(env::var_os("SIM_PROVIDER_CONTROLLER_WORKER").ok_or(
+                "SIM_PROVIDER_CONTROLLER_WORKER must point to sim_native_image_worker_fixture",
+            )?);
         let scratch_dir = PathBuf::from(
             env::var_os("SIM_PROVIDER_PROCESS_SCRATCH")
                 .ok_or("SIM_PROVIDER_PROCESS_SCRATCH must point to an isolated test directory")?,
@@ -187,7 +206,7 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
             "anthropic-private-worker-fixture",
             2 * 1024 * 1024 * 1024,
         );
-        if !native_image {
+        if scenario == AnthropicScenario::TextRecovery {
             launch.arguments = vec![
                 "--exit-after-ms-once".to_owned(),
                 EXIT_DELAY.as_millis().to_string(),
@@ -233,15 +252,20 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
             .map_err(|error| format!("Anthropic component synchronization failed: {error}"))?;
         let plugin = host.installed_plugin(extension)?;
         let bundle = router.active_execution_registry_bundle()?;
-        let provider_authority = Arc::new(ComponentHostProviderInvocationAuthority::new(
-            host.clone(),
-            broker,
-            &profile,
-            receipt_issuer,
-            CALL_TIMEOUT,
-        )?);
+        let provider_authority: Arc<dyn sim_runtime::NativeProviderInvocationAuthority> =
+            if graph_denial {
+                Arc::new(DenyProviderInvocation)
+            } else {
+                Arc::new(ComponentHostProviderInvocationAuthority::new(
+                    host.clone(),
+                    broker,
+                    &profile,
+                    receipt_issuer,
+                    CALL_TIMEOUT,
+                )?)
+            };
         let mut contexts = Vec::new();
-        let crash_cases: &[bool] = if native_image {
+        let crash_cases: &[bool] = if native_image || graph_denial {
             &[false]
         } else {
             &[true, false]
@@ -282,7 +306,7 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
                     .into_parts();
             executor.attach_provider_worker_bridge(bridge)?;
             let prompt_id = PromptId(Uuid::new_v4());
-            let plan = provider_plan(&bundle, invocation, prompt_id)?;
+            let plan = provider_plan(&bundle, invocation, prompt_id, !graph_denial)?;
             let plan_digest = plan
                 .provider_execution
                 .as_ref()
@@ -331,6 +355,44 @@ fn run_anthropic_private_worker(scenario: AnthropicScenario) -> Result<(), Box<d
                 },
             )
             .await?;
+            if graph_denial {
+                let failure = smol::future::race(
+                    async {
+                        loop {
+                            let event = events.recv().await?;
+                            if event.attempt_id != attempt_id {
+                                continue;
+                            }
+                            match event.kind {
+                                AttemptEventKind::Failed { failure } => {
+                                    return Ok::<_, Box<dyn Error>>(failure);
+                                }
+                                AttemptEventKind::Succeeded => {
+                                    return Err("denied provider graph succeeded".into());
+                                }
+                                _ => {}
+                            }
+                        }
+                    },
+                    async {
+                        supervisor_test_delay(CALL_TIMEOUT).await;
+                        Err("timed out waiting for the denied provider graph".into())
+                    },
+                )
+                .await?;
+                controller
+                    .shutdown()
+                    .map_err(|error| format!("Anthropic controller shutdown failed: {error:?}"))?;
+                assert!(
+                    failure.message.contains(
+                        "NetworkProvider capability denied for `native provider session`"
+                    ),
+                    "{failure:?}"
+                );
+                assert!(route_receiver.try_recv().is_err());
+                assert_eq!(fs::read_dir(scratch_dir.join("output"))?.count(), 0);
+                return Ok(());
+            }
             let (context, handles) = node_context(prompt_id, attempt_id, &plan_digest)?;
             let node = manifest
                 .manifest
@@ -480,6 +542,7 @@ fn provider_plan(
     bundle: &NativeExecutionRegistryBundle,
     invocation: &InvocationFixture,
     prompt_id: PromptId,
+    delay_worker: bool,
 ) -> Result<sim_runtime::CompiledPlan, Box<dyn Error>> {
     let inputs = invocation
         .inputs
@@ -534,7 +597,11 @@ fn provider_plan(
         prompt_id: Some(prompt_id),
         client_id: None,
         number: None,
-        extra_data: BTreeMap::from([("zed_native_delay_millis".to_owned(), json!(25_000))]),
+        extra_data: if delay_worker {
+            BTreeMap::from([("zed_native_delay_millis".to_owned(), json!(25_000))])
+        } else {
+            BTreeMap::new()
+        },
         unknown: BTreeMap::new(),
     })?)
 }

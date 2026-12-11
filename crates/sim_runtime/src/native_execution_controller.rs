@@ -18356,11 +18356,7 @@ impl NativeControllerState {
             let attempt_id = active.attempt_id;
             let response = self
                 .handle_native_provider_capability_request(request)
-                .unwrap_or_else(|_| {
-                    NativeProviderWorkerResponse::Failure(
-                        PluginServiceWireFailure::InvocationFailed,
-                    )
-                })
+                .unwrap_or_else(NativeProviderWorkerResponse::Failure)
                 .to_bytes()
                 .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
             if let Err(error) = self
@@ -18871,60 +18867,44 @@ impl NativeControllerState {
     fn handle_native_provider_capability_request(
         &mut self,
         bytes: &[u8],
-    ) -> Result<NativeProviderWorkerResponse, NativeImageRuntimeError> {
-        let request = NativeProviderWorkerRequest::from_bytes(bytes)
-            .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
+    ) -> Result<NativeProviderWorkerResponse, PluginServiceWireFailure> {
+        let request = NativeProviderWorkerRequest::from_bytes(bytes)?;
         match request {
             NativeProviderWorkerRequest::Begin(start) => {
-                let active = self.active.as_ref().ok_or_else(|| {
-                    NativeImageRuntimeError::WorkerEvent(
-                        "provider session has no active attempt".to_owned(),
-                    )
-                })?;
+                let active = self
+                    .active
+                    .as_ref()
+                    .ok_or(PluginServiceWireFailure::InvalidRequest)?;
                 if start.compiled_plan_sha256 != active.compiled_plan_sha256
                     || !active.provider_node_ids.contains(&start.node_id)
                 {
-                    return Err(NativeImageRuntimeError::WorkerEvent(
-                        "provider session identity is stale or invalid".to_owned(),
-                    ));
+                    return Err(PluginServiceWireFailure::ProviderDenied);
                 }
                 let authority = self
                     .config
                     .provider_invocation_authority
                     .as_ref()
-                    .ok_or_else(|| {
-                        NativeImageRuntimeError::WorkerEvent(
-                            "provider invocation authority is unavailable".to_owned(),
-                        )
-                    })?;
-                self.provider_streams
-                    .begin_legacy(
-                        authority.as_ref(),
-                        NativeProviderInvocationScope {
-                            profile_id: active.profile_id,
-                            prompt_id: active.prompt_id,
-                            attempt_id: active.attempt_id,
-                            node_id: sim_types::NodeId(start.node_id.clone()),
-                            cancellation: active.cancellation.clone(),
-                            start,
-                        },
-                    )
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
+                    .ok_or(PluginServiceWireFailure::ServiceUnavailable)?;
+                self.provider_streams.begin_legacy(
+                    authority.as_ref(),
+                    NativeProviderInvocationScope {
+                        profile_id: active.profile_id,
+                        prompt_id: active.prompt_id,
+                        attempt_id: active.attempt_id,
+                        node_id: sim_types::NodeId(start.node_id.clone()),
+                        cancellation: active.cancellation.clone(),
+                        start,
+                    },
+                )?;
                 Ok(NativeProviderWorkerResponse::Begun)
             }
             NativeProviderWorkerRequest::Call {
                 session_id,
                 request,
             } => {
-                let request = PluginServiceWireRequest::from_bytes(&request)
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
-                let response = self
-                    .provider_streams
-                    .call_legacy(&session_id, request)
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
-                let response = response
-                    .to_bytes(MAX_PLUGIN_SERVICE_RESPONSE_BYTES)
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
+                let request = PluginServiceWireRequest::from_bytes(&request)?;
+                let response = self.provider_streams.call_legacy(&session_id, request)?;
+                let response = response.to_bytes(MAX_PLUGIN_SERVICE_RESPONSE_BYTES)?;
                 Ok(NativeProviderWorkerResponse::Call(response))
             }
             NativeProviderWorkerRequest::Resolve {
@@ -18932,17 +18912,14 @@ impl NativeControllerState {
                 receipt_set,
             } => {
                 let receipt_set = ProviderResultReceiptSet::from_bytes(&receipt_set)
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
+                    .map_err(|_| PluginServiceWireFailure::InvalidRequest)?;
                 let resolved = self
                     .provider_streams
-                    .resolve_legacy(&session_id, &receipt_set)
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
+                    .resolve_legacy(&session_id, &receipt_set)?;
                 Ok(NativeProviderWorkerResponse::Resolved(resolved))
             }
             NativeProviderWorkerRequest::Finish { session_id } => {
-                self.provider_streams
-                    .finish_legacy(&session_id)
-                    .map_err(|error| NativeImageRuntimeError::WorkerEvent(error.to_string()))?;
+                self.provider_streams.finish_legacy(&session_id)?;
                 Ok(NativeProviderWorkerResponse::Finished)
             }
             NativeProviderWorkerRequest::Abort { session_id } => {
