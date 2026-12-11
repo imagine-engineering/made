@@ -1086,6 +1086,7 @@ pub struct GddCanvasGradientGesture {
     pointer: GddCanvasPathPointer,
     target: Option<CanvasGradientTarget>,
     paint: Option<CanvasGradientPaint>,
+    stop_color_picker: Option<(Color, DVec2)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1122,6 +1123,42 @@ pub enum GddCanvasGradientCompletion {
     Unchanged,
     Edit(GddCanvasGradientEdit),
     SelectedStop(Box<GddCanvasGradientGesture>),
+    ColorStopPicker(GddCanvasGradientColorPicker),
+}
+
+pub struct GddCanvasGradientColorPicker {
+    gesture: Box<GddCanvasGradientGesture>,
+    color: Color,
+    position: DVec2,
+}
+
+impl GddCanvasGradientColorPicker {
+    pub fn color(&self) -> Color {
+        self.color
+    }
+
+    pub fn position(&self) -> DVec2 {
+        self.position
+    }
+
+    pub fn apply(mut self, color: Color) -> Result<Option<GddCanvasGradientEdit>, GddArchiveError> {
+        if self.color == color {
+            return Ok(None);
+        }
+        self.gesture
+            .dispatch(GradientToolMessage::StartTransactionForColorStop)?;
+        self.gesture
+            .dispatch(GradientToolMessage::UpdateStopColor { color })?;
+        if !self
+            .gesture
+            .dispatch(GradientToolMessage::CommitTransactionForColorStop)?
+        {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+        self.gesture
+            .dispatch(GradientToolMessage::CloseStopColorPicker)?;
+        self.gesture.into_edit()
+    }
 }
 
 enum CanvasGradientPaint {
@@ -1246,6 +1283,16 @@ impl GddCanvasGradientGesture {
                     );
                     self.target = Some(target);
                 }
+                Message::Frontend(FrontendMessage::UpdateGradientStopColorPickerPosition {
+                    color,
+                    position,
+                }) => {
+                    let position = DVec2::new(position.0, position.1);
+                    if !position.is_finite() {
+                        return Err(GddArchiveError::UnsupportedCanvasGradient);
+                    }
+                    self.stop_color_picker = Some((color.into(), position));
+                }
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::EndTransaction)) => {
                     committed = true;
                 }
@@ -1313,10 +1360,23 @@ impl GddCanvasGradientGesture {
     pub fn finish(
         mut self,
         pointer: GddCanvasPathPointer,
+        double_click: bool,
     ) -> Result<GddCanvasGradientCompletion, GddArchiveError> {
         self.advance(pointer)?;
         if !self.dispatch(GradientToolMessage::PointerUp)? {
             return Ok(GddCanvasGradientCompletion::Unchanged);
+        }
+        if double_click && self.target.is_none() {
+            self.dispatch(GradientToolMessage::DoubleClick)?;
+            if let Some((color, position)) = self.stop_color_picker.take() {
+                return Ok(GddCanvasGradientCompletion::ColorStopPicker(
+                    GddCanvasGradientColorPicker {
+                        gesture: Box::new(self),
+                        color,
+                        position,
+                    },
+                ));
+            }
         }
         if self.target.is_none() && self.can_delete_selected_stop() {
             return Ok(GddCanvasGradientCompletion::SelectedStop(Box::new(self)));
@@ -12050,6 +12110,7 @@ impl InspectedGddV1 {
             pointer,
             target: None,
             paint: None,
+            stop_color_picker: None,
         }))
     }
 

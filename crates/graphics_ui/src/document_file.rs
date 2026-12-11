@@ -1355,6 +1355,7 @@ struct SavedSceneCanvas {
     gradient_layer: Option<StorageNodeId>,
     gradient_drag: Option<SavedCanvasGradientDrag>,
     gradient_stop_selection: Option<SavedCanvasGradientStopSelection>,
+    gradient_stop_form: Option<SavedCanvasGradientStopColorForm>,
     fill_press: Option<crate::tools::CanvasFillPress>,
     fill_colors_form: Option<SavedFillColorsForm>,
     fill_hover: Option<SavedSceneFillOverlay>,
@@ -1558,6 +1559,14 @@ struct SavedCanvasEyedropperPress {
     image: Arc<RenderImage>,
     pointer: Option<gpui::Point<gpui::Pixels>>,
     secondary: bool,
+}
+
+struct SavedCanvasGradientStopColorForm {
+    picker: graphics_core::formats::gdd::GddCanvasGradientColorPicker,
+    input: Entity<Editor>,
+    revision: Arc<()>,
+    pane: gpui::Bounds<gpui::Pixels>,
+    invalid_color: bool,
 }
 
 struct SavedCanvasGradientStopSelection {
@@ -2064,6 +2073,7 @@ impl SavedSceneCanvas {
         self.gradient_layer = None;
         self.gradient_drag = None;
         self.gradient_stop_selection = None;
+        self.gradient_stop_form = None;
         self.fill_press = None;
         self.fill_colors_form = None;
     }
@@ -3440,6 +3450,7 @@ impl GraphiteDocumentItem {
             gradient_layer: None,
             gradient_drag: None,
             gradient_stop_selection: None,
+            gradient_stop_form: None,
             fill_press: None,
             fill_colors_form: None,
             fill_hover: None,
@@ -3864,6 +3875,7 @@ impl GraphiteDocumentItem {
         canvas.target = target;
         canvas.gradient_drag = None;
         canvas.gradient_stop_selection = None;
+        canvas.gradient_stop_form = None;
         canvas.artboards.clear();
         canvas.brush_targets.clear();
         canvas.snapping_document = None;
@@ -4110,6 +4122,7 @@ impl GraphiteDocumentItem {
         canvas.eyedropper_press = None;
         canvas.gradient_drag = None;
         canvas.gradient_stop_selection = None;
+        canvas.gradient_stop_form = None;
         canvas.pan = Some(SavedScenePan {
             start: event.position,
             original_camera: navigation,
@@ -6741,6 +6754,7 @@ impl GraphiteDocumentItem {
     ) -> bool {
         let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
             canvas.gradient_armed
+                && canvas.gradient_stop_form.is_none()
                 && Arc::ptr_eq(instance, &canvas.instance)
                 && pane.contains(&event.position)
                 && canvas.target == SavedSceneTarget::measure(pane.size, window.scale_factor())
@@ -6767,6 +6781,7 @@ impl GraphiteDocumentItem {
             };
             canvas.gradient_drag = None;
             canvas.gradient_stop_selection = None;
+            canvas.gradient_stop_form = None;
             self.copy_feedback = None;
             match gesture {
                 Ok(Some(gesture)) => {
@@ -6822,6 +6837,7 @@ impl GraphiteDocumentItem {
         if let Err(error) = drag.gesture.advance(pointer) {
             canvas.gradient_drag = None;
             canvas.gradient_stop_selection = None;
+            canvas.gradient_stop_form = None;
             self.copy_feedback = Some((error.to_string().into(), Color::Error));
         } else {
             let handles = overlay_visibility
@@ -6880,7 +6896,7 @@ impl GraphiteDocumentItem {
             let revision = self.model.read(cx).revision.clone();
             use graphics_core::formats::gdd::GddCanvasGradientCompletion;
 
-            match drag.gesture.finish(pointer) {
+            match drag.gesture.finish(pointer, event.click_count == 2) {
                 Ok(GddCanvasGradientCompletion::Edit(edit)) => {
                     self.stage_scene_gradient_edit(archive, revision, edit, window, cx);
                 }
@@ -6893,6 +6909,25 @@ impl GraphiteDocumentItem {
                         });
                     }
                 }
+                Ok(GddCanvasGradientCompletion::ColorStopPicker(picker)) => {
+                    let text =
+                        graphite_core_types::color::SRGBA8::from(picker.color()).to_css_hex();
+                    let input = cx.new(|cx| {
+                        let mut input = Editor::single_line(window, cx);
+                        input.set_text(text, window, cx);
+                        input
+                    });
+                    input.focus_handle(cx).focus(window, cx);
+                    if let Some(canvas) = &mut self.scene_canvas {
+                        canvas.gradient_stop_form = Some(SavedCanvasGradientStopColorForm {
+                            picker,
+                            input,
+                            revision,
+                            pane,
+                            invalid_color: false,
+                        });
+                    }
+                }
                 Ok(GddCanvasGradientCompletion::Unchanged) => {}
                 Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
             }
@@ -6900,6 +6935,75 @@ impl GraphiteDocumentItem {
         cx.stop_propagation();
         cx.notify();
         true
+    }
+
+    fn apply_scene_gradient_stop_color(
+        &mut self,
+        input: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use graphite_core_types::misc::parse_css_color;
+
+        let Some((archive, _)) = self.scene_vector_document(cx) else {
+            return;
+        };
+        let archive = archive.clone();
+        let revision = self.model.read(cx).revision.clone();
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| canvas.gradient_armed)
+        else {
+            return;
+        };
+        let Some(form) = canvas
+            .gradient_stop_form
+            .as_mut()
+            .filter(|form| form.input.entity_id() == input)
+        else {
+            return;
+        };
+        if !Arc::ptr_eq(&form.revision, &revision) || canvas.pane_bounds.get() != Some(form.pane) {
+            canvas.gradient_stop_form = None;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(color) = parse_css_color(&form.input.read(cx).text(cx)) else {
+            form.invalid_color = true;
+            cx.notify();
+            return;
+        };
+        let Some(form) = canvas.gradient_stop_form.take() else {
+            return;
+        };
+        self.focus_handle.focus(window, cx);
+        match form.picker.apply(color) {
+            Ok(Some(edit)) => self.stage_scene_gradient_edit(archive, revision, edit, window, cx),
+            Ok(None) => {}
+            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        }
+        cx.notify();
+    }
+
+    fn close_scene_gradient_stop_color(
+        &mut self,
+        input: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
+            canvas
+                .gradient_stop_form
+                .as_ref()
+                .is_some_and(|form| form.input.entity_id() == input)
+        }) else {
+            return;
+        };
+        canvas.gradient_stop_form = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
 
     fn handle_scene_gradient_key(
@@ -6970,7 +7074,8 @@ impl GraphiteDocumentItem {
         if self.scene_canvas.as_mut().is_some_and(|canvas| {
             let drag = canvas.gradient_drag.take();
             let selection = canvas.gradient_stop_selection.take();
-            drag.is_some() || selection.is_some()
+            let form = canvas.gradient_stop_form.take();
+            drag.is_some() || selection.is_some() || form.is_some()
         }) {
             cx.notify();
             return true;
@@ -11892,6 +11997,73 @@ impl GraphiteDocumentItem {
         )
     }
 
+    fn render_scene_gradient_stop_color(
+        &self,
+        form: &SavedCanvasGradientStopColorForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let input = form.input.entity_id();
+        let width = 208.;
+        let position = form.picker.position();
+        let extent = logical_vector(gpui::point(form.pane.size.width, form.pane.size.height));
+        let left = (position.x + 10.).clamp(0., (extent.x - width).max(0.));
+        let top = (position.y + 10.).clamp(0., (extent.y - 94.).max(0.));
+        v_flex()
+            .id("graphite-gradient-stop-color")
+            .debug_selector(|| "GRAPHITE-GDD-GRADIENT-STOP-COLOR".into())
+            .occlude()
+            .absolute()
+            .left(px(left as f32))
+            .top(px(top as f32))
+            .w(px(width as f32))
+            .max_w_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().surface_background)
+            .child(Label::new("Stop Color").size(LabelSize::Small))
+            .child(
+                div()
+                    .id("graphite-gradient-stop-color-input")
+                    .aria_label("Gradient stop color")
+                    .debug_selector(|| "GRAPHITE-GDD-GRADIENT-STOP-COLOR-INPUT".into())
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+                    .rounded_md()
+                    .px_1()
+                    .on_key_down(cx.listener(
+                        move |item, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers != gpui::Modifiers::default() {
+                                return;
+                            }
+                            match event.keystroke.key.as_str() {
+                                "enter" => item.apply_scene_gradient_stop_color(input, window, cx),
+                                "escape" => item.close_scene_gradient_stop_color(input, window, cx),
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .child(form.input.clone()),
+            )
+            .child(
+                Button::new("graphite-apply-gradient-stop-color", "Apply").on_click(cx.listener(
+                    move |item, _, window, cx| {
+                        item.apply_scene_gradient_stop_color(input, window, cx);
+                    },
+                )),
+            )
+            .when(form.invalid_color, |view| {
+                view.child(
+                    div()
+                        .debug_selector(|| "GRAPHITE-GDD-GRADIENT-STOP-COLOR-ERROR".into())
+                        .child(Label::new("Enter a valid CSS color.").color(Color::Error)),
+                )
+            })
+    }
+
     fn render_scene_fill_colors(
         &self,
         form: &SavedFillColorsForm,
@@ -13514,6 +13686,9 @@ canvas.resize_armed = !canvas.resize_armed;
                             .trigger(|_, _, _| div().absolute()),
                     )
                     .when_some(eyedropper_preview, |pane, preview| pane.child(preview))
+                    .when_some(canvas.gradient_stop_form.as_ref(), |pane, form| {
+                        pane.child(self.render_scene_gradient_stop_color(form, cx))
+                    })
                     .when_some(canvas.text_draft.as_ref(), |pane, draft| {
                         pane.child(self.render_scene_text_draft(draft, cx))
                     })
@@ -51190,7 +51365,7 @@ pub(crate) mod tests {
     async fn at_gra_tool_006_2_workspace_draws_a_gradient_on_saved_vector_artwork(
         cx: &mut TestAppContext,
     ) {
-        check_workspace_draws_a_gradient_on_saved_vector(cx, false).await;
+        check_workspace_draws_a_gradient_on_saved_vector(cx, false, false).await;
     }
 
     #[gpui::test]
@@ -51198,12 +51373,21 @@ pub(crate) mod tests {
     async fn at_gra_tool_006_2_workspace_deletes_a_selected_saved_gradient_stop(
         cx: &mut TestAppContext,
     ) {
-        check_workspace_draws_a_gradient_on_saved_vector(cx, true).await;
+        check_workspace_draws_a_gradient_on_saved_vector(cx, true, false).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_006_2_workspace_edits_a_selected_saved_gradient_stop_color(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_a_gradient_on_saved_vector(cx, true, true).await;
     }
 
     async fn check_workspace_draws_a_gradient_on_saved_vector(
         cx: &mut TestAppContext,
-        delete_gradient_stop: bool,
+        edit_gradient_stop: bool,
+        edit_stop_color: bool,
     ) {
         use graphite_core_types::Color;
         use graphite_document_graph_storage::NodeMetadataSource;
@@ -51432,7 +51616,7 @@ pub(crate) mod tests {
                     .is_some()
             );
         });
-        if delete_gradient_stop {
+        if edit_gradient_stop {
             let guide = item.read_with(window, |item, _| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 let document = canvas.snapping_document.as_deref().expect("Canvas source");
@@ -51485,45 +51669,140 @@ pub(crate) mod tests {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision))
             });
             window.simulate_keystrokes("escape");
-            window.simulate_keystrokes("backspace");
-            window.run_until_parked();
-            assert_eq!(
-                current(window),
-                before_delete,
-                "Escape cancels the selected stop"
-            );
-            item.read_with(window, |item, cx| {
-                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision))
-            });
-            choose_stop(window, 0.75);
-            window.simulate_keystrokes("backspace");
-            window.run_until_parked();
-            paint(window);
-            let deleted = current(window);
-            let TaggedValue::GradientRamp(ramp) = &deleted.1 else {
-                panic!("saved gradient after stop deletion");
+            let edited = if edit_stop_color {
+                let click_stop_twice = |window: &mut gpui::VisualTestContext| {
+                    let position = point(guide.transform_point2(DVec2::new(0.75, 0.)));
+                    window.simulate_mouse_move(position, None, Default::default());
+                    window.update(|window, cx| {
+                        window.dispatch_event(
+                            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                position,
+                                button: gpui::MouseButton::Left,
+                                click_count: 2,
+                                modifiers: Default::default(),
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                                position,
+                                button: gpui::MouseButton::Left,
+                                click_count: 2,
+                                modifiers: Default::default(),
+                            }),
+                            cx,
+                        );
+                    });
+                    window.run_until_parked();
+                    paint(window);
+                    assert!(
+                        window
+                            .debug_bounds("GRAPHITE-GDD-GRADIENT-STOP-COLOR-INPUT")
+                            .is_some(),
+                        "double-click must open the selected gradient stop color"
+                    );
+                };
+                let type_color = |window: &mut gpui::VisualTestContext, color| {
+                    window.dispatch_action(editor::actions::SelectAll);
+                    window.simulate_input(color);
+                    window.simulate_keystrokes("enter");
+                    window.run_until_parked();
+                    paint(window);
+                };
+                click_stop_twice(window);
+                assert_eq!(current(window), before_delete);
+                type_color(window, "#xyz");
+                assert_eq!(current(window), before_delete);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                });
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-GRADIENT-STOP-COLOR-ERROR")
+                        .is_some()
+                );
+                window.simulate_keystrokes("escape");
+                paint(window);
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-GRADIENT-STOP-COLOR-INPUT")
+                        .is_none()
+                );
+                assert_eq!(current(window), before_delete);
+
+                click_stop_twice(window);
+                let edit = "#e84b52a0";
+                type_color(window, edit);
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-GRADIENT-STOP-COLOR-INPUT")
+                        .is_none()
+                );
+                let edited = current(window);
+                let TaggedValue::GradientRamp(edited_ramp) = &edited.1 else {
+                    panic!("saved gradient with recolored stop");
+                };
+                let mut expected = ramp.clone();
+                let color = graphite_core_types::misc::parse_css_color(edit).expect("test color");
+                *expected
+                    .stops
+                    .color
+                    .get_mut(2)
+                    .expect("selected third stop") = color;
+                assert_eq!(edited_ramp, &expected);
+                assert_eq!(
+                    (&edited.0, &edited.2, &edited.3, &edited.4),
+                    (
+                        &before_delete.0,
+                        &before_delete.2,
+                        &before_delete.3,
+                        &before_delete.4
+                    )
+                );
+                edited
+            } else {
+                window.simulate_keystrokes("backspace");
+                window.run_until_parked();
+                assert_eq!(
+                    current(window),
+                    before_delete,
+                    "Escape cancels the selected stop"
+                );
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision))
+                });
+                choose_stop(window, 0.75);
+                window.simulate_keystrokes("backspace");
+                window.run_until_parked();
+                paint(window);
+                let deleted = current(window);
+                let TaggedValue::GradientRamp(ramp) = &deleted.1 else {
+                    panic!("saved gradient after stop deletion");
+                };
+                assert_eq!(
+                    ramp.stops.color.len(),
+                    3,
+                    "Delete must remove the selected saved gradient stop"
+                );
+                let positions = graphite_std::vector_types::Gradient::from(ramp)
+                    .positions(ramp.gradient_cyclic);
+                for (actual, expected) in positions.into_iter().zip([0., 0.25, 1.]) {
+                    assert!((actual - expected).abs() < 1e-5);
+                }
+                assert_eq!(ramp.stops.color.first(), Some(&Color::BLACK));
+                assert_eq!(ramp.stops.color.last(), Some(&Color::WHITE));
+                assert_eq!(
+                    (&deleted.0, &deleted.2, &deleted.3, &deleted.4),
+                    (
+                        &before_delete.0,
+                        &before_delete.2,
+                        &before_delete.3,
+                        &before_delete.4
+                    )
+                );
+                deleted
             };
-            assert_eq!(
-                ramp.stops.color.len(),
-                3,
-                "Delete must remove the selected saved gradient stop"
-            );
-            let positions =
-                graphite_std::vector_types::Gradient::from(ramp).positions(ramp.gradient_cyclic);
-            for (actual, expected) in positions.into_iter().zip([0., 0.25, 1.]) {
-                assert!((actual - expected).abs() < 1e-5);
-            }
-            assert_eq!(ramp.stops.color.first(), Some(&Color::BLACK));
-            assert_eq!(ramp.stops.color.last(), Some(&Color::WHITE));
-            assert_eq!(
-                (&deleted.0, &deleted.2, &deleted.3, &deleted.4),
-                (
-                    &before_delete.0,
-                    &before_delete.2,
-                    &before_delete.3,
-                    &before_delete.4
-                )
-            );
             window.dispatch_action(editor::actions::Undo);
             window.run_until_parked();
             paint(window);
@@ -51531,11 +51810,11 @@ pub(crate) mod tests {
             window.dispatch_action(editor::actions::Redo);
             window.run_until_parked();
             paint(window);
-            assert_eq!(current(window), deleted);
+            assert_eq!(current(window), edited);
 
             click(window, "GRAPHITE-GDD-CANVAS-BACK");
             click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
-            let destination = PathBuf::from("/project/gradient-stop-deleted.gdd");
+            let destination = PathBuf::from("/project/gradient-stop-edited.gdd");
             window.simulate_new_path_selection(|_| Some(destination.clone()));
             window.run_until_parked();
             let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
@@ -51550,7 +51829,7 @@ pub(crate) mod tests {
                     &reopened,
                     output.snapping_document.as_deref().expect("reopened scene")
                 ),
-                deleted
+                edited
             );
             assert_eq!(
                 filesystem.load_bytes(&source).await.expect("original ZIP"),
