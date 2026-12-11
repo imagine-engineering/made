@@ -44881,7 +44881,35 @@ pub(crate) mod tests {
     async fn at_gra_path_012_2_native_workspace_connects_selected_points_by_position(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Connect).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Connect {
+                single_contour: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_012_2_workspace_connects_endpoints_of_one_open_contour(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Connect {
+                single_contour: true,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_013_2_workspace_collapses_two_selected_path_handles(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::CollapseHandles).await;
     }
 
     #[gpui::test]
@@ -44900,7 +44928,23 @@ pub(crate) mod tests {
     async fn at_gra_path_014_2_workspace_deletes_a_point_and_breaks_the_contour(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::DeleteAndBreak).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::DeleteAndBreak { use_handle: false },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_014_2_workspace_deletes_a_handle_owner_and_breaks_the_contour(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::DeleteAndBreak { use_handle: true },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -51105,10 +51149,15 @@ pub(crate) mod tests {
             multiple: bool,
         },
         Close(NativePathCloseSelection),
-        Connect,
+        Connect {
+            single_contour: bool,
+        },
         Delete,
         DeleteSegment,
-        DeleteAndBreak,
+        CollapseHandles,
+        DeleteAndBreak {
+            use_handle: bool,
+        },
     }
 
     async fn check_native_path_topology_edit(
@@ -51119,6 +51168,10 @@ pub(crate) mod tests {
             edit,
             NativePathTopologyTest::Pen
                 | NativePathTopologyTest::Close(NativePathCloseSelection::Handles)
+                | NativePathTopologyTest::Connect {
+                    single_contour: true
+                }
+                | NativePathTopologyTest::CollapseHandles
         );
         let SavedVectorFixture {
             original,
@@ -55203,7 +55256,7 @@ pub(crate) mod tests {
             );
             assert_eq!(initial.get_position(&moved), Some(anchor));
             moved
-        } else if matches!(edit, NativePathTopologyTest::Connect) {
+        } else if let NativePathTopologyTest::Connect { single_contour } = edit {
             let mut open_contours =
                 before
                     .build_stroke_path_iter()
@@ -55213,20 +55266,30 @@ pub(crate) mod tests {
                         }
                         Some([anchors.first()?.id, anchors.last()?.id])
                     });
-            let [start, _] = open_contours.next().expect("first open contour");
-            let [coincident, end] = open_contours.next().expect("unrelated contour");
-            let end_before_pan = anchor_position(window, end);
-            let pan_start = pane.center();
-            let pan_end = pan_start - gpui::point(px(0.), px(120.));
-            window.simulate_mouse_down(pan_start, gpui::MouseButton::Middle, Default::default());
-            window.simulate_mouse_move(pan_end, gpui::MouseButton::Middle, Default::default());
-            window.simulate_mouse_up(pan_end, gpui::MouseButton::Middle, Default::default());
-            window.run_until_parked();
-            paint(window);
-            assert!(
-                anchor_position(window, end)
-                    .abs_diff_eq(end_before_pan - DVec2::new(0., 120.), 1e-4)
-            );
+            let [start, contour_end] = open_contours.next().expect("first open contour");
+            let (end, coincident) = if single_contour {
+                assert!(open_contours.next().is_none());
+                (contour_end, None)
+            } else {
+                let [coincident, end] = open_contours.next().expect("unrelated contour");
+                let end_before_pan = anchor_position(window, end);
+                let pan_start = pane.center();
+                let pan_end = pan_start - gpui::point(px(0.), px(120.));
+                window.simulate_mouse_down(
+                    pan_start,
+                    gpui::MouseButton::Middle,
+                    Default::default(),
+                );
+                window.simulate_mouse_move(pan_end, gpui::MouseButton::Middle, Default::default());
+                window.simulate_mouse_up(pan_end, gpui::MouseButton::Middle, Default::default());
+                window.run_until_parked();
+                paint(window);
+                assert!(
+                    anchor_position(window, end)
+                        .abs_diff_eq(end_before_pan - DVec2::new(0., 120.), 1e-4)
+                );
+                (end, Some(coincident))
+            };
             let connect = "GRAPHITE-GDD-CANVAS-PATH-CONNECT";
             let shift_click = |window: &mut gpui::VisualTestContext, id| {
                 let position = anchor_position(window, id);
@@ -55242,15 +55305,19 @@ pub(crate) mod tests {
             };
             choose_point(window, start);
             assert!(window.debug_bounds(connect).is_none());
-            shift_click(window, coincident);
-            assert!(window.debug_bounds(connect).is_none());
-            assert_eq!(saved_vector(window), before);
-            item.read_with(window, |item, cx| {
-                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
-                assert!(!item.is_dirty(cx));
-            });
-
-            choose_point(window, start);
+            if let Some(coincident) = coincident {
+                shift_click(window, coincident);
+                assert!(window.debug_bounds(connect).is_none());
+                assert_eq!(saved_vector(window), before);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                });
+                window.simulate_keystrokes("alt-a");
+                window.run_until_parked();
+                paint(window);
+                choose_point(window, start);
+            }
             shift_click(window, end);
             item.read_with(window, |item, _| {
                 use graphite_std::vector::misc::ManipulatorPointId;
@@ -55294,7 +55361,7 @@ pub(crate) mod tests {
                     .build_stroke_path_iter()
                     .filter(|(_, closed)| !closed)
                     .count(),
-                1
+                usize::from(!single_contour)
             );
             assert_eq!(
                 connected
@@ -55303,7 +55370,74 @@ pub(crate) mod tests {
                     .count(),
                 1
             );
+            assert!(window.debug_bounds(connect).is_none());
             connected
+        } else if matches!(edit, NativePathTopologyTest::CollapseHandles) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let (segment, _, _) = first_segment(window);
+            click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+            click(window, "MENU_ITEM-All Handles");
+            let controls = [
+                ManipulatorPointId::PrimaryHandle(segment),
+                ManipulatorPointId::EndHandle(segment),
+            ];
+            for point in controls {
+                let position = item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("selected source Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("source controls")
+                        .into_iter()
+                        .find(|control| control.point == point)
+                        .expect("visible source control")
+                        .position
+                });
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert_eq!(tool.selected.len(), controls.len());
+                assert!(controls.iter().all(|point| tool.selected.contains(point)));
+            });
+            window.simulate_keystrokes("backspace");
+            window.run_until_parked();
+            paint(window);
+            let collapsed = saved_vector(window);
+            assert_eq!(collapsed.point_domain, before.point_domain);
+            assert_eq!(collapsed.segment_domain.ids(), before.segment_domain.ids());
+            assert_eq!(
+                collapsed.segment_domain.start_point(),
+                before.segment_domain.start_point()
+            );
+            assert_eq!(
+                collapsed.segment_domain.end_point(),
+                before.segment_domain.end_point()
+            );
+            for point in controls {
+                assert_ne!(
+                    point.get_position(&before),
+                    point.get_anchor_position(&before)
+                );
+                assert_eq!(
+                    point.get_position(&collapsed),
+                    point.get_anchor_position(&collapsed)
+                );
+            }
+            collapsed
         } else if matches!(edit, NativePathTopologyTest::DeleteSegment) {
             let (selected, endpoints) = select_segment(window);
             let terminal = endpoints
@@ -55345,7 +55479,7 @@ pub(crate) mod tests {
             deleted
         } else if matches!(
             edit,
-            NativePathTopologyTest::Delete | NativePathTopologyTest::DeleteAndBreak
+            NativePathTopologyTest::Delete | NativePathTopologyTest::DeleteAndBreak { .. }
         ) {
             let mut open_contours =
                 before
@@ -55357,7 +55491,7 @@ pub(crate) mod tests {
                         Some([anchors.first()?.id, anchors.last()?.id])
                     });
             let [first, last] = open_contours.next().expect("original open cubic");
-            let breaking = matches!(edit, NativePathTopologyTest::DeleteAndBreak);
+            let breaking = matches!(edit, NativePathTopologyTest::DeleteAndBreak { .. });
             let key = if breaking && cfg!(target_os = "macos") {
                 "cmd-backspace"
             } else if breaking {
@@ -55365,7 +55499,40 @@ pub(crate) mod tests {
             } else {
                 "backspace"
             };
-            choose_point(window, *joining);
+            if matches!(
+                edit,
+                NativePathTopologyTest::DeleteAndBreak { use_handle: true }
+            ) {
+                use graphite_std::vector::misc::ManipulatorPointId;
+
+                click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+                click(window, "MENU_ITEM-All Handles");
+                let (segment, _, _) = first_segment(window);
+                let point = ManipulatorPointId::EndHandle(segment);
+                assert_eq!(point.get_anchor(&before), Some(*joining));
+                let position = item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("selected source Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("source controls")
+                        .into_iter()
+                        .find(|control| control.point == point)
+                        .expect("visible source control")
+                        .position
+                });
+                pick(window, position);
+                item.read_with(window, |item, _| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path tool");
+                    assert_eq!(tool.selected, [point]);
+                });
+            } else {
+                choose_point(window, *joining);
+            }
             window.simulate_keystrokes(key);
             window.run_until_parked();
             paint(window);
