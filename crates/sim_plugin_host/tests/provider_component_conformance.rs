@@ -646,31 +646,33 @@ fn discovered_provider_v2_guests_are_host_validated_instantiated_and_invoked()
         !fixtures.is_empty(),
         "provider-v2 fixture discovery is empty"
     );
-    assert!(
-        fixtures.iter().any(|(_, fixture)| {
-            fixture.nodes.len() > 1
-                && fixture.bindings.len() > 1
-                && fixture
-                    .nodes
-                    .iter()
-                    .any(|node| node.ports.iter().any(|port| port.cardinality == "list"))
-                && fixture.invocations.iter().any(|invocation| {
-                    invocation.outputs.len() > 1
-                        && invocation
-                            .outputs
-                            .iter()
-                            .any(|output| matches!(output.value, ValueFixture::Tensor { .. }))
-                })
-                && !fixture.routes.is_empty()
-                && fixture.invocations.iter().any(|invocation| {
-                    invocation
-                        .inputs
+    if env::var_os(PROVIDER_FIXTURE_FILTER).is_none() {
+        assert!(
+            fixtures.iter().any(|(_, fixture)| {
+                fixture.nodes.len() > 1
+                    && fixture.bindings.len() > 1
+                    && fixture
+                        .nodes
                         .iter()
-                        .any(|input| !input.media.is_empty())
-                })
-        }),
-        "provider-v2 fixture discovery lacks a routed multi-node typed media fixture"
-    );
+                        .any(|node| node.ports.iter().any(|port| port.cardinality == "list"))
+                    && fixture.invocations.iter().any(|invocation| {
+                        invocation.outputs.len() > 1
+                            && invocation
+                                .outputs
+                                .iter()
+                                .any(|output| matches!(output.value, ValueFixture::Tensor { .. }))
+                    })
+                    && !fixture.routes.is_empty()
+                    && fixture.invocations.iter().any(|invocation| {
+                        invocation
+                            .inputs
+                            .iter()
+                            .any(|input| !input.media.is_empty())
+                    })
+            }),
+            "provider-v2 fixture discovery lacks a routed multi-node typed media fixture"
+        );
+    }
     for (path, fixture) in fixtures {
         validate_fixture(&fixture)
             .map_err(|error| format!("{} failed fixture validation: {error}", path.display()))?;
@@ -2453,10 +2455,12 @@ fn permission_policy(manifest: &PluginManifest) -> Result<PermissionPolicy, Box<
     )?)
 }
 
+const PROVIDER_FIXTURE_FILTER: &str = "SIM_PROVIDER_V2_FIXTURE_FILTER";
+
 fn discover_fixtures() -> Result<Vec<(PathBuf, ProviderFixture)>, Box<dyn Error>> {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = repository.join("crates/sim_test_support/fixtures/providers");
-    let provider_filter = env::var_os("SIM_PROVIDER_V2_FIXTURE_FILTER");
+    let provider_filter = env::var_os(PROVIDER_FIXTURE_FILTER);
     let mut fixture_paths = Vec::new();
     for provider in fs::read_dir(&root)? {
         let provider = provider?;
