@@ -3977,6 +3977,27 @@ impl GddCanvasDrawingGesture {
         self.edit()
     }
 
+    pub fn can_remove_previous_pen_handle(&self) -> bool {
+        matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
+            && self.source.is_none()
+            && !self.pen_pointer_held
+            && !self.aborted
+            && !self.inserted_points.is_empty()
+    }
+
+    pub fn remove_previous_pen_handle(
+        &mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        if !self.can_remove_previous_pen_handle() {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
+        self.dispatch(
+            ToolMessage::Pen(PenToolMessage::RemovePreviousHandle),
+            pointer,
+        )
+    }
+
     pub fn can_swap_pen_handle(&self) -> bool {
         self.pen_pointer_held
     }

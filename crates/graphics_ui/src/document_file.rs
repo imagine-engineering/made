@@ -9882,35 +9882,47 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn handle_scene_pen_tab(
+    fn handle_scene_pen_key(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if event.keystroke.key != "tab"
+        let key = event.keystroke.key.as_str();
+        if !matches!(key, "tab" | "delete" | "backspace")
             || event.keystroke.modifiers != gpui::Modifiers::default()
             || !self.focus_handle.is_focused(window)
         {
             return false;
         }
-        let Some(motion) = self.scene_canvas.as_ref()
-            .filter(|canvas| canvas.graph_overlay.is_none()
-                && Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision))
+        let swap_handle = key == "tab";
+        let Some(motion) = self
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| {
+                canvas.graph_overlay.is_none()
+                    && Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
+            })
             .and_then(|canvas| canvas.path_tool.as_ref())
             .and_then(|tool| tool.drag.as_ref())
-            .filter(|drag| matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.can_swap_pen_handle()))
+            .filter(|drag| match &drag.target {
+                CanvasPathTarget::Drawing(gesture) if swap_handle => gesture.can_swap_pen_handle(),
+                CanvasPathTarget::Drawing(gesture) => gesture.can_remove_previous_pen_handle(),
+                _ => false,
+            })
             .map(|drag| drag.motion)
         else {
             return false;
         };
-        event.is_held
-            || self.step_scene_click_drawing(
-                motion,
-                GddCanvasDrawingGesture::swap_pen_handle,
-                window,
-                cx,
-            )
+        if swap_handle && event.is_held {
+            return true;
+        }
+        let step = if swap_handle {
+            GddCanvasDrawingGesture::swap_pen_handle
+        } else {
+            GddCanvasDrawingGesture::remove_previous_pen_handle
+        };
+        self.step_scene_click_drawing(motion, step, window, cx)
     }
 
     fn swap_scene_path_handles(&mut self, cx: &mut Context<Self>) -> bool {
@@ -24332,7 +24344,7 @@ impl Render for GraphiteDocumentItem {
                 if item.delete_canvas_artboard(event, window, cx)
                     || item.nudge_scene_artboard(event, window, cx)
                     || item.handle_scene_gradient_key(event, window, cx)
-                    || item.handle_scene_pen_tab(event, window, cx)
+                    || item.handle_scene_pen_key(event, window, cx)
                     || item.update_scene_path_handle_key(&event.keystroke, true, window, cx)
                     || item.handle_scene_path_transform_key(event, window, cx)
                     || item.start_scene_artwork_transform(event, window, cx)
@@ -46349,6 +46361,20 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_removes_the_previous_pen_handle(cx: &mut TestAppContext) {
+        for key in ["backspace", "delete"] {
+            check_workspace_draws_and_saves_a_new_path(
+                cx,
+                GddCanvasDrawingTool::Pen,
+                None,
+                Some(PenDrawingInteraction::RemovePreviousHandle(key)),
+            )
+            .await;
+        }
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_draws_and_saves_a_freehand_path(cx: &mut TestAppContext) {
         check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None, None)
             .await;
@@ -46411,6 +46437,7 @@ pub(crate) mod tests {
         CancelSegment,
         EndWithEscape,
         EndWithRightClick,
+        RemovePreviousHandle(&'static str),
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
@@ -46509,7 +46536,11 @@ pub(crate) mod tests {
             pen_interaction == Some(PenDrawingInteraction::BreakCollinearity) || swap_pen_handle;
         let move_pen_anchor = pen_interaction == Some(PenDrawingInteraction::MoveAnchor);
         let cancel_pen_segment = pen_interaction == Some(PenDrawingInteraction::CancelSegment);
-        let samples = if move_pen_anchor || cancel_pen_segment {
+        let remove_previous_handle = match pen_interaction {
+            Some(PenDrawingInteraction::RemovePreviousHandle(key)) => Some(key),
+            _ => None,
+        };
+        let samples = if move_pen_anchor || cancel_pen_segment || remove_previous_handle.is_some() {
             vec![first, second]
         } else {
             vec![first, middle, second]
@@ -46538,7 +46569,40 @@ pub(crate) mod tests {
         };
         let draw = |window: &mut gpui::VisualTestContext| {
             if !freehand {
-                if move_pen_anchor {
+                if let Some(key) = remove_previous_handle {
+                    let first_handle = first + (second - first) / 3.;
+                    window.simulate_mouse_down(
+                        window_position(first),
+                        gpui::MouseButton::Left,
+                        Default::default(),
+                    );
+                    window.simulate_mouse_move(
+                        window_position(first_handle),
+                        Some(gpui::MouseButton::Left),
+                        Default::default(),
+                    );
+                    window.simulate_mouse_up(
+                        window_position(first_handle),
+                        gpui::MouseButton::Left,
+                        Default::default(),
+                    );
+                    window.simulate_keystrokes(key);
+                    paint(window);
+                    item.read_with(window, |item, cx| {
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        let current = Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                        let status = canvas
+                            .tool_status(current)
+                            .expect("Pen is still placing an anchor");
+                        assert!(
+                            status
+                                .hints
+                                .iter()
+                                .any(|hint| hint.contains("Add Sharp Point"))
+                        );
+                        assert!(!item.is_dirty(cx));
+                    });
+                } else if move_pen_anchor {
                     let pen_start = first - (second - first) / 4.;
                     let handle = pen_start + (second - first) / 3.;
                     let held_handle = handle + (second - first) / 20.;
@@ -47067,6 +47131,22 @@ pub(crate) mod tests {
                 assert!(
                     vector.colinear_manipulators.is_empty(),
                     "C must break the current Pen join before completing the path"
+                );
+            }
+            if remove_previous_handle.is_some() {
+                use graphite_std::vector_types::kurbo;
+
+                let mut segments = vector.segment_iter();
+                let (_, segment, _, _) = segments.next().expect("released Pen segment");
+                assert!(segments.next().is_none());
+                let removed = match segment {
+                    kurbo::PathSeg::Line(_) => true,
+                    kurbo::PathSeg::Quad(curve) => curve.p0.distance(curve.p1) < 1e-6,
+                    kurbo::PathSeg::Cubic(curve) => curve.p0.distance(curve.p1) < 1e-6,
+                };
+                assert!(
+                    removed,
+                    "Delete and Backspace must remove the previous Pen handle: {segment:?}"
                 );
             }
             if swap_pen_handle {
