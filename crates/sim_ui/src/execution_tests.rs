@@ -7767,7 +7767,11 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
     let bounds = window
         .debug_bounds("SIM-NATIVE-PREVIEW-IMAGE")
         .expect("saved output image rendered after terminal recovery");
-    assert!(bounds.size.width > px(0.0) && bounds.size.height > px(0.0));
+    assert!(
+        bounds.size.width > px(0.0) && bounds.size.width <= px(256.0),
+        "saved preview exceeded its viewport: {bounds:?}"
+    );
+    assert_eq!(bounds.size.height, px(256.0));
     view.update_in(window, |view, _, cx| {
         view.snapshot.status = ExecutionSnapshotStatus::Stale {
             source_revision: Some(1),
