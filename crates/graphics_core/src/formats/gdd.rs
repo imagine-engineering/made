@@ -1118,15 +1118,25 @@ enum CanvasGradientEditKind {
     WholeExpanse(Mutex<Box<NodeNetworkInterface>>),
 }
 
-struct CanvasGradientPaint {
-    gradient: Gradient,
-    form: GradientForm,
-    settings: GradientSettings,
-    transform: DAffine2,
+pub enum GddCanvasGradientCompletion {
+    Unchanged,
+    Edit(GddCanvasGradientEdit),
+    SelectedStop(Box<GddCanvasGradientGesture>),
+}
+
+enum CanvasGradientPaint {
+    Gradient {
+        gradient: Gradient,
+        form: GradientForm,
+        settings: GradientSettings,
+        transform: DAffine2,
+    },
+    Solid(Color),
 }
 
 impl GddCanvasGradientGesture {
     fn dispatch(&mut self, message: GradientToolMessage) -> Result<bool, GddArchiveError> {
+        let deleting_stop = matches!(message, GradientToolMessage::DeleteStop);
         let options = match &message {
             GradientToolMessage::UpdateOptions { options } => Some(options.clone()),
             _ => None,
@@ -1178,12 +1188,22 @@ impl GddCanvasGradientGesture {
                         transform,
                     );
                     self.target = Some(target);
-                    self.paint = Some(CanvasGradientPaint {
+                    self.paint = Some(CanvasGradientPaint::Gradient {
                         gradient,
                         form: gradient_form,
                         settings: gradient_settings,
                         transform,
                     });
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::FillColorSet {
+                        layer,
+                        color: Some(color),
+                    }),
+                )) if deleting_stop => {
+                    self.target =
+                        Some(self.accept_target(layer, CanvasGradientTargetKind::Geometry)?);
+                    self.paint = Some(CanvasGradientPaint::Solid(color));
                 }
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::GraphOperation(operation),
@@ -1227,6 +1247,11 @@ impl GddCanvasGradientGesture {
                     self.target = Some(target);
                 }
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::EndTransaction)) => {
+                    committed = true;
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::CommitTransaction,
+                )) if deleting_stop => {
                     committed = true;
                 }
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
@@ -1288,12 +1313,39 @@ impl GddCanvasGradientGesture {
     pub fn finish(
         mut self,
         pointer: GddCanvasPathPointer,
-    ) -> Result<Option<GddCanvasGradientEdit>, GddArchiveError> {
+    ) -> Result<GddCanvasGradientCompletion, GddArchiveError> {
         self.advance(pointer)?;
         if !self.dispatch(GradientToolMessage::PointerUp)? {
-            return Ok(None);
+            return Ok(GddCanvasGradientCompletion::Unchanged);
         }
-        self.into_edit()
+        if self.target.is_none() && self.can_delete_selected_stop() {
+            return Ok(GddCanvasGradientCompletion::SelectedStop(Box::new(self)));
+        }
+        Ok(self.into_edit()?.map_or(
+            GddCanvasGradientCompletion::Unchanged,
+            GddCanvasGradientCompletion::Edit,
+        ))
+    }
+
+    fn can_delete_selected_stop(&self) -> bool {
+        use graphite_editor::utility_traits::ToDiscriminant;
+
+        let delete =
+            Message::from(ToolMessage::Gradient(GradientToolMessage::DeleteStop)).to_discriminant();
+        self.tool
+            .actions()
+            .into_iter()
+            .flatten()
+            .any(|action| action == delete)
+    }
+
+    pub fn delete_selected_stop(
+        mut self,
+    ) -> Result<Option<GddCanvasGradientEdit>, GddArchiveError> {
+        if self.can_delete_selected_stop() && self.dispatch(GradientToolMessage::DeleteStop)? {
+            return self.into_edit();
+        }
+        Ok(None)
     }
 
     fn into_edit(self) -> Result<Option<GddCanvasGradientEdit>, GddArchiveError> {
@@ -17419,12 +17471,27 @@ impl InspectedGddV1 {
                     };
                     let fill = get_fill_id(layer, interface)
                         .ok_or(GddArchiveError::UnsupportedCanvasGradient)?;
-                    let CanvasGradientPaint {
-                        gradient,
-                        form,
-                        settings,
-                        transform,
-                    } = paint;
+                    let (gradient, form, settings, transform) = match paint {
+                        CanvasGradientPaint::Gradient {
+                            gradient,
+                            form,
+                            settings,
+                            transform,
+                        } => (gradient, form, settings, transform),
+                        CanvasGradientPaint::Solid(color) => {
+                            let mut responses = VecDeque::new();
+                            let mut context = ModifyInputsContext::new_with_layer(
+                                layer,
+                                interface,
+                                &mut responses,
+                            )
+                            .ok_or(GddArchiveError::UnsupportedCanvasGradient)?;
+                            context.fill_color_set(Some(color));
+                            return (get_fill_color(layer, interface) == Some(color))
+                                .then_some(())
+                                .ok_or(GddArchiveError::IncompleteGraphNodeEdit);
+                        }
+                    };
                     let expected = TaggedValue::GradientRamp(
                         GradientRamp::from(&gradient).with_settings(settings),
                     );
