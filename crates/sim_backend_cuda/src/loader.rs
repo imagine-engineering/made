@@ -37,7 +37,7 @@ use thiserror::Error;
 const MAXIMUM_LIBRARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CORE_PTX: &[u8] = include_bytes!("../kernels/core-v1.ptx");
 pub const CORE_PTX_SHA256: &str =
-    "b3f61b727de366a7cda5874ff0cad2f7e6dee1ad547bfabd5511e1bed0fafe33";
+    "c3ef0fa112a2e9e7cd863dad9c723974234e2967ddae7f9c12e9e39265cb0b44";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiscoverySource {

@@ -26,7 +26,7 @@
   "canonical_abi_manifest_sha256": "6bd8b7e8657a60a7e203c1c4bc2cea55f5b07781a2c9e9ba89ffad5b5dde0440",
   "kernel_manifest": "crates/sim_backend_cuda/kernels/manifest-v1.json",
   "kernel_manifest_state": "one precompiled deterministic f32 add PTX entry; runtime compilation is forbidden for core kernels",
-  "core_ptx_sha256": "b3f61b727de366a7cda5874ff0cad2f7e6dee1ad547bfabd5511e1bed0fafe33",
+  "core_ptx_sha256": "c3ef0fa112a2e9e7cd863dad9c723974234e2967ddae7f9c12e9e39265cb0b44",
   "unsafe_owner": "sim_backend_cuda::loader",
   "certificate_owner": "sim_runtime::NativeFfiRegistry",
   "binding_status_owner": "sim_types::NativeBackendBindingStatus",
