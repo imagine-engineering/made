@@ -20779,6 +20779,107 @@ impl InspectedGddV1 {
         Ok(copy)
     }
 
+    pub fn prepare_canvas_artboard_nudge(
+        &self,
+        source: &DocumentMessageHandler,
+        pick: &GddArtboardCanvasPick,
+        context: graphite_editor::messages::portfolio::document::overlays::utility_types::OverlayContext,
+        delta: DVec2,
+        tilt: f64,
+        mode: GddCanvasArtworkNudge,
+    ) -> Result<Option<GddArtboardGeometry>, GddArchiveError> {
+        use graphite_editor::messages::tool::tool_messages::artboard_tool::{
+            ArtboardTool, ArtboardToolMessage,
+        };
+
+        if !Arc::ptr_eq(&pick.snapshot, &self.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        if !delta.is_finite() || !tilt.is_finite() {
+            return Err(GddArchiveError::UnsupportedDocumentArtboard);
+        }
+        let mut document = detached_canvas_document(source)?;
+        let layer = pick.source_layer;
+        if !document
+            .network_interface
+            .is_artboard(&layer.to_node(), &[])
+        {
+            return Err(GddArchiveError::UnsupportedDocumentArtboard);
+        }
+        document.document_ptz.set_tilt(tilt);
+        document
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::UnsupportedDocumentArtboard)?
+            .set_selected_nodes(vec![layer.to_node()]);
+        let mut input = InputPreprocessorMessageHandler::default();
+        if let GddCanvasArtworkNudge::Resize { opposite_edge } = mode {
+            input.keyboard.set(Key::Alt as usize);
+            if opposite_edge {
+                input.keyboard.set(Key::Control as usize);
+            }
+        }
+        let viewport = context.viewport;
+        let mut tool = ArtboardTool::default();
+        let mut shape = ShapeState::default();
+        let mut dispatch = |message| {
+            dispatch_source_canvas_tool(
+                &mut tool,
+                &mut document,
+                &input,
+                &mut shape,
+                &viewport,
+                ToolMessage::Artboard(message),
+                DEFAULT_CANVAS_WORKING_COLORS,
+            )
+        };
+        dispatch(ArtboardToolMessage::UpdateSelectedArtboard)?;
+        dispatch(ArtboardToolMessage::Overlays { context })?;
+        let mut transaction = false;
+        let mut geometry = None;
+        for response in dispatch(ArtboardToolMessage::NudgeSelected {
+            delta_x: delta.x,
+            delta_y: delta.y,
+            resize: Key::Alt,
+            resize_opposite: Key::Control,
+        })? {
+            match response {
+                Message::Portfolio(PortfolioMessage::Document(DocumentMessage::AddTransaction))
+                    if !transaction =>
+                {
+                    transaction = true;
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::GraphOperation(GraphOperationMessage::ResizeArtboard {
+                        layer: changed,
+                        location,
+                        dimensions,
+                    }),
+                )) if changed == layer && transaction && geometry.is_none() => {
+                    let placement = GddArtboardGeometry {
+                        location,
+                        dimensions,
+                    };
+                    placement
+                        .normalized()
+                        .ok_or(GddArchiveError::UnsupportedDocumentArtboard)?;
+                    geometry = Some(placement);
+                }
+                Message::Portfolio(PortfolioMessage::Document(
+                    DocumentMessage::AddTransaction | DocumentMessage::GraphOperation(_),
+                )) => {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                _ => {}
+            }
+        }
+        match (transaction, geometry) {
+            (false, None) => Ok(None),
+            (true, Some(geometry)) => Ok(Some(geometry)),
+            _ => Err(GddArchiveError::IncompleteGraphNodeEdit),
+        }
+    }
+
     pub async fn resize_document_artboard_in_copy(
         &self,
         node: &GddGraphNode,

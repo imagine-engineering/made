@@ -5248,6 +5248,137 @@ impl GraphiteDocumentItem {
         );
     }
 
+    fn scene_keyboard_artboard<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<(
+        &'a SavedSceneCanvas,
+        &'a GraphiteDocumentProjectItem,
+        &'a GddArtboardCanvasPick,
+    )> {
+        let model = self.model.read(cx);
+        let canvas = self.scene_canvas.as_ref().filter(|canvas| {
+            (canvas.draw_armed || canvas.move_armed || canvas.resize_armed)
+                && canvas.pan.is_none()
+                && canvas.artboard_view.is_none()
+                && canvas.graph_overlay.is_none()
+                && Arc::ptr_eq(&canvas.revision, &model.revision)
+                && matches!(canvas.frame, SavedSceneFrame::Ready(_))
+        })?;
+        let (_, selected) = self.scene_overlay_artboard(canvas)?;
+        Some((canvas, model, selected))
+    }
+
+    fn delete_canvas_artboard(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.focus_handle.is_focused(window)
+            || event.keystroke.modifiers != gpui::Modifiers::default()
+            || !matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+            || self.copy_task.is_some()
+        {
+            return false;
+        }
+        let Some((_, model, selected)) = self.scene_keyboard_artboard(cx) else {
+            return false;
+        };
+        let Some((working, archive)) = model.working.as_ref().zip(model.gdd_contents()) else {
+            return false;
+        };
+        let Some((node, _)) = working.picked_artboard(selected) else {
+            return false;
+        };
+        let node = node.clone();
+        let archive = archive.clone();
+        let revision = model.revision.clone();
+        self.stage_working_snapshot(
+            revision,
+            async move {
+                archive
+                    .delete_root_layers_in_copy(&[node], ARCHIVE_BUDGET)
+                    .await
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn nudge_scene_artboard(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.focus_handle.is_focused(window) || self.copy_task.is_some() {
+            return false;
+        }
+        let mut modifiers = event.keystroke.modifiers;
+        let mode = if modifiers.alt {
+            let opposite_edge = modifiers.control;
+            modifiers.alt = false;
+            modifiers.control = false;
+            GddCanvasArtworkNudge::Resize { opposite_edge }
+        } else {
+            GddCanvasArtworkNudge::Translate
+        };
+        let Some(delta) = canvas_nudge_delta(&event.keystroke.key, modifiers) else {
+            return false;
+        };
+        let Some((canvas, model, pick)) = self.scene_keyboard_artboard(cx) else {
+            return false;
+        };
+        let Some((working, archive)) = model.working.as_ref().zip(model.gdd_contents()) else {
+            return false;
+        };
+        let Some((node, original)) = working.picked_artboard(pick) else {
+            return false;
+        };
+        let Some((target, navigation)) = canvas.target.zip(canvas.navigation) else {
+            return false;
+        };
+        let Some(document) = canvas.snapping_document.as_deref() else {
+            return false;
+        };
+        let Some(visibility) = canvas.overlay_visibility(model) else {
+            return false;
+        };
+        let result = source_overlay_context(target.logical_size(), target.scale, visibility)
+            .and_then(|context| {
+                archive
+                    .prepare_canvas_artboard_nudge(
+                        document,
+                        pick,
+                        context,
+                        delta,
+                        navigation.camera.tilt(),
+                        mode,
+                    )
+                    .map_err(Into::into)
+            });
+        match result {
+            Ok(Some(placement)) if placement != original => {
+                self.apply_graph_edit(
+                    GraphiteCopy::EditNode {
+                        node: Box::new(node.clone()),
+                        change: NodeCopyChange::ArtboardGeometry(placement),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+            }
+        }
+        true
+    }
+
     fn cancel_scene_artboard_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(canvas) = &mut self.scene_canvas
             && let Some(view) = canvas.take_artboard_view(Some(window), cx)
@@ -23786,7 +23917,9 @@ impl Render for GraphiteDocumentItem {
                 _ => "GraphiteGdd",
             })
             .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
-                if item.handle_scene_gradient_key(event, window, cx)
+                if item.delete_canvas_artboard(event, window, cx)
+                    || item.nudge_scene_artboard(event, window, cx)
+                    || item.handle_scene_gradient_key(event, window, cx)
                     || item.update_scene_path_handle_key(&event.keystroke, true, window, cx)
                     || item.handle_scene_path_transform_key(event, window, cx)
                     || item.start_scene_artwork_transform(event, window, cx)
@@ -61276,6 +61409,194 @@ pub(crate) mod tests {
         assert_eq!(
             filesystem.load_bytes(&source).await.expect("source ZIP"),
             original
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_008_2_workspace_deletes_only_the_selected_artboard(
+        cx: &mut TestAppContext,
+    ) {
+        check_saved_artboard_keyboard(cx, false).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_008_2_workspace_nudges_and_resizes_the_selected_artboard(
+        cx: &mut TestAppContext,
+    ) {
+        check_saved_artboard_keyboard(cx, true).await;
+    }
+
+    async fn check_saved_artboard_keyboard(cx: &mut TestAppContext, nudge: bool) {
+        let other = GddArtboardGeometry {
+            location: DVec2::new(460., 40.),
+            dimensions: DVec2::new(160., 100.),
+        };
+        let SavedVectorFixture {
+            original, origin, ..
+        } = saved_vector_fixture(None, Some(other)).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/artboard-keyboard-delete.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open saved Artboards")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-MOVE-ARTBOARD");
+        window.simulate_keystrokes("backspace right");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            assert!(item.model.read(cx).working.is_none());
+            assert!(
+                !item
+                    .scene_canvas
+                    .as_ref()
+                    .expect("read-only Canvas")
+                    .move_armed
+            );
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-MOVE-ARTBOARD");
+        window.run_until_parked();
+        paint(window);
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let artboards =
+            |graph: &GddGraphInspection| -> BTreeMap<StorageNodeId, GddArtboardGeometry> {
+                graph
+                    .nodes
+                    .iter()
+                    .filter_map(|node| {
+                        node.artboard_geometry()
+                            .map(|geometry| (node.storage_id(), geometry))
+                    })
+                    .collect()
+            };
+        let boards = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                artboards(
+                    &item
+                        .model
+                        .read(cx)
+                        .working
+                        .as_ref()
+                        .expect("working GDD")
+                        .inspection,
+                )
+            })
+        };
+        let before = boards(window);
+        assert_eq!(before.len(), 2);
+        let (&selected, _) = before
+            .iter()
+            .find(|(_, geometry)| geometry.location == origin)
+            .expect("original Artboard");
+        let (&retained, _) = before
+            .iter()
+            .find(|(_, geometry)| **geometry == other)
+            .expect("other Artboard");
+        let position = item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let target = canvas.target.expect("Canvas target");
+            let camera = canvas.navigation.expect("Canvas camera");
+            let projected = camera
+                .document_to_pane(target.logical_size())
+                .transform_point2(origin + DVec2::new(75., 75.));
+            pane.origin + gpui::point(px(projected.x as f32), px(projected.y as f32))
+        });
+        assert!(pane.contains(&position));
+        click_graph_point(
+            window,
+            position,
+            gpui::MouseButton::Left,
+            Default::default(),
+        );
+        item.read_with(window, |item, _| {
+            assert_eq!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .selected_artboard,
+                Some(selected)
+            );
+        });
+        assert_eq!(boards(window), before);
+        let (after, before_last_edit) = if nudge {
+            let mut expected = before.clone();
+            let mut geometry = *expected.get(&selected).expect("selected Artboard geometry");
+            let mut before_last_edit = expected.clone();
+            for (keys, translation, new_size) in [
+                ("right", DVec2::X, DVec2::ZERO),
+                ("shift-right", DVec2::X * 10., DVec2::ZERO),
+                ("alt-right", DVec2::ZERO, DVec2::X),
+                ("ctrl-alt-right", DVec2::X, -DVec2::X),
+            ] {
+                before_last_edit = expected.clone();
+                geometry.location += translation;
+                geometry.dimensions += new_size;
+                expected.insert(selected, geometry);
+                window.simulate_keystrokes(keys);
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(
+                    boards(window),
+                    expected,
+                    "The selected Artboard must follow {keys}"
+                );
+            }
+            (expected, before_last_edit)
+        } else {
+            window.simulate_keystrokes("backspace");
+            window.run_until_parked();
+            paint(window);
+            let after = BTreeMap::from([(retained, other)]);
+            assert_eq!(
+                boards(window),
+                after,
+                "Backspace must remove the selected Artboard only"
+            );
+            (after, before.clone())
+        };
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(boards(window), before_last_edit);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(boards(window), after);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        let destination = PathBuf::from("/project/artboard-after-keyboard-edit.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen saved Artboard stack");
+        assert_eq!(
+            artboards(&reopened.graph_inspection().await.expect("saved graph")),
+            after
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original.as_ref()
         );
     }
 
