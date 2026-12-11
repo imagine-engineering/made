@@ -13772,9 +13772,14 @@ impl InspectedGddV1 {
                         std::iter::once(layer),
                     )
                     .map(|(_, point, _)| point),
-                    GddCanvasDrawingTool::Spline | GddCanvasDrawingTool::Shape(_) => return None,
+                    GddCanvasDrawingTool::Spline => None,
+                    GddCanvasDrawingTool::Shape(_) => return None,
                 };
-                if endpoint.is_none() && !(tool == GddCanvasDrawingTool::Freehand && pointer.shift)
+                if endpoint.is_none()
+                    && !(matches!(
+                        tool,
+                        GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline
+                    ) && pointer.shift)
                 {
                     return None;
                 }

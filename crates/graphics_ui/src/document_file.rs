@@ -7776,7 +7776,10 @@ impl GraphiteDocumentItem {
             .scene_path_context(cx)
             .map(|(_, _, artwork)| artwork)
             .or_else(|| {
-                if drawing_tool != GddCanvasDrawingTool::Freehand {
+                if !matches!(
+                    drawing_tool,
+                    GddCanvasDrawingTool::Freehand | GddCanvasDrawingTool::Spline
+                ) {
                     return None;
                 }
                 let canvas = self.scene_canvas.as_ref()?;
@@ -45507,6 +45510,14 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_004_2_workspace_appends_a_spline_to_a_selected_saved_layer(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::SplineOnSavedLayer).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_004_2_workspace_uses_the_selected_spline_weight(cx: &mut TestAppContext) {
         check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Spline, Some(7.25))
             .await;
@@ -51512,6 +51523,7 @@ pub(crate) mod tests {
 
     enum NativePathTopologyTest {
         FreehandOnSavedLayer,
+        SplineOnSavedLayer,
         Pen,
         PenClose,
         ConnectedContour,
@@ -51588,6 +51600,7 @@ pub(crate) mod tests {
             edit,
             NativePathTopologyTest::Pen
                 | NativePathTopologyTest::FreehandOnSavedLayer
+                | NativePathTopologyTest::SplineOnSavedLayer
                 | NativePathTopologyTest::PenClose
                 | NativePathTopologyTest::Close(NativePathCloseSelection::Handles)
                 | NativePathTopologyTest::Connect {
@@ -51728,7 +51741,11 @@ pub(crate) mod tests {
                 Default::default(),
             );
         };
-        if matches!(edit, NativePathTopologyTest::FreehandOnSavedLayer) {
+        if matches!(
+            edit,
+            NativePathTopologyTest::FreehandOnSavedLayer
+                | NativePathTopologyTest::SplineOnSavedLayer
+        ) {
             use graphite_document_graph_storage::NodeMetadataSource;
             use graphite_editor::messages::{
                 portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
@@ -51757,6 +51774,18 @@ pub(crate) mod tests {
                         model.revision.clone(),
                     )
                 });
+            let (drawing_tool, drawing_selector) =
+                if matches!(edit, NativePathTopologyTest::SplineOnSavedLayer) {
+                    (
+                        GddCanvasDrawingTool::Spline,
+                        "GRAPHITE-GDD-CANVAS-SPLINE-TOOL",
+                    )
+                } else {
+                    (
+                        GddCanvasDrawingTool::Freehand,
+                        "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL",
+                    )
+                };
             let layer_id = *layer_path.last().expect("saved Path layer ID");
             let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
                 let artwork = archive
@@ -51818,7 +51847,7 @@ pub(crate) mod tests {
                     .center();
                 click_graph_point(window, row, gpui::MouseButton::Left, Default::default());
                 click(window, "GRAPHITE-GDD-OPEN-CANVAS");
-                click(window, "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL");
+                click(window, drawing_selector);
                 item.read_with(window, |item, _| {
                     let canvas = item.scene_canvas.as_ref().expect("Canvas");
                     assert!(canvas.artwork_hit.is_none());
@@ -51871,54 +51900,76 @@ pub(crate) mod tests {
                 .expect("last anchor");
             let extension = [start, DVec2::new(90., 47.), DVec2::new(114., 56.)];
             activate(window);
-            draw(window, &[start], Default::default(), false);
-            draw(window, &extension, Default::default(), true);
-            assert_eq!(current(window), before);
-            item.read_with(window, |item, cx| {
-                assert!(Arc::ptr_eq(
-                    &item.model.read(cx).revision,
-                    &original_revision
-                ));
-                assert!(!item.is_dirty(cx));
-            });
-            draw(window, &extension, Default::default(), false);
-            let continued = current(window);
-            assert_eq!(
-                continued.1, before.1,
-                "Freehand must extend the Layers-selected Path"
-            );
-            assert_eq!(
-                continued.0.point_domain.ids().len(),
-                before.0.point_domain.ids().len() + 2
-            );
-            assert_eq!(
-                continued.0.segment_domain.ids().len(),
-                before.0.segment_domain.ids().len() + 2
-            );
-            assert_eq!(continued.0.anchor_endpoints().count(), 2);
-            assert!(continued.0.anchor_endpoints().any(|id| id == *first));
-            assert!(!continued.0.anchor_endpoints().any(|id| id == *last));
+            if drawing_tool == GddCanvasDrawingTool::Freehand {
+                draw(window, &[start], Default::default(), false);
+                draw(window, &extension, Default::default(), true);
+                assert_eq!(current(window), before);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(
+                        &item.model.read(cx).revision,
+                        &original_revision
+                    ));
+                    assert!(!item.is_dirty(cx));
+                });
+                draw(window, &extension, Default::default(), false);
+                let continued = current(window);
+                assert_eq!(
+                    continued.1, before.1,
+                    "Freehand must extend the Layers-selected Path"
+                );
+                assert_eq!(
+                    continued.0.point_domain.ids().len(),
+                    before.0.point_domain.ids().len() + 2
+                );
+                assert_eq!(
+                    continued.0.segment_domain.ids().len(),
+                    before.0.segment_domain.ids().len() + 2
+                );
+                assert_eq!(continued.0.anchor_endpoints().count(), 2);
+                assert!(continued.0.anchor_endpoints().any(|id| id == *first));
+                assert!(!continued.0.anchor_endpoints().any(|id| id == *last));
 
-            window.dispatch_action(editor::actions::Undo);
-            window.run_until_parked();
-            paint(window);
-            assert_eq!(current(window), before);
-            activate(window);
+                window.dispatch_action(editor::actions::Undo);
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(current(window), before);
+                activate(window);
+            }
             let separate = [
                 DVec2::new(80., 50.),
                 DVec2::new(94., 63.),
                 DVec2::new(112., 72.),
             ];
-            draw(
-                window,
-                &separate,
-                gpui::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-                false,
-            );
-            window.simulate_modifiers_change(Default::default());
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            if drawing_tool == GddCanvasDrawingTool::Spline {
+                let draw_spline = |window: &mut gpui::VisualTestContext, samples: &[DVec2]| {
+                    for &sample in samples {
+                        let position = window_position(window, sample);
+                        window.simulate_mouse_move(position, None, shift);
+                        click_graph_point(window, position, gpui::MouseButton::Left, shift);
+                    }
+                    window.simulate_modifiers_change(Default::default());
+                    window.simulate_keystrokes("enter");
+                    window.run_until_parked();
+                    paint(window);
+                };
+                draw_spline(window, &separate[..1]);
+                assert_eq!(current(window), before);
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(
+                        &item.model.read(cx).revision,
+                        &original_revision
+                    ));
+                    assert!(!item.is_dirty(cx));
+                });
+                draw_spline(window, &separate);
+            } else {
+                draw(window, &separate, shift, false);
+                window.simulate_modifiers_change(Default::default());
+            }
             let appended = current(window);
             assert_eq!(appended.1, before.1);
             assert_eq!((appended.2, appended.3), (before.2, before.3));
@@ -51948,7 +51999,7 @@ pub(crate) mod tests {
 
             click(window, "GRAPHITE-GDD-CANVAS-BACK");
             click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
-            let destination = PathBuf::from("/project/freehand-layer-append.gdd");
+            let destination = PathBuf::from("/project/draw-into-saved-layer.gdd");
             window.simulate_new_path_selection(|_| Some(destination.clone()));
             window.run_until_parked();
             let saved = read_graphite_folder(filesystem.as_ref(), &destination)
