@@ -7952,7 +7952,6 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mode = Some(GddCanvasDrawingTool::Shape(shape));
         if self.scene_vector_document(cx).is_none()
             || self
                 .scene_canvas
@@ -7961,6 +7960,17 @@ impl GraphiteDocumentItem {
         {
             return false;
         }
+        self.activate_scene_drawing_tool(GddCanvasDrawingTool::Shape(shape), window, cx);
+        true
+    }
+
+    fn activate_scene_drawing_tool(
+        &mut self,
+        drawing_tool: GddCanvasDrawingTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = Some(drawing_tool);
         if !self
             .scene_canvas
             .as_ref()
@@ -7969,7 +7979,6 @@ impl GraphiteDocumentItem {
         {
             self.toggle_scene_path_tool(mode, window, cx);
         }
-        true
     }
 
     fn toggle_scene_path_tool(
@@ -24358,7 +24367,7 @@ impl Render for GraphiteDocumentItem {
             )
             .on_action(cx.listener(|item, _: &ActivateCanvasPenTool, window, cx| {
                 if item.focus_handle.is_focused(window) {
-                    item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Pen), window, cx);
+                    item.activate_scene_drawing_tool(GddCanvasDrawingTool::Pen, window, cx);
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -24367,8 +24376,8 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasFreehandTool, window, cx| {
                     if item.focus_handle.is_focused(window) {
-                        item.toggle_scene_path_tool(
-                            Some(GddCanvasDrawingTool::Freehand),
+                        item.activate_scene_drawing_tool(
+                            GddCanvasDrawingTool::Freehand,
                             window,
                             cx,
                         );
@@ -46354,6 +46363,24 @@ pub(crate) mod tests {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
                 assert!(!item.is_dirty(cx));
             });
+            if pen || freehand {
+                window.simulate_keystrokes(if pen { "p" } else { "n" });
+                paint(window);
+                item.read_with(window, |item, cx| {
+                    let drawing = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .filter(|tool| tool.drawing_tool == Some(drawing_tool))
+                        .and_then(|tool| tool.drag.as_ref());
+                    assert!(
+                        drawing.is_some_and(|drag| drag.preview.is_some()),
+                        "Reactivating a drawing tool must preserve its gesture"
+                    );
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                    assert!(!item.is_dirty(cx));
+                });
+            }
         };
         click(window, selector);
         if let Some(weight) = weight {
