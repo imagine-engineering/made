@@ -982,6 +982,17 @@ fn canvas_tool_status(
     tool_type: ToolType,
     messages: impl IntoIterator<Item = ToolMessage>,
 ) -> Result<GddCanvasToolStatus, GddArchiveError> {
+    let mut tool = ToolMessageHandler::default();
+    tool.tool_state.tool_data.active_tool_type = tool_type;
+    let responses = dispatch_canvas_tool_messages(&mut tool, messages)?;
+    let mut status = GddCanvasToolStatus::default();
+    for response in responses {
+        update_canvas_tool_status(&mut status, response);
+    }
+    Ok(status)
+}
+
+fn update_canvas_tool_status(status: &mut GddCanvasToolStatus, response: Message) {
     use graphite_editor::messages::{
         input_mapper::utility_types::misc::ActionShortcut,
         layout::{
@@ -990,48 +1001,39 @@ fn canvas_tool_status(
         },
     };
 
-    let mut tool = ToolMessageHandler::default();
-    tool.tool_state.tool_data.active_tool_type = tool_type;
-    let responses = dispatch_canvas_tool_messages(&mut tool, messages)?;
-    let mut status = GddCanvasToolStatus::default();
-    for response in responses {
-        match response {
-            Message::Frontend(FrontendMessage::UpdateMouseCursor { cursor }) => {
-                status.cursor = cursor
-            }
-            Message::Layout(LayoutMessage::SendLayout {
-                layout,
-                layout_target: LayoutTarget::StatusBarHints,
-            }) => {
-                let mut words = Vec::new();
-                for group in layout.0 {
-                    if let LayoutGroup::Row(row) = group {
-                        for item in row.widgets {
-                            match *item.widget {
-                                Widget::TextLabel(label) => words.push(label.value),
-                                Widget::ShortcutLabel(label) => {
-                                    if let Some(ActionShortcut::Shortcut(shortcut)) = label.shortcut
-                                    {
-                                        words.push(canvas_shortcut_hint(shortcut));
-                                    }
+    match response {
+        Message::Frontend(FrontendMessage::UpdateMouseCursor { cursor }) => status.cursor = cursor,
+        Message::Layout(LayoutMessage::SendLayout {
+            layout,
+            layout_target: LayoutTarget::StatusBarHints,
+        }) => {
+            status.hints.clear();
+            let mut words = Vec::new();
+            for group in layout.0 {
+                if let LayoutGroup::Row(row) = group {
+                    for item in row.widgets {
+                        match *item.widget {
+                            Widget::TextLabel(label) => words.push(label.value),
+                            Widget::ShortcutLabel(label) => {
+                                if let Some(ActionShortcut::Shortcut(shortcut)) = label.shortcut {
+                                    words.push(canvas_shortcut_hint(shortcut));
                                 }
-                                Widget::Separator(_) if !words.is_empty() => {
-                                    status.hints.push(words.join(" "));
-                                    words.clear();
-                                }
-                                _ => {}
                             }
+                            Widget::Separator(_) if !words.is_empty() => {
+                                status.hints.push(words.join(" "));
+                                words.clear();
+                            }
+                            _ => {}
                         }
                     }
                 }
-                if !words.is_empty() {
-                    status.hints.push(words.join(" "));
-                }
             }
-            _ => {}
+            if !words.is_empty() {
+                status.hints.push(words.join(" "));
+            }
         }
+        _ => {}
     }
-    Ok(status)
 }
 
 fn canvas_shortcut_hint(
@@ -3888,9 +3890,16 @@ pub struct GddCanvasDrawingGesture {
     viewport: ViewportMessageHandler,
     tool: SourceCanvasDrawingTool,
     shape: ShapeState,
+    status: Option<GddCanvasToolStatus>,
 }
 
 impl GddCanvasDrawingGesture {
+    pub fn tool_status(&self) -> Option<&GddCanvasToolStatus> {
+        self.status
+            .as_ref()
+            .filter(|status| !status.hints.is_empty())
+    }
+
     fn dispatch(
         &mut self,
         message: ToolMessage,
@@ -4019,7 +4028,11 @@ impl GddCanvasDrawingGesture {
                 Message::Defer(DeferMessage::AfterGraphRun { messages }) => {
                     pending.extend(messages)
                 }
-                _ => {}
+                response => {
+                    if let Some(status) = &mut self.status {
+                        update_canvas_tool_status(status, response);
+                    }
+                }
             }
         }
         for operation in release_continuity {
@@ -14073,6 +14086,8 @@ impl InspectedGddV1 {
             document,
             input: InputPreprocessorMessageHandler::default(),
             viewport,
+            status: matches!(&tool, SourceCanvasDrawingTool::Freehand(_))
+                .then(GddCanvasToolStatus::default),
             tool,
             shape: ShapeState::default(),
         };

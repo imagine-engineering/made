@@ -1898,6 +1898,12 @@ impl SavedSceneCanvas {
         if let Some(press) = &self.eyedropper_press {
             return press.status.as_ref();
         }
+        if let Some(drag) = self.path_tool.as_ref().and_then(|tool| tool.drag.as_ref())
+            && let CanvasPathTarget::Drawing(gesture) = &drag.target
+            && let Some(status) = gesture.tool_status()
+        {
+            return Some(status);
+        }
         let (tool, status) = self.ready_tool_status.as_ref()?;
         let active = match tool {
             ToolType::Fill => self.fill_armed,
@@ -46377,6 +46383,27 @@ pub(crate) mod tests {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
                 assert!(!item.is_dirty(cx));
             });
+            if freehand {
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                        .is_some(),
+                    "The held Freehand tool must display its pinned Cancel hint"
+                );
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let current = Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                    let status = canvas.tool_status(current).expect("active Freehand status");
+                    assert_eq!(status.cursor, MouseCursorIcon::Default);
+                    assert_eq!(status.hints.len(), 1);
+                    let hint = &status.hints[0];
+                    assert!(
+                        hint.contains("Right click")
+                            && hint.contains("Esc")
+                            && hint.ends_with("Cancel")
+                    );
+                });
+            }
             if pen || freehand {
                 window.simulate_keystrokes(if pen { "p" } else { "n" });
                 paint(window);
@@ -46483,6 +46510,20 @@ pub(crate) mod tests {
                 assert_eq!(tool.drawing_tool, Some(drawing_tool));
                 assert!(tool.drag.is_none());
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                if freehand {
+                    let status = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.tool_status(true))
+                        .expect("ready Freehand status after cancellation");
+                    assert_eq!(status.cursor, MouseCursorIcon::Default);
+                    assert!(
+                        status
+                            .hints
+                            .iter()
+                            .any(|hint| hint.contains("Draw Polyline"))
+                    );
+                }
             });
         }
         draw(window);
