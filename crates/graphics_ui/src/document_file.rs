@@ -45160,7 +45160,7 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::None,
                 cancel_on_tool_switch: false,
-                use_segment: false,
+                selection: NativePathTransformSelection::Points,
             },
         )
         .await;
@@ -45176,7 +45176,55 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::None,
                 cancel_on_tool_switch: false,
-                use_segment: true,
+                selection: NativePathTransformSelection::Segment,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_018_2_workspace_transforms_a_saved_segment_with_a_control(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::None,
+                cancel_on_tool_switch: false,
+                selection: NativePathTransformSelection::SegmentAndControl,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_018_2_workspace_transforms_a_saved_segment_control_and_anchor(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::None,
+                cancel_on_tool_switch: false,
+                selection: NativePathTransformSelection::SegmentControlAndAnchor,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_019_2_workspace_restores_average_and_applies_a_mixed_reference_pivot(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Transform {
+                reference: ReferencePoint::BottomRight,
+                cancel_on_tool_switch: false,
+                selection: NativePathTransformSelection::SegmentControlAndAnchor,
             },
         )
         .await;
@@ -45192,7 +45240,7 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::TopLeft,
                 cancel_on_tool_switch: false,
-                use_segment: false,
+                selection: NativePathTransformSelection::Points,
             },
         )
         .await;
@@ -45208,7 +45256,7 @@ pub(crate) mod tests {
             NativePathTopologyTest::Transform {
                 reference: ReferencePoint::None,
                 cancel_on_tool_switch: true,
-                use_segment: false,
+                selection: NativePathTransformSelection::Points,
             },
         )
         .await;
@@ -51252,6 +51300,14 @@ pub(crate) mod tests {
         SelectedHandle,
     }
 
+    #[derive(Clone, Copy)]
+    enum NativePathTransformSelection {
+        Points,
+        Segment,
+        SegmentAndControl,
+        SegmentControlAndAnchor,
+    }
+
     enum NativePathSegmentPoint {
         Anchor,
         Handle,
@@ -51325,7 +51381,7 @@ pub(crate) mod tests {
         Transform {
             reference: ReferencePoint,
             cancel_on_tool_switch: bool,
-            use_segment: bool,
+            selection: NativePathTransformSelection,
         },
         Coordinate {
             axis: XY,
@@ -52922,54 +52978,147 @@ pub(crate) mod tests {
         } else if let NativePathTopologyTest::Transform {
             reference,
             cancel_on_tool_switch,
-            use_segment,
+            selection,
         } = edit
         {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
             let pivot_control = "GRAPHITE-GDD-PATH-PIVOT";
             assert!(window.debug_bounds(pivot_control).is_none());
             let window_point = |position: DVec2| {
                 pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
             };
-            let select_anchors = |window: &mut gpui::VisualTestContext| {
-                if use_segment {
-                    select_segment(window);
-                    return anchor_position(window, *joining);
-                }
-                choose_point(window, *endpoint);
-                assert!(window.debug_bounds(pivot_control).is_none());
-                let second = anchor_position(window, *joining);
+            let mixed = matches!(
+                selection,
+                NativePathTransformSelection::SegmentAndControl
+                    | NativePathTransformSelection::SegmentControlAndAnchor
+            );
+            let mut anchors = vec![*endpoint, *joining];
+            let extra_anchor = if matches!(
+                selection,
+                NativePathTransformSelection::SegmentControlAndAnchor
+            ) {
+                let extra = before
+                    .point_domain
+                    .ids()
+                    .get(2)
+                    .copied()
+                    .expect("third Path anchor");
+                anchors.push(extra);
+                Some(extra)
+            } else {
+                None
+            };
+            let control = mixed.then(|| {
+                let (segment, _, _) = segment_at(window, 1);
+                ManipulatorPointId::EndHandle(segment)
+            });
+            let control_position = |window: &gpui::VisualTestContext, point| {
+                item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("selected source Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("source controls")
+                        .into_iter()
+                        .find(|control| control.point == point)
+                        .expect("visible control")
+                        .position
+                })
+            };
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            let extend = |window: &mut gpui::VisualTestContext, position| {
                 click_graph_point(
                     window,
-                    window_point(second),
+                    window_point(position),
                     gpui::MouseButton::Left,
-                    gpui::Modifiers {
-                        shift: true,
-                        ..Default::default()
-                    },
+                    shift,
                 );
-                second
             };
-            let second = select_anchors(window);
-            if reference == ReferencePoint::TopLeft {
+            let select_geometry = |window: &mut gpui::VisualTestContext| match selection {
+                NativePathTransformSelection::Points => {
+                    choose_point(window, *endpoint);
+                    assert!(window.debug_bounds(pivot_control).is_none());
+                    extend(window, anchor_position(window, *joining));
+                }
+                NativePathTransformSelection::Segment => {
+                    select_segment(window);
+                }
+                NativePathTransformSelection::SegmentAndControl
+                | NativePathTransformSelection::SegmentControlAndAnchor => {
+                    let mode = window
+                        .debug_bounds("GRAPHITE-GDD-PATH-MODE-SEGMENT")
+                        .expect("segment editing mode");
+                    window.simulate_modifiers_change(shift);
+                    click_graph_point(window, mode.center(), gpui::MouseButton::Left, shift);
+                    window.simulate_modifiers_change(Default::default());
+                    let (segment, position, _) = first_segment(window);
+                    pick(window, position);
+                    click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+                    click(window, "MENU_ITEM-All Handles");
+                    let control = control.expect("mixed-selection control");
+                    extend(window, control_position(window, control));
+                    if let Some(anchor) = extra_anchor {
+                        extend(window, anchor_position(window, anchor));
+                    }
+                    item.read_with(window, |item, _| {
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        let tool = canvas.path_tool.as_ref().expect("Path tool");
+                        assert_eq!(canvas.path_editing_mode, CanvasPathEditingMode::Both);
+                        assert_eq!(tool.selected_segments, [segment]);
+                        assert_eq!(tool.selected.len(), 1 + usize::from(extra_anchor.is_some()));
+                        assert!(tool.selected.contains(&control));
+                        if let Some(anchor) = extra_anchor {
+                            assert!(tool.selected.contains(&ManipulatorPointId::Anchor(anchor)));
+                        }
+                    });
+                }
+            };
+            select_geometry(window);
+            let select_reference = |window: &mut gpui::VisualTestContext, label, point| {
                 click(window, pivot_control);
                 item.read_with(window, |item, cx| {
-                    assert!(
-                        Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0),
-                        "opening the pivot menu must leave the underlying Path untouched"
-                    );
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
                 });
-                click(window, "MENU_ITEM-Top Left");
+                click(window, label);
                 item.read_with(window, |item, cx| {
                     let tool = item
                         .scene_canvas
                         .as_ref()
                         .and_then(|canvas| canvas.path_tool.as_ref())
                         .expect("Path tool");
-                    assert_eq!(tool.pivot, reference);
-                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert_eq!(tool.pivot, point);
+                    let model = item.model.read(cx);
+                    assert!(Arc::ptr_eq(&model.revision, &baseline.0));
+                    assert_eq!(
+                        model.gdd_contents().expect("source archive").history_len(),
+                        baseline.1
+                    );
                     assert!(!item.is_dirty(cx));
                 });
                 assert_eq!(saved_vector(window), before);
+            };
+            match reference {
+                ReferencePoint::TopLeft => {
+                    select_reference(window, "MENU_ITEM-Top Left", ReferencePoint::TopLeft);
+                }
+                ReferencePoint::BottomRight => {
+                    select_reference(
+                        window,
+                        "MENU_ITEM-Bottom Right",
+                        ReferencePoint::BottomRight,
+                    );
+                    select_reference(window, "MENU_ITEM-Average", ReferencePoint::None);
+                    select_reference(
+                        window,
+                        "MENU_ITEM-Bottom Right",
+                        ReferencePoint::BottomRight,
+                    );
+                }
+                _ => {}
             }
             let move_pointer = |window: &mut gpui::VisualTestContext, position| {
                 window.update(|window, cx| {
@@ -52993,12 +53142,49 @@ pub(crate) mod tests {
                         .and_then(|tool| tool.drag.as_ref())
                         .filter(|drag| drag.target.is_transform())
                         .and_then(|drag| drag.preview.as_ref())
-                        .and_then(|preview| preview.anchors.clone())
+                        .map(|preview| {
+                            let anchors = preview.anchors.clone().expect("preview anchors");
+                            let selected_control = control.map(|point| {
+                                preview
+                                    .handles
+                                    .as_ref()
+                                    .expect("preview controls")
+                                    .iter()
+                                    .find(|control| control.point == point)
+                                    .expect("selected preview control")
+                                    .position
+                            });
+                            (anchors, selected_control)
+                        })
                         .expect("live transform preview")
                 })
             };
+            let anchor_positions = |window: &gpui::VisualTestContext| {
+                anchors
+                    .iter()
+                    .map(|&anchor| anchor_position(window, anchor))
+                    .collect::<Vec<_>>()
+            };
+            let pivot = |anchors: &[DVec2], control: Option<DVec2>| {
+                let positions = anchors.iter().copied().chain(control);
+                match reference {
+                    ReferencePoint::TopLeft => {
+                        positions.reduce(DVec2::min).expect("selected points")
+                    }
+                    ReferencePoint::BottomRight => {
+                        positions.reduce(DVec2::max).expect("selected points")
+                    }
+                    _ => {
+                        positions.sum::<DVec2>()
+                            / (anchors.len() + usize::from(control.is_some())) as f64
+                    }
+                }
+            };
             let translation = DVec2::new(18., -12.);
-            let start = (anchor_position(window, *endpoint) + second) / 2. + DVec2::new(52., 0.);
+            let start = pivot(
+                &anchor_positions(window),
+                control.map(|point| control_position(window, point)),
+            ) + DVec2::new(52., 0.);
             move_pointer(window, start);
             window.simulate_keystrokes("g");
             move_pointer(window, start + translation);
@@ -53010,47 +53196,49 @@ pub(crate) mod tests {
                 assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
                 assert!(!item.is_dirty(cx));
             });
-            let initial = [
-                anchor_position(window, *endpoint),
-                anchor_position(window, *joining),
-            ];
+            let initial = anchor_positions(window);
             for (index, key) in ["g", "r", "s"].into_iter().enumerate() {
-                let positions = [
-                    anchor_position(window, *endpoint),
-                    anchor_position(window, *joining),
-                ];
-                let pivot = if reference == ReferencePoint::TopLeft {
-                    positions[0].min(positions[1])
-                } else {
-                    (positions[0] + positions[1]) / 2.
-                };
+                let positions = anchor_positions(window);
+                let current_control = control.map(|point| control_position(window, point));
+                let pivot = pivot(&positions, current_control);
                 let start = pivot + DVec2::new(52., 0.);
-                let (finish, expected) = match key {
-                    "g" => (
-                        start + translation,
-                        positions.map(|position| position + translation),
-                    ),
-                    "r" => (
-                        pivot + DVec2::new(0., 52.),
-                        positions.map(|position| {
-                            let relative = position - pivot;
-                            pivot + DVec2::new(-relative.y, relative.x)
-                        }),
-                    ),
-                    _ => (
-                        pivot + DVec2::new(78., 0.),
-                        positions.map(|position| pivot + (position - pivot) * 1.5),
-                    ),
+                let finish = match key {
+                    "g" => start + translation,
+                    "r" => pivot + DVec2::new(0., 52.),
+                    _ => pivot + DVec2::new(78., 0.),
                 };
+                let transform = |position: DVec2| match key {
+                    "g" => position + translation,
+                    "r" => {
+                        let relative = position - pivot;
+                        pivot + DVec2::new(-relative.y, relative.x)
+                    }
+                    _ => pivot + (position - pivot) * 1.5,
+                };
+                let expected_control = current_control.map(|position| {
+                    if key == "s" && anchors.len() == 2 {
+                        position
+                    } else {
+                        transform(position)
+                    }
+                });
                 move_pointer(window, start);
                 window.simulate_keystrokes(key);
                 move_pointer(window, finish);
-                let preview = draft(window);
-                for (id, expected) in [*endpoint, *joining].into_iter().zip(expected) {
+                let (preview, preview_control) = draft(window);
+                let expected = positions.into_iter().map(transform);
+                for (&id, expected) in anchors.iter().zip(expected.clone()) {
                     let (_, actual) = preview
                         .iter()
                         .find(|(point, _)| *point == id)
                         .expect("preview anchor");
+                    assert!(
+                        actual.abs_diff_eq(expected, 1e-3),
+                        "{key}: {actual:?} != {expected:?}"
+                    );
+                }
+                if let Some(expected) = expected_control {
+                    let actual = preview_control.expect("selected control preview");
                     assert!(
                         actual.abs_diff_eq(expected, 1e-3),
                         "{key}: {actual:?} != {expected:?}"
@@ -53075,7 +53263,7 @@ pub(crate) mod tests {
                     });
                     click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
                     assert_eq!(saved_vector(window), before);
-                    select_anchors(window);
+                    select_geometry(window);
                     continue;
                 }
                 if key == "r" {
@@ -53095,8 +53283,15 @@ pub(crate) mod tests {
                         baseline.1 + index + 1
                     );
                 });
-                for (id, expected) in [*endpoint, *joining].into_iter().zip(expected) {
+                for (&id, expected) in anchors.iter().zip(expected) {
                     let actual = anchor_position(window, id);
+                    assert!(
+                        actual.abs_diff_eq(expected, 1e-3),
+                        "{key}: {actual:?} != {expected:?}"
+                    );
+                }
+                if let Some((point, expected)) = control.zip(expected_control) {
+                    let actual = control_position(window, point);
                     assert!(
                         actual.abs_diff_eq(expected, 1e-3),
                         "{key}: {actual:?} != {expected:?}"
@@ -53144,13 +53339,7 @@ pub(crate) mod tests {
                 );
                 return;
             }
-            assert_ne!(
-                initial,
-                [
-                    anchor_position(window, *endpoint),
-                    anchor_position(window, *joining)
-                ]
-            );
+            assert_ne!(initial, anchor_positions(window));
             let transformed = saved_vector(window);
             assert_eq!(transformed.point_domain.ids(), before.point_domain.ids());
             for (&id, &original) in before
@@ -53159,7 +53348,7 @@ pub(crate) mod tests {
                 .iter()
                 .zip(before.point_domain.positions())
             {
-                if id != *endpoint && id != *joining {
+                if !anchors.contains(&id) {
                     assert_eq!(
                         transformed.point_domain.position_from_id(id),
                         Some(original)
