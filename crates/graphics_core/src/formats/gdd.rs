@@ -1655,6 +1655,19 @@ impl GddCanvasPathDragGesture {
         }
         *previous = held;
         if matches!(key, GddCanvasPathHandleKey::Collinearity) && held {
+            if !self.anchor_group.is_empty()
+                && let Some(point) = self.selected_handle()
+            {
+                let vector = self
+                    .document
+                    .network_interface
+                    .compute_modified_vector(self.layer)
+                    .ok_or(GddArchiveError::InvalidPathAnchorGeometry)?;
+                // The source can align a previously free control at the selected handle's anchor.
+                if let Some(handles) = point.get_all_connected_handles(&vector) {
+                    self.group_handles.extend(handles);
+                }
+            }
             self.dispatch(PathToolMessage::SelectedPointUpdated, self.last_pointer)?;
         }
         self.dispatch(source_canvas_path_pointer_move(), self.last_pointer)?;

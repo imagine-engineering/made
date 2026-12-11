@@ -9108,10 +9108,10 @@ impl GraphiteDocumentItem {
                         gesture,
                         target: CanvasPathSelectionTarget::Point(point),
                         ..
-                    } if matches!(key, GddCanvasPathHandleKey::Space)
-                        && point.as_handle().is_some()
-                        && (gesture.is_coupling_anchor()
-                            || gesture.selected_handle() == Some(*point)) =>
+                    } if point.as_handle().is_some()
+                        && (gesture.selected_handle() == Some(*point)
+                            || (matches!(key, GddCanvasPathHandleKey::Space)
+                                && gesture.is_coupling_anchor())) =>
                     {
                         gesture
                     }
@@ -42171,6 +42171,7 @@ pub(crate) mod tests {
     enum SavedVectorFixturePath {
         SingleCurve,
         Full,
+        FullWithThirdCurve,
         FullFilled,
         CollapsedJoinHandle,
         MixedCorner,
@@ -42238,6 +42239,9 @@ pub(crate) mod tests {
                 (86., 45.)
             };
             curve.curve_to(control, (102., 15.), (118., 30.));
+            if matches!(path, SavedVectorFixturePath::FullWithThirdCurve) {
+                curve.curve_to((125., 41.), (140., 4.), (114., 8.));
+            }
             curve.move_to((102., 57.));
             curve.quad_to((121., 58.), (114., 76.));
             curve.line_to((97., 72.));
@@ -44735,7 +44739,25 @@ pub(crate) mod tests {
     async fn at_gra_path_005_006_workspace_toggles_collinearity_during_drag(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::ToggleCollinearity).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::ToggleCollinearity {
+                with_segment: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_005_006_workspace_toggles_collinearity_during_drag_with_a_segment_selected(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::ToggleCollinearity { with_segment: true },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -50917,7 +50939,9 @@ pub(crate) mod tests {
         CoupleHandleAndSegments {
             release_space: bool,
         },
-        ToggleCollinearity,
+        ToggleCollinearity {
+            with_segment: bool,
+        },
         RestoreCollapsedHandle,
         FlipCorner(NativeCornerFixture),
         MoveSegments {
@@ -50986,6 +51010,12 @@ pub(crate) mod tests {
             NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp)
         ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::MixedCorner).await
+        } else if matches!(
+            edit,
+            NativePathTopologyTest::ToggleCollinearity { with_segment: true }
+        ) {
+            saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::FullWithThirdCurve)
+                .await
         } else {
             saved_vector_fixture_with_full_path(None, None, full_path).await
         };
@@ -53933,13 +53963,28 @@ pub(crate) mod tests {
                 opposite.get_position(&before)
             );
             moved
-        } else if matches!(edit, NativePathTopologyTest::ToggleCollinearity) {
-            let connected = before.all_connected(*joining).collect::<Vec<_>>();
-            let [moving, opposite] = connected.as_slice() else {
+        } else if let NativePathTopologyTest::ToggleCollinearity { with_segment } = edit {
+            use graphite_std::vector::misc::ManipulatorPointId;
+
+            let (second_segment, _, [_, independent_anchor]) = segment_at(window, 1);
+            let owner = if with_segment {
+                independent_anchor
+            } else {
+                *joining
+            };
+            let connected = before
+                .all_connected(owner)
+                .map(|handle| handle.to_manipulator_point())
+                .collect::<Vec<_>>();
+            let [first, second] = connected.as_slice() else {
                 panic!("two source handles at the joined anchor");
             };
-            let moving = moving.to_manipulator_point();
-            let opposite = opposite.to_manipulator_point();
+            let (moving, opposite) =
+                if with_segment && *second == ManipulatorPointId::EndHandle(second_segment) {
+                    (*second, *first)
+                } else {
+                    (*first, *second)
+                };
             assert!(!before.colinear(moving));
             let markers = |window: &gpui::VisualTestContext| {
                 item.read_with(window, |item, cx| {
@@ -53959,8 +54004,67 @@ pub(crate) mod tests {
             let in_window = |position: DVec2| {
                 pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
             };
+            let selected_segment = with_segment.then(|| {
+                let shift = gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                let mode = window
+                    .debug_bounds("GRAPHITE-GDD-PATH-MODE-SEGMENT")
+                    .expect("segment editing mode");
+                window.simulate_modifiers_change(shift);
+                click_graph_point(window, mode.center(), gpui::MouseButton::Left, shift);
+                window.simulate_modifiers_change(Default::default());
+                let (segment, position, endpoints) = first_segment(window);
+                assert!(!endpoints.contains(&owner));
+                pick(window, position);
+                item.read_with(window, |item, _| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let tool = canvas.path_tool.as_ref().expect("Path tool");
+                    assert_eq!(
+                        tool.selected_segments,
+                        [segment],
+                        "select the independent segment"
+                    );
+                    assert!(
+                        tool.selected.is_empty(),
+                        "segment click selected a handle or anchor"
+                    );
+                });
+                click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+                click(window, "MENU_ITEM-All Handles");
+                let snapping_enabled = item.read_with(window, |item, cx| {
+                    let (_, document, _) = item.scene_path_context(cx).expect("editable Path");
+                    document.snapping_state.snapping_enabled
+                });
+                if snapping_enabled {
+                    click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+                }
+                click_graph_point(
+                    window,
+                    in_window(marker(window, moving).position),
+                    gpui::MouseButton::Left,
+                    shift,
+                );
+                (segment, endpoints)
+            });
+            let assert_selection = |window: &gpui::VisualTestContext| {
+                if let Some((segment, _)) = selected_segment {
+                    item.read_with(window, |item, _| {
+                        let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                        let tool = canvas.path_tool.as_ref().expect("Path tool");
+                        assert_eq!(canvas.path_editing_mode, CanvasPathEditingMode::Both);
+                        assert_eq!(tool.selected, [moving]);
+                        assert_eq!(tool.selected_segments, [segment], "retain selected segment");
+                    });
+                }
+            };
+            let displacement = DVec2::new(19., -13.);
             let begin = |window: &mut gpui::VisualTestContext| {
-                choose_point(window, *joining);
+                if !with_segment {
+                    choose_point(window, *joining);
+                }
+                assert_selection(window);
                 let start = marker(window, moving).position;
                 window.simulate_mouse_down(
                     in_window(start),
@@ -53980,7 +54084,7 @@ pub(crate) mod tests {
                     prefer_character_input: false,
                 });
                 window.simulate_event(gpui::KeyUpEvent { keystroke: key() });
-                let end = in_window(start + DVec2::new(19., -13.));
+                let end = in_window(start + displacement);
                 window.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
                 window.run_until_parked();
                 paint(window);
@@ -54010,7 +54114,10 @@ pub(crate) mod tests {
                     })
                 })
             };
+            let initial_endpoints = selected_segment
+                .map(|(_, endpoints)| endpoints.map(|id| (id, anchor_position(window, id))));
             let end = begin(window);
+            assert_selection(window);
             let [(first, anchor), (second, opposite_anchor)] = preview_pair(window);
             assert_eq!(anchor, opposite_anchor);
             let first_direction = (first - anchor).normalize();
@@ -54025,9 +54132,25 @@ pub(crate) mod tests {
             window.run_until_parked();
             paint(window);
             let collinear = saved_vector(window);
-            assert_eq!(collinear.point_domain, before.point_domain);
-            assert_eq!(collinear.segment_domain.ids(), before.segment_domain.ids());
+            assert_f_path_connectivity(&before, &collinear);
+            assert_selection(window);
+            if let Some(endpoints) = initial_endpoints {
+                for (id, position) in endpoints {
+                    assert!(anchor_position(window, id).abs_diff_eq(position + displacement, 1e-3));
+                }
+                for &id in before.point_domain.ids() {
+                    if !endpoints.iter().any(|(endpoint, _)| *endpoint == id) {
+                        assert_eq!(
+                            collinear.point_domain.position_from_id(id),
+                            before.point_domain.position_from_id(id)
+                        );
+                    }
+                }
+            } else {
+                assert_eq!(collinear.point_domain, before.point_domain);
+            }
             assert!(collinear.colinear(moving));
+            assert!(collinear.colinear(opposite));
 
             let saved_opposite = marker(window, opposite).position;
             let end = begin(window);
@@ -54039,6 +54162,7 @@ pub(crate) mod tests {
             window.run_until_parked();
             paint(window);
             assert_eq!(saved_vector(window), collinear);
+            assert_selection(window);
             collinear
         } else if let NativePathTopologyTest::CoupleHandleAndSegments { release_space } = edit {
             use graphite_std::vector::misc::ManipulatorPointId;
