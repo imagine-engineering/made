@@ -1360,7 +1360,7 @@ struct SavedSceneCanvas {
     gradient_stop_selection: Option<SavedCanvasGradientStopSelection>,
     gradient_stop_form: Option<SavedCanvasGradientStopColorForm>,
     fill_press: Option<crate::tools::CanvasFillPress>,
-    fill_colors_form: Option<SavedFillColorsForm>,
+    working_colors_form: Option<SavedWorkingColorsForm>,
     fill_hover: Option<SavedSceneFillOverlay>,
     freehand_weight: Option<f64>,
     spline_weight: Option<f64>,
@@ -1460,7 +1460,7 @@ fn canvas_text_pointer(
     }
 }
 
-struct SavedFillColorsForm {
+struct SavedWorkingColorsForm {
     primary: Entity<Editor>,
     secondary: Entity<Editor>,
     error: Option<SharedString>,
@@ -1909,7 +1909,7 @@ impl SavedSceneCanvas {
         (active
             && self.gradient_drag.is_none()
             && self.fill_press.is_none()
-            && self.fill_colors_form.is_none()
+            && self.working_colors_form.is_none()
             && self.artboard_draw.is_none()
             && self.artboard_drag.is_none())
         .then_some(status)
@@ -2125,7 +2125,7 @@ impl SavedSceneCanvas {
         self.gradient_stop_selection = None;
         self.gradient_stop_form = None;
         self.fill_press = None;
-        self.fill_colors_form = None;
+        self.working_colors_form = None;
     }
 
     fn clear_fill_hover(&mut self, window: Option<&mut Window>, cx: &mut App) -> bool {
@@ -3518,7 +3518,7 @@ impl GraphiteDocumentItem {
             gradient_stop_selection: None,
             gradient_stop_form: None,
             fill_press: None,
-            fill_colors_form: None,
+            working_colors_form: None,
             fill_hover: None,
             freehand_weight: None,
             spline_weight: None,
@@ -6329,7 +6329,7 @@ impl GraphiteDocumentItem {
             || form_input.is_some_and(|input| {
                 self.scene_canvas
                     .as_ref()
-                    .and_then(|canvas| canvas.fill_colors_form.as_ref())
+                    .and_then(|canvas| canvas.working_colors_form.as_ref())
                     .is_none_or(|form| form.primary.entity_id() != input)
             })
         {
@@ -6342,7 +6342,7 @@ impl GraphiteDocumentItem {
                 if let Some(form) = self
                     .scene_canvas
                     .as_mut()
-                    .and_then(|canvas| canvas.fill_colors_form.as_mut())
+                    .and_then(|canvas| canvas.working_colors_form.as_mut())
                 {
                     let [primary, secondary] = colors
                         .map(|color| graphite_core_types::color::SRGBA8::from(color).to_css_hex());
@@ -6375,53 +6375,65 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn toggle_scene_fill_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_scene_working_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_scene_working_colors(window, cx) || self.scene_vector_document(cx).is_none() {
+            return;
+        }
         let Some(canvas) = self
             .scene_canvas
             .as_mut()
-            .filter(|canvas| canvas.fill_armed && canvas.fill_press.is_none())
+            .filter(|canvas| canvas.fill_press.is_none())
         else {
             return;
         };
-        if canvas.fill_colors_form.take().is_some() {
-            self.focus_handle.focus(window, cx);
-        } else {
-            let mut field = |color: graphite_core_types::Color| {
-                let text = graphite_core_types::color::SRGBA8::from(color).to_css_hex();
-                cx.new(|cx| {
-                    let mut edit = Editor::single_line(window, cx);
-                    edit.set_text(text, window, cx);
-                    edit
-                })
-            };
-            let [primary, secondary] = self.canvas_working_colors.map(&mut field);
-            primary.focus_handle(cx).focus(window, cx);
-            canvas.clear_fill_hover(Some(window), cx);
-            canvas.fill_colors_form = Some(SavedFillColorsForm {
-                primary,
-                secondary,
-                error: None,
-            });
-        }
+        let mut field = |color: graphite_core_types::Color| {
+            let text = graphite_core_types::color::SRGBA8::from(color).to_css_hex();
+            cx.new(|cx| {
+                let mut edit = Editor::single_line(window, cx);
+                edit.set_text(text, window, cx);
+                edit
+            })
+        };
+        let [primary, secondary] = self.canvas_working_colors.map(&mut field);
+        primary.focus_handle(cx).focus(window, cx);
+        canvas.clear_fill_hover(Some(window), cx);
+        canvas.working_colors_form = Some(SavedWorkingColorsForm {
+            primary,
+            secondary,
+            error: None,
+        });
         cx.notify();
     }
 
-    fn apply_scene_fill_colors(
+    fn close_scene_working_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.working_colors_form.take())
+            .is_none()
+        {
+            return false;
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn apply_scene_working_colors(
         &mut self,
         input: EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use graphite_core_types::misc::parse_css_color;
-        let Some(canvas) = self
-            .scene_canvas
-            .as_mut()
-            .filter(|canvas| canvas.fill_armed && canvas.fill_press.is_none())
-        else {
+        if self.scene_vector_document(cx).is_none() {
+            return;
+        }
+        let Some(canvas) = self.scene_canvas.as_mut() else {
             return;
         };
         let Some(form) = canvas
-            .fill_colors_form
+            .working_colors_form
             .as_mut()
             .filter(|form| form.primary.entity_id() == input)
         else {
@@ -6431,9 +6443,15 @@ impl GraphiteDocumentItem {
         let secondary = parse_css_color(&form.secondary.read(cx).text(cx));
         match (primary, secondary) {
             (Some(primary), Some(secondary)) => {
-                self.canvas_working_colors = [primary, secondary];
-                canvas.fill_colors_form = None;
-                self.focus_handle.focus(window, cx);
+                let action = GddCanvasWorkingColorAction::Set([primary, secondary]);
+                match change_canvas_working_colors(self.canvas_working_colors, action) {
+                    Ok(colors) => {
+                        self.canvas_working_colors = colors;
+                        canvas.working_colors_form = None;
+                        self.focus_handle.focus(window, cx);
+                    }
+                    Err(error) => form.error = Some(error.to_string().into()),
+                }
             }
             (None, _) => form.error = Some("Enter a valid CSS color for Primary.".into()),
             (_, None) => form.error = Some("Enter a valid CSS color for Secondary.".into()),
@@ -7452,7 +7470,7 @@ impl GraphiteDocumentItem {
             return;
         };
         let target = canvas.target.filter(|target| {
-            canvas.fill_colors_form.is_none()
+            canvas.working_colors_form.is_none()
                 && canvas.fill_press.is_none()
                 && pane.contains(&position)
                 && Some(*target) == SavedSceneTarget::measure(pane.size, window.scale_factor())
@@ -12413,9 +12431,9 @@ impl GraphiteDocumentItem {
             })
     }
 
-    fn render_scene_fill_colors(
+    fn render_scene_working_colors(
         &self,
-        form: &SavedFillColorsForm,
+        form: &SavedWorkingColorsForm,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let input = form.primary.entity_id();
@@ -12437,19 +12455,29 @@ impl GraphiteDocumentItem {
                         .bg(cx.theme().colors().editor_background)
                         .on_key_down(cx.listener(
                             move |item, event: &gpui::KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "enter"
-                                    && event.keystroke.modifiers == gpui::Modifiers::default()
-                                {
-                                    item.apply_scene_fill_colors(input, window, cx);
-                                    cx.stop_propagation();
+                                if event.keystroke.modifiers != gpui::Modifiers::default() {
+                                    return;
                                 }
+                                match event.keystroke.key.as_str() {
+                                    "enter" => item.apply_scene_working_colors(input, window, cx),
+                                    "escape" if item.close_scene_working_colors(window, cx) => {}
+                                    _ => return,
+                                }
+                                cx.stop_propagation();
                             },
                         ))
                         .child(editor.clone()),
                 )
         };
         v_flex()
-            .id("graphite-fill-colors")
+            .id("graphite-working-colors")
+            .capture_action(
+                cx.listener(|item, _: &editor::actions::Cancel, window, cx| {
+                    if item.close_scene_working_colors(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .occlude()
             .absolute()
             .bottom_12()
@@ -12464,12 +12492,12 @@ impl GraphiteDocumentItem {
             .bg(cx.theme().colors().surface_background)
             .child(field(
                 "Primary",
-                "GRAPHITE-GDD-FILL-PRIMARY-COLOR",
+                "GRAPHITE-GDD-WORKING-PRIMARY-COLOR",
                 &form.primary,
             ))
             .child(field(
                 "Secondary",
-                "GRAPHITE-GDD-FILL-SECONDARY-COLOR",
+                "GRAPHITE-GDD-WORKING-SECONDARY-COLOR",
                 &form.secondary,
             ))
             .child(
@@ -12477,37 +12505,43 @@ impl GraphiteDocumentItem {
                     .gap_2()
                     .child(
                         div()
-                            .debug_selector(|| "GRAPHITE-GDD-FILL-COLORS-SWAP".into())
-                            .child(Button::new("graphite-fill-colors-swap", "Swap").on_click(
-                                cx.listener(move |item, _, window, cx| {
-                                    item.change_scene_working_colors(
-                                        GddCanvasWorkingColorAction::Swap,
-                                        Some(input),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )),
+                            .debug_selector(|| "GRAPHITE-GDD-WORKING-COLORS-SWAP".into())
+                            .child(
+                                Button::new("graphite-working-colors-swap", "Swap").on_click(
+                                    cx.listener(move |item, _, window, cx| {
+                                        item.change_scene_working_colors(
+                                            GddCanvasWorkingColorAction::Swap,
+                                            Some(input),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
                     )
                     .child(
                         div()
-                            .debug_selector(|| "GRAPHITE-GDD-FILL-COLORS-RESET".into())
-                            .child(Button::new("graphite-fill-colors-reset", "Reset").on_click(
-                                cx.listener(move |item, _, window, cx| {
-                                    item.change_scene_working_colors(
-                                        GddCanvasWorkingColorAction::Reset,
-                                        Some(input),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )),
+                            .debug_selector(|| "GRAPHITE-GDD-WORKING-COLORS-RESET".into())
+                            .child(
+                                Button::new("graphite-working-colors-reset", "Reset").on_click(
+                                    cx.listener(move |item, _, window, cx| {
+                                        item.change_scene_working_colors(
+                                            GddCanvasWorkingColorAction::Reset,
+                                            Some(input),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            ),
                     )
-                    .child(Button::new("graphite-fill-colors-apply", "Apply").on_click(
-                        cx.listener(move |item, _, window, cx| {
-                            item.apply_scene_fill_colors(input, window, cx);
-                        }),
-                    )),
+                    .child(
+                        Button::new("graphite-working-colors-apply", "Apply").on_click(
+                            cx.listener(move |item, _, window, cx| {
+                                item.apply_scene_working_colors(input, window, cx);
+                            }),
+                        ),
+                    ),
             )
             .when_some(form.error.clone(), |view, error| {
                 view.child(Label::new(error).color(Color::Error))
@@ -14150,12 +14184,12 @@ canvas.resize_armed = !canvas.resize_armed;
                                     }))),
                         ))
                         .when_some(gradient_options, |controls, options| controls.child(options))
-                        .when(canvas.fill_armed && canvas.fill_press.is_none(), |controls| controls.child(
-                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-FILL-COLORS".into())
-                                .child(Button::new("graphite-gdd-canvas-fill-colors", "Fill Colors")
-                                    .toggle_state(canvas.fill_colors_form.is_some())
+                        .when((can_edit_vector && canvas.fill_press.is_none()) || canvas.working_colors_form.is_some(), |controls| controls.child(
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-WORKING-COLORS".into())
+                                .child(Button::new("graphite-gdd-canvas-working-colors", "Working Colors")
+                                    .toggle_state(canvas.working_colors_form.is_some())
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_fill_colors(window, cx);
+                                        item.toggle_scene_working_colors(window, cx);
                                     }))),
                         )),
                 )
@@ -14266,7 +14300,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         .child(Label::new(status.hints.join("  •  ")).size(LabelSize::Small))
                 )
             })
-            .children(canvas.fill_colors_form.as_ref().map(|form| self.render_scene_fill_colors(form, cx)))
+            .children(canvas.working_colors_form.as_ref().map(|form| self.render_scene_working_colors(form, cx)))
             .children(canvas.artwork_nudge.as_ref().map(|form| self.render_scene_artwork_nudge(form, cx)))
             .children(position_form.map(|form| self.render_scene_path_position(form, cx)))
     }
@@ -19126,7 +19160,7 @@ canvas.resize_armed = !canvas.resize_armed;
             || self
                 .scene_canvas
                 .as_ref()
-                .and_then(|canvas| canvas.fill_colors_form.as_ref())
+                .and_then(|canvas| canvas.working_colors_form.as_ref())
                 .is_some_and(|form| {
                     [&form.primary, &form.secondary]
                         .into_iter()
@@ -24433,14 +24467,7 @@ impl Render for GraphiteDocumentItem {
                 }
             }))
             .on_action(cx.listener(|item, _: &CancelCanvasFill, window, cx| {
-                if item
-                    .scene_canvas
-                    .as_ref()
-                    .is_some_and(|canvas| canvas.fill_colors_form.is_some())
-                {
-                    item.toggle_scene_fill_colors(window, cx);
-                    cx.stop_propagation();
-                } else if item.cancel_scene_fill(cx) {
+                if item.close_scene_working_colors(window, cx) || item.cancel_scene_fill(cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -33275,15 +33302,19 @@ pub(crate) mod tests {
         window.simulate_keystrokes("f");
         paint(window);
         let working_colors = item.read_with(window, |item, _| item.canvas_working_colors);
-        click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
-        enter(window, "GRAPHITE-GDD-FILL-PRIMARY-COLOR", "invalid-color");
+        click(window, "GRAPHITE-GDD-CANVAS-WORKING-COLORS");
+        enter(
+            window,
+            "GRAPHITE-GDD-WORKING-PRIMARY-COLOR",
+            "invalid-color",
+        );
         window.simulate_keystrokes("enter");
         paint(window);
         item.read_with(window, |item, cx| {
             let canvas = item.scene_canvas.as_ref().expect("native Canvas");
             assert!(
                 canvas
-                    .fill_colors_form
+                    .working_colors_form
                     .as_ref()
                     .expect("color editor")
                     .error
@@ -50373,9 +50404,18 @@ pub(crate) mod tests {
         click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
         click(window, "GRAPHITE-GDD-OPEN-CANVAS");
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
-        window.simulate_keystrokes("f");
+        window.simulate_keystrokes("h");
         paint(window);
-        click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
+        item.read_with(window, |item, _| {
+            assert!(item.scene_canvas.as_ref().expect("Canvas").gradient_armed);
+        });
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-WORKING-COLORS")
+                .is_some(),
+            "Working colors must be editable while Gradient stays active"
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-WORKING-COLORS");
         let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
         let values = ["#2080C080", "#DF781E"];
         let stored = values.map(|value| parse_css_color(value).expect("typed fixture color"));
@@ -50384,7 +50424,7 @@ pub(crate) mod tests {
                 .scene_canvas
                 .as_ref()
                 .expect("Canvas")
-                .fill_colors_form
+                .working_colors_form
                 .as_ref()
                 .expect("working colors");
             form.primary
@@ -50402,8 +50442,31 @@ pub(crate) mod tests {
             })
         };
         assert_eq!(colors(window), stored);
-        click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
-        click(window, "GRAPHITE-GDD-FILL-COLORS-SWAP");
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.gradient_armed && canvas.working_colors_form.is_none());
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-WORKING-COLORS");
+        item.update_in(window, |item, window, cx| {
+            let form = item
+                .scene_canvas
+                .as_ref()
+                .expect("Canvas")
+                .working_colors_form
+                .as_ref()
+                .expect("working colors");
+            form.primary
+                .update(cx, |field, cx| field.set_text("#123456", window, cx));
+        });
+        window.simulate_keystrokes("escape");
+        paint(window);
+        assert_eq!(colors(window), stored);
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.gradient_armed && canvas.working_colors_form.is_none());
+        });
+        click(window, "GRAPHITE-GDD-CANVAS-WORKING-COLORS");
+        click(window, "GRAPHITE-GDD-WORKING-COLORS-SWAP");
         let swapped = [stored[1], stored[0]];
         assert_eq!(colors(window), swapped);
         item.read_with(window, |item, cx| {
@@ -50411,7 +50474,7 @@ pub(crate) mod tests {
                 .scene_canvas
                 .as_ref()
                 .expect("Canvas")
-                .fill_colors_form
+                .working_colors_form
                 .as_ref()
                 .expect("working colors");
             assert_eq!(
@@ -52595,21 +52658,21 @@ pub(crate) mod tests {
             })
         };
         let [primary_color, secondary_color] = if let Some([primary, secondary]) = colors {
-            click(window, "GRAPHITE-GDD-CANVAS-FILL-COLORS");
+            click(window, "GRAPHITE-GDD-CANVAS-WORKING-COLORS");
             let edit_color = |window: &mut gpui::VisualTestContext, selector, text| {
                 click(window, selector);
                 window.dispatch_action(editor::actions::SelectAll);
                 window.simulate_input(text);
                 paint(window);
             };
-            edit_color(window, "GRAPHITE-GDD-FILL-PRIMARY-COLOR", "not-a-color");
+            edit_color(window, "GRAPHITE-GDD-WORKING-PRIMARY-COLOR", "not-a-color");
             window.simulate_keystrokes("enter");
             paint(window);
             item.read_with(window, |item, _| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 assert!(
                     canvas
-                        .fill_colors_form
+                        .working_colors_form
                         .as_ref()
                         .expect("working colors editor")
                         .error
@@ -52621,15 +52684,15 @@ pub(crate) mod tests {
                 );
             });
             assert_clean(window);
-            edit_color(window, "GRAPHITE-GDD-FILL-PRIMARY-COLOR", primary);
-            edit_color(window, "GRAPHITE-GDD-FILL-SECONDARY-COLOR", secondary);
+            edit_color(window, "GRAPHITE-GDD-WORKING-PRIMARY-COLOR", primary);
+            edit_color(window, "GRAPHITE-GDD-WORKING-SECONDARY-COLOR", secondary);
             window.simulate_keystrokes("enter");
             paint(window);
             let colors = [primary, secondary]
                 .map(|text| parse_css_color(text).expect("valid source CSS color"));
             item.read_with(window, |item, _| {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
-                assert!(canvas.fill_colors_form.is_none());
+                assert!(canvas.working_colors_form.is_none());
                 assert_eq!(item.canvas_working_colors, colors);
             });
             assert_clean(window);

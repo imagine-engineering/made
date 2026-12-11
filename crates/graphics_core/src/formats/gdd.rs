@@ -913,22 +913,41 @@ pub const DEFAULT_CANVAS_WORKING_COLORS: [Color; 2] = [Color::BLACK, Color::WHIT
 pub enum GddCanvasWorkingColorAction {
     Reset,
     Swap,
+    Set([Color; 2]),
 }
 
 pub fn change_canvas_working_colors(
     [primary_color, secondary_color]: [Color; 2],
     action: GddCanvasWorkingColorAction,
 ) -> Result<[Color; 2], GddArchiveError> {
-    let message = match action {
-        GddCanvasWorkingColorAction::Reset => ToolMessage::ResetColors,
-        GddCanvasWorkingColorAction::Swap => ToolMessage::SwapColors,
-    };
     let mut tool = ToolMessageHandler::default();
     tool.tool_state.document_tool_data = DocumentToolData {
         primary_color,
         secondary_color,
     };
-    dispatch_canvas_tool_messages(&mut tool, [message])?;
+    match action {
+        GddCanvasWorkingColorAction::Reset => {
+            dispatch_canvas_tool_messages(&mut tool, [ToolMessage::ResetColors])?;
+        }
+        GddCanvasWorkingColorAction::Swap => {
+            dispatch_canvas_tool_messages(&mut tool, [ToolMessage::SwapColors])?;
+        }
+        GddCanvasWorkingColorAction::Set([primary, secondary]) => {
+            dispatch_canvas_tool_messages(
+                &mut tool,
+                [
+                    ToolMessage::SelectWorkingColor {
+                        color: primary,
+                        primary: true,
+                    },
+                    ToolMessage::SelectWorkingColor {
+                        color: secondary,
+                        primary: false,
+                    },
+                ],
+            )?;
+        }
+    }
     let data = &tool.tool_state.document_tool_data;
     Ok([data.primary_color, data.secondary_color])
 }
