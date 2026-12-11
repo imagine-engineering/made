@@ -1309,6 +1309,7 @@ impl GddCanvasGradientGesture {
                 if saved_canvas_whole_expanse_gradient_form(
                     &self.document.network_interface,
                     target.source,
+                    false,
                 )
                 .is_none()
                 {
@@ -4922,8 +4923,8 @@ fn canvas_gradient_target(
             return Err(GddArchiveError::UnsupportedCanvasGradient);
         }
         CanvasGradientTargetKind::Geometry
-    } else if saved_canvas_whole_expanse_color(interface, layer).is_ok()
-        || saved_canvas_whole_expanse_gradient_form(interface, layer).is_some()
+    } else if saved_canvas_whole_expanse_color(interface, layer, false).is_ok()
+        || saved_canvas_whole_expanse_gradient_form(interface, layer, false).is_some()
     {
         CanvasGradientTargetKind::WholeExpanse
     } else {
@@ -4942,6 +4943,7 @@ fn canvas_gradient_target(
 fn saved_canvas_whole_expanse_gradient_form(
     interface: &NodeNetworkInterface,
     layer: LayerNodeIdentifier,
+    allow_shared_paint: bool,
 ) -> Option<GradientForm> {
     let network = interface.document_network();
     let layer_node = network.nodes.get(&layer.to_node())?;
@@ -4962,14 +4964,15 @@ fn saved_canvas_whole_expanse_gradient_form(
         else {
             return None;
         };
-        if network
-            .exports
-            .iter()
-            .chain(network.nodes.values().flat_map(|node| &node.inputs))
-            .filter(|input| input.as_node() == Some(*node_id))
-            .take(2)
-            .count()
-            != 1
+        if !allow_shared_paint
+            && network
+                .exports
+                .iter()
+                .chain(network.nodes.values().flat_map(|node| &node.inputs))
+                .filter(|input| input.as_node() == Some(*node_id))
+                .take(2)
+                .count()
+                != 1
         {
             return None;
         }
@@ -5035,10 +5038,11 @@ fn validated_canvas_gradient_chain_operation_layer(
 fn saved_canvas_whole_expanse_color(
     interface: &NodeNetworkInterface,
     layer: LayerNodeIdentifier,
+    allow_gradient_replacement: bool,
 ) -> Result<Option<Color>, GddArchiveError> {
     use graphite_math_nodes::color_value;
 
-    let unsupported = GddArchiveError::UnsupportedCanvasFill;
+    let unsupported = || GddArchiveError::UnsupportedCanvasFill;
     let node = interface
         .document_node(&layer.to_node(), &[])
         .ok_or(GddArchiveError::StaleGraphNode)?;
@@ -5046,15 +5050,41 @@ fn saved_canvas_whole_expanse_color(
         checked_saved_graphic_node(node),
         Some((_, SavedGraphicProfile::Layer(GddGraphLayerPreview::Merge)))
     ) {
-        return Err(unsupported);
+        return Err(unsupported());
     }
     // A shared Color Value must stay unchanged for its other consumers.
-    let chain = replaceable_paint_chain(layer, interface)
-        .filter(|chain| {
-            chain.attachment_input == InputConnector::layer_secondary_input(layer.to_node())
-        })
-        .ok_or(GddArchiveError::UnsupportedCanvasFill)?;
-    match (node.inputs.get(LAYER_CONTENT_INPUT), chain.nodes.as_slice()) {
+    let chain = replaceable_paint_chain(layer, interface).ok_or_else(unsupported)?;
+    let content = node.inputs.get(LAYER_CONTENT_INPUT);
+    let paint = if chain.attachment_input == InputConnector::layer_secondary_input(layer.to_node())
+    {
+        content
+    } else if allow_gradient_replacement {
+        let placement = content
+            .and_then(NodeInput::as_node)
+            .ok_or_else(unsupported)?;
+        if chain.attachment_input != InputConnector::primary_input(placement) {
+            return Err(unsupported());
+        }
+        let placement = interface
+            .document_node(&placement, &[])
+            .ok_or_else(unsupported)?;
+        if !matches!(
+            checked_saved_graphic_node(placement),
+            Some((_, SavedGraphicProfile::Transform))
+        ) || !valid_saved_gradient_transform(get_current_transform(&placement.inputs))
+        {
+            return Err(unsupported());
+        }
+        placement.inputs.first()
+    } else {
+        return Err(unsupported());
+    };
+    if allow_gradient_replacement
+        && saved_canvas_whole_expanse_gradient_form(interface, layer, true).is_some()
+    {
+        return Ok(None);
+    }
+    match (paint, chain.nodes.as_slice()) {
         (Some(NodeInput::Value { .. }), []) => Ok(None),
         (
             Some(NodeInput::Node {
@@ -5070,17 +5100,17 @@ fn saved_canvas_whole_expanse_color(
                 checked_saved_graphic_node(source),
                 Some((_, SavedGraphicProfile::ColorValue))
             ) {
-                return Err(unsupported);
+                return Err(unsupported());
             }
             let Some(TaggedValue::Color(color)) = source
                 .input(color_value::ColorInput)
                 .and_then(NodeInput::as_value)
             else {
-                return Err(unsupported);
+                return Err(unsupported());
             };
             Ok(Some(*color))
         }
-        _ => Err(unsupported),
+        _ => Err(unsupported()),
     }
 }
 
@@ -11698,9 +11728,10 @@ impl InspectedGddV1 {
         }
         let (previous, color) = match paint {
             CanvasFillPaint::Geometry(color) => (get_fill_color(layer, interface), color),
-            CanvasFillPaint::WholeExpanse(color) => {
-                (saved_canvas_whole_expanse_color(interface, layer)?, color)
-            }
+            CanvasFillPaint::WholeExpanse(color) => (
+                saved_canvas_whole_expanse_color(interface, layer, true)?,
+                color,
+            ),
         };
         if previous == Some(color) {
             return Ok(None);
@@ -11850,7 +11881,7 @@ impl InspectedGddV1 {
             .flatten()?;
         let interface = &source.network_interface;
         if target.kind == CanvasGradientTargetKind::WholeExpanse {
-            return saved_canvas_whole_expanse_gradient_form(interface, target.source);
+            return saved_canvas_whole_expanse_gradient_form(interface, target.source, false);
         }
         let fill = interface.document_node(&get_fill_id(target.source, interface)?, &[])?;
         if !matches!(
@@ -17319,7 +17350,7 @@ impl InspectedGddV1 {
                         return Err(GddArchiveError::LockedCanvasFill);
                     }
                     if matches!(edit.paint, CanvasFillPaint::WholeExpanse(_)) {
-                        saved_canvas_whole_expanse_color(interface, layer)?;
+                        saved_canvas_whole_expanse_color(interface, layer, true)?;
                     }
                     let mut responses = VecDeque::new();
                     let mut context =
@@ -17332,7 +17363,10 @@ impl InspectedGddV1 {
                         }
                         CanvasFillPaint::WholeExpanse(color) => {
                             context.color_value_set(color);
-                            (saved_canvas_whole_expanse_color(interface, layer)?, color)
+                            (
+                                saved_canvas_whole_expanse_color(interface, layer, true)?,
+                                color,
+                            )
                         }
                     };
                     if actual != Some(expected) {

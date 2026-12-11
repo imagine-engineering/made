@@ -50041,21 +50041,32 @@ pub(crate) mod tests {
     }
 
     async fn blank_paint_layer_fixture(size: DVec2) -> Vec<u8> {
+        paint_layer_fixture(size, None).await
+    }
+
+    async fn whole_expanse_gradient_fill_fixture(size: DVec2, shared: bool) -> Vec<u8> {
+        paint_layer_fixture(size, Some(shared)).await
+    }
+
+    async fn paint_layer_fixture(size: DVec2, gradient: Option<bool>) -> Vec<u8> {
         use graphite_document_graph_storage::NodeMetadataSource;
-        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_network_node_type;
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::{
+            resolve_network_node_type, resolve_proto_node_type,
+        };
         use graphite_graph_craft::document::{NodeId, NodeInput, NodeNetwork, value::TaggedValue};
         use graphite_resource::ResourceRegistry;
+        use graphite_std::{math_nodes::gradient_value, transform_nodes::transform};
 
         struct Layers;
         impl NodeMetadataSource for Layers {
             fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
-                path.is_empty() && matches!(id, NodeId(1 | 2))
+                path.is_empty() && matches!(id, NodeId(1 | 2 | 5))
             }
 
             fn reference(&self, path: &[NodeId]) -> Option<&str> {
                 match path {
                     [NodeId(1)] => Some("Artboard"),
-                    [NodeId(2)] => Some("Merge"),
+                    [NodeId(2 | 5)] => Some("Merge"),
                     _ => None,
                 }
             }
@@ -50073,15 +50084,43 @@ pub(crate) mod tests {
             ])
             .into_parts()
             .0;
-        let layer = resolve_network_node_type("Merge")
-            .expect("pinned Merge")
-            .default_node_template()
+        let merge = resolve_network_node_type("Merge").expect("pinned Merge");
+        let layer = merge
+            .node_template_input_override([
+                (gradient == Some(true)).then(|| NodeInput::node(NodeId(5), 0)),
+                gradient.map(|_| NodeInput::node(NodeId(3), 0)),
+            ])
             .into_parts()
             .0;
+        let mut nodes = HashMap::from([(NodeId(1), board), (NodeId(2), layer)]);
+        if let Some(shared) = gradient {
+            let placement = resolve_proto_node_type(transform::IDENTIFIER)
+                .expect("pinned Transform")
+                .node_template_input_override([
+                    Some(NodeInput::node(NodeId(4), 0)),
+                    Some(NodeInput::value(
+                        TaggedValue::DVec2(DVec2::new(24., 38.)),
+                        false,
+                    )),
+                ])
+                .into_parts()
+                .0;
+            let value = resolve_proto_node_type(gradient_value::IDENTIFIER)
+                .expect("pinned Gradient Value")
+                .default_node_template()
+                .into_parts()
+                .0;
+            nodes.extend([(NodeId(3), placement), (NodeId(4), value)]);
+            if shared {
+                let layer = merge
+                    .node_template_input_override([None, Some(NodeInput::node(NodeId(4), 0))])
+                    .into_parts()
+                    .0;
+                nodes.insert(NodeId(5), layer);
+            }
+        }
         let graph = NodeNetwork {
-            nodes: [(NodeId(1), board), (NodeId(2), layer)]
-                .into_iter()
-                .collect(),
+            nodes: nodes.into_iter().collect(),
             exports: vec![NodeInput::node(NodeId(1), 0)],
             ..Default::default()
         };
@@ -50113,6 +50152,14 @@ pub(crate) mod tests {
         window: &mut gpui::VisualTestContext,
         item: &Entity<GraphiteDocumentItem>,
     ) {
+        select_saved_paint_layer(window, item, None);
+    }
+
+    fn select_saved_paint_layer(
+        window: &mut gpui::VisualTestContext,
+        item: &Entity<GraphiteDocumentItem>,
+        storage_id: Option<StorageNodeId>,
+    ) {
         choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
         click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
         window.run_until_parked();
@@ -50124,17 +50171,15 @@ pub(crate) mod tests {
             form.saved_layer_rows()
                 .expect("saved layers")
                 .iter()
-                .find(|(_, layer)| !layer.is_artboard)
+                .find(|(_, layer)| {
+                    !layer.is_artboard && storage_id.is_none_or(|id| layer.storage_id == id)
+                })
                 .expect("blank Merge layer")
                 .0
         });
-        let selector = match index {
-            0 => "GRAPHITE-GDD-SAVED-LAYER-0",
-            1 => "GRAPHITE-GDD-SAVED-LAYER-1",
-            _ => panic!("expected one Artboard and one Merge layer"),
-        };
+        let selector = format!("GRAPHITE-GDD-SAVED-LAYER-{index}");
         let layer_row = window
-            .debug_bounds(selector)
+            .debug_bounds(selector.leak())
             .expect("visible blank layer")
             .center();
         click_graph_point(
@@ -50145,6 +50190,280 @@ pub(crate) mod tests {
         );
     }
 
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_005_2_workspace_fill_replaces_a_private_gradient(cx: &mut TestAppContext) {
+        check_workspace_fills_a_whole_expanse_gradient(cx, false).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_005_2_workspace_fill_preserves_a_gradient_shared_with_another_layer(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_fills_a_whole_expanse_gradient(cx, true).await;
+    }
+
+    async fn check_workspace_fills_a_whole_expanse_gradient(cx: &mut TestAppContext, shared: bool) {
+        use graphite_core_types::Color;
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::{
+            portfolio::document::{
+                graph_operation::transform_utils::get_current_transform,
+                utility_types::network_interface::storage_metadata::StorageMetadataView,
+            },
+            tool::common_functionality::graph_modification_utils::{
+                get_upstream_color_value_node_id, get_upstream_gradient_value_node_id,
+            },
+        };
+        use graphite_graph_craft::document::{
+            DocumentNodeImplementation, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::{
+            math_nodes::{color_value, gradient_value},
+            transform_nodes::transform,
+        };
+
+        #[derive(Debug, PartialEq)]
+        struct PaintSnapshot {
+            layer: StorageNodeId,
+            placement: (StorageNodeId, DAffine2),
+            gradient: Option<StorageNodeId>,
+            color: Option<(StorageNodeId, Color)>,
+            other: Option<(StorageNodeId, StorageNodeId)>,
+            gradients: Vec<(StorageNodeId, TaggedValue)>,
+        }
+
+        let inspect = |document: &DocumentMessageHandler| {
+            let interface = &document.network_interface;
+            let storage = StorageMetadataView::new(interface);
+            let id = |node| {
+                storage
+                    .storage_node_id(&[], node)
+                    .expect("saved graph node")
+            };
+            let layers = document
+                .metadata()
+                .all_layers()
+                .filter(|layer| interface.is_merge(&layer.to_node(), &[]));
+            let mut painted = None;
+            let mut other = None;
+            for layer in layers {
+                let node = interface
+                    .document_node(&layer.to_node(), &[])
+                    .expect("saved layer node");
+                let content = node
+                    .inputs
+                    .get(1)
+                    .and_then(NodeInput::as_node)
+                    .expect("paint content");
+                let content_node = interface.document_node(&content, &[]).expect("paint node");
+                if matches!(&content_node.implementation, DocumentNodeImplementation::ProtoNode(identifier) if *identifier == transform::IDENTIFIER)
+                {
+                    let gradient = get_upstream_gradient_value_node_id(layer, interface).map(id);
+                    let color = get_upstream_color_value_node_id(layer, interface).map(|source| {
+                        let Some(TaggedValue::Color(color)) = interface
+                            .document_node(&source, &[])
+                            .and_then(|node| node.input(color_value::ColorInput))
+                            .and_then(NodeInput::as_value)
+                        else {
+                            panic!("expected a typed color value");
+                        };
+                        (id(source), *color)
+                    });
+                    assert!(
+                        painted
+                            .replace((
+                                id(layer.to_node()),
+                                (id(content), get_current_transform(&content_node.inputs)),
+                                gradient,
+                                color
+                            ))
+                            .is_none()
+                    );
+                } else {
+                    let gradient = get_upstream_gradient_value_node_id(layer, interface)
+                        .expect("the other layer still has its gradient");
+                    assert!(other.replace((id(layer.to_node()), id(gradient))).is_none());
+                }
+            }
+            let (layer, placement, gradient, color) = painted.expect("saved positioned Merge");
+            let mut gradients = interface
+            .document_network()
+            .nodes
+            .iter()
+            .filter(|(_, source)| {
+                matches!(&source.implementation, DocumentNodeImplementation::ProtoNode(identifier) if *identifier == gradient_value::IDENTIFIER)
+            })
+            .map(|(node, source)| {
+                let ramp = source
+                    .input(gradient_value::GradientInput)
+                    .and_then(NodeInput::as_value)
+                    .expect("stored gradient ramp");
+                assert!(matches!(ramp, TaggedValue::GradientRamp(_)));
+                (id(*node), ramp.clone())
+            })
+            .collect::<Vec<_>>();
+            gradients.sort_by_key(|(node, _)| *node);
+            PaintSnapshot {
+                layer,
+                placement,
+                gradient,
+                color,
+                other,
+                gradients,
+            }
+        };
+
+        let size = DVec2::new(240., 180.);
+        let original = whole_expanse_gradient_fill_fixture(size, shared).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let source = PathBuf::from("/project/fill-gradient.gdd.zip");
+        filesystem
+            .write(&source, &original)
+            .await
+            .expect("write original ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(source.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open original")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite document");
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, _| {
+                inspect(
+                    item.scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .snapping_document
+                        .as_deref()
+                        .expect("rendered document"),
+                )
+            })
+        };
+        let before = current(window);
+        let source_gradient = before.gradient.expect("saved whole-expanse gradient");
+        assert!(before.color.is_none());
+        assert_eq!(before.placement.1.translation, DVec2::new(24., 38.));
+        assert_eq!(
+            before.other.map(|(_, gradient)| gradient),
+            shared.then_some(source_gradient)
+        );
+        assert_eq!(before.gradients.len(), 1);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        select_saved_paint_layer(window, &item, Some(before.layer));
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("f");
+        paint(window);
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas");
+        let (target, navigation, mode, color, revision) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.fill_armed);
+            assert_eq!(
+                item.scene_layer_selection(&canvas.revision)
+                    .iter()
+                    .map(GddGraphNode::storage_id)
+                    .collect::<Vec<_>>(),
+                [before.layer]
+            );
+            (
+                canvas.target.expect("viewport"),
+                canvas.navigation.expect("camera"),
+                item.canvas_render_mode.clone(),
+                item.canvas_working_colors[0],
+                item.model.read(cx).revision.clone(),
+            )
+        });
+        let position = navigation
+            .document_to_pane(target.logical_size())
+            .transform_point2(size / 2.);
+        let point = pane.origin + gpui::point(px(position.x as f32), px(position.y as f32));
+        window.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        paint(window);
+        item.read_with(window, |item, cx| {
+            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .fill_press
+                    .is_some(),
+                "Fill must prepare the selected layer's Gradient Value replacement"
+            );
+        });
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), before);
+        item.read_with(window, |item, cx| assert!(!item.is_dirty(cx)));
+
+        click_graph_point(window, point, gpui::MouseButton::Left, Default::default());
+        let filled = current(window);
+        assert_ne!(filled, before);
+        assert_eq!(
+            (filled.layer, filled.placement, filled.other),
+            (before.layer, before.placement, before.other)
+        );
+        assert!(filled.gradient.is_none());
+        let (new_color, actual) = filled.color.expect("saved Color Value");
+        assert_ne!(new_color, source_gradient);
+        assert_eq!(actual, color);
+        if shared {
+            assert_eq!(filled.gradients, before.gradients);
+        } else {
+            assert!(
+                filled.gradients.is_empty(),
+                "the old private Gradient Value must be removed"
+            );
+        }
+        window.dispatch_action(editor::actions::Undo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), before);
+        window.dispatch_action(editor::actions::Redo);
+        window.run_until_parked();
+        paint(window);
+        assert_eq!(current(window), filled);
+
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        let destination = PathBuf::from("/project/fill-gradient.gdd");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("reopen Fill output");
+        let output = reopened
+            .render_document_canvas(mode.target(target), Some(navigation.camera))
+            .await
+            .expect("render reopened Fill output");
+        assert_eq!(
+            inspect(
+                output
+                    .snapping_document
+                    .as_deref()
+                    .expect("reopened Canvas")
+            ),
+            filled
+        );
+        assert_eq!(
+            filesystem.load_bytes(&source).await.expect("original ZIP"),
+            original
+        );
+    }
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_005_2_workspace_fills_a_selected_blank_layer(cx: &mut TestAppContext) {
