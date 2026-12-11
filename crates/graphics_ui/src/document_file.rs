@@ -1910,6 +1910,9 @@ impl SavedSceneCanvas {
                     && self.text_style_form.is_none()
             }
             ToolType::Artboard => self.draw_armed,
+            ToolType::Pen | ToolType::Freehand | ToolType::Spline => {
+                self.ready_drawing_tool() == Some(*tool)
+            }
             _ => false,
         };
         (active
@@ -1919,6 +1922,19 @@ impl SavedSceneCanvas {
             && self.artboard_draw.is_none()
             && self.artboard_drag.is_none())
         .then_some(status)
+    }
+
+    fn ready_drawing_tool(&self) -> Option<ToolType> {
+        let path = self
+            .path_tool
+            .as_ref()
+            .filter(|path| path.drag.is_none() && self.drawing_option_form.is_none())?;
+        Some(match path.drawing_tool? {
+            GddCanvasDrawingTool::Pen => ToolType::Pen,
+            GddCanvasDrawingTool::Freehand => ToolType::Freehand,
+            GddCanvasDrawingTool::Spline => ToolType::Spline,
+            GddCanvasDrawingTool::Shape(_) => return None,
+        })
     }
 
     fn drawing_weight(&self, tool: GddCanvasDrawingTool) -> Option<f64> {
@@ -8053,6 +8069,9 @@ impl GraphiteDocumentItem {
             position_form: None,
             drag: None,
         });
+        if let Some(tool) = canvas.ready_drawing_tool() {
+            self.set_scene_ready_tool_status(tool);
+        }
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -13796,9 +13815,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || canvas.resize_armed
                             || canvas.brush_armed
                             || path_active
-                            || pen_active
-                            || freehand_active
-                            || spline_active
+                            || ((pen_active || freehand_active || spline_active) && tool_cursor.is_none())
                             || generic_shape_active
                             || line_active
                             || rectangle_active
@@ -50358,6 +50375,41 @@ pub(crate) mod tests {
         );
         click(window, "GRAPHITE-GDD-CANVAS-TEXT-CANCEL");
         check(window, "Place Text", MouseCursorIcon::Text);
+        for (selector, drawing_tool, hint) in [
+            (
+                "GRAPHITE-GDD-CANVAS-PEN-TOOL",
+                GddCanvasDrawingTool::Pen,
+                "Draw Path",
+            ),
+            (
+                "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL",
+                GddCanvasDrawingTool::Freehand,
+                "Draw Polyline",
+            ),
+            (
+                "GRAPHITE-GDD-CANVAS-SPLINE-TOOL",
+                GddCanvasDrawingTool::Spline,
+                "Draw Spline",
+            ),
+        ] {
+            click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+            click(window, selector);
+            item.read_with(window, |item, _| {
+                let selected = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref());
+                assert!(selected.is_some_and(|tool| tool.drawing_tool == Some(drawing_tool)));
+            });
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                    .is_some(),
+                "The ready drawing tool must display its pinned hints"
+            );
+            check(window, hint, MouseCursorIcon::Default);
+            check(window, "Append to Selected Layer", MouseCursorIcon::Default);
+        }
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
         item.read_with(window, |item, _| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
