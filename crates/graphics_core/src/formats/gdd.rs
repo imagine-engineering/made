@@ -3910,9 +3910,23 @@ pub struct GddCanvasDrawingGesture {
 
 impl GddCanvasDrawingGesture {
     pub fn tool_status(&self) -> Option<&GddCanvasToolStatus> {
-        self.status
-            .as_ref()
-            .filter(|status| !status.hints.is_empty())
+        self.status.as_ref().filter(|status| {
+            !status.hints.is_empty() || matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
+        })
+    }
+
+    pub fn can_swap_pen_handle(&self) -> bool {
+        self.pen_pointer_held
+    }
+
+    pub fn swap_pen_handle(
+        &mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        if !self.can_swap_pen_handle() {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
+        self.dispatch(ToolMessage::Pen(PenToolMessage::SwapHandles), pointer)
     }
 
     fn dispatch(
@@ -4044,8 +4058,15 @@ impl GddCanvasDrawingGesture {
                 Message::Defer(DeferMessage::AfterGraphRun { messages }) => {
                     pending.extend(messages)
                 }
-                response => {
+                Message::Frontend(FrontendMessage::UpdateMouseCursor { cursor }) => {
                     if let Some(status) = &mut self.status {
+                        status.cursor = cursor;
+                    }
+                }
+                response => {
+                    if let Some(status) = &mut self.status
+                        && !matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
+                    {
                         update_canvas_tool_status(status, response);
                     }
                 }
@@ -14135,6 +14156,11 @@ impl InspectedGddV1 {
                 }),
             ),
         };
+        let track_status = matches!(
+            &tool,
+            SourceCanvasDrawingTool::Freehand(_) | SourceCanvasDrawingTool::Spline(_)
+        ) || (matches!(&tool, SourceCanvasDrawingTool::Pen(_))
+            && source.is_none());
         let mut gesture = GddCanvasDrawingGesture {
             snapshot: self.snapshot.clone(),
             source,
@@ -14148,11 +14174,7 @@ impl InspectedGddV1 {
             input: InputPreprocessorMessageHandler::default(),
             pen_pointer_held: false,
             viewport,
-            status: matches!(
-                &tool,
-                SourceCanvasDrawingTool::Freehand(_) | SourceCanvasDrawingTool::Spline(_)
-            )
-            .then(GddCanvasToolStatus::default),
+            status: track_status.then(GddCanvasToolStatus::default),
             tool,
             shape: ShapeState::default(),
         };

@@ -9881,6 +9881,37 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn handle_scene_pen_tab(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.keystroke.key != "tab"
+            || event.keystroke.modifiers != gpui::Modifiers::default()
+            || !self.focus_handle.is_focused(window)
+        {
+            return false;
+        }
+        let Some(motion) = self.scene_canvas.as_ref()
+            .filter(|canvas| canvas.graph_overlay.is_none()
+                && Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision))
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .and_then(|tool| tool.drag.as_ref())
+            .filter(|drag| matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.can_swap_pen_handle()))
+            .map(|drag| drag.motion)
+        else {
+            return false;
+        };
+        event.is_held
+            || self.step_scene_click_drawing(
+                motion,
+                GddCanvasDrawingGesture::swap_pen_handle,
+                window,
+                cx,
+            )
+    }
+
     fn swap_scene_path_handles(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(tool) = self
             .scene_canvas
@@ -24245,6 +24276,7 @@ impl Render for GraphiteDocumentItem {
                 if item.delete_canvas_artboard(event, window, cx)
                     || item.nudge_scene_artboard(event, window, cx)
                     || item.handle_scene_gradient_key(event, window, cx)
+                    || item.handle_scene_pen_tab(event, window, cx)
                     || item.update_scene_path_handle_key(&event.keystroke, true, window, cx)
                     || item.handle_scene_path_transform_key(event, window, cx)
                     || item.start_scene_artwork_transform(event, window, cx)
@@ -46214,6 +46246,18 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_swaps_the_held_pen_handle(cx: &mut TestAppContext) {
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasDrawingTool::Pen,
+            None,
+            Some(PenDrawingDrag::SwapHandle),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_draws_and_saves_a_freehand_path(cx: &mut TestAppContext) {
         check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None, None)
             .await;
@@ -46272,6 +46316,7 @@ pub(crate) mod tests {
     enum PenDrawingDrag {
         MoveAnchor,
         BreakCollinearity,
+        SwapHandle,
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
@@ -46365,7 +46410,9 @@ pub(crate) mod tests {
         });
         let window_position =
             |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
-        let break_collinearity = pen_drag == Some(PenDrawingDrag::BreakCollinearity);
+        let swap_pen_handle = pen_drag == Some(PenDrawingDrag::SwapHandle);
+        let break_collinearity =
+            pen_drag == Some(PenDrawingDrag::BreakCollinearity) || swap_pen_handle;
         let move_pen_anchor = pen_drag == Some(PenDrawingDrag::MoveAnchor);
         let samples = if move_pen_anchor {
             vec![first, second]
@@ -46468,6 +46515,30 @@ pub(crate) mod tests {
                             prefer_character_input: false,
                         });
                         window.simulate_event(gpui::KeyUpEvent { keystroke: key() });
+                        if swap_pen_handle {
+                            let tab = || gpui::Keystroke::parse("tab").expect("Tab key");
+                            for is_held in [false, true] {
+                                window.simulate_event(gpui::KeyDownEvent {
+                                    keystroke: tab(),
+                                    is_held,
+                                    prefer_character_input: false,
+                                });
+                            }
+                            window.simulate_event(gpui::KeyUpEvent { keystroke: tab() });
+                            paint(window);
+                            item.read_with(window, |item, cx| {
+                                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                                let current =
+                                    Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                                assert!(
+                                    canvas.tool_status(current).is_some_and(
+                                        |status| status.cursor == MouseCursorIcon::None
+                                    ),
+                                    "Tab must switch the active Pen handle and hide its cursor"
+                                );
+                                assert!(!item.is_dirty(cx));
+                            });
+                        }
                         window.simulate_mouse_move(
                             window_position(final_handle),
                             Some(gpui::MouseButton::Left),
@@ -46478,6 +46549,17 @@ pub(crate) mod tests {
                             gpui::MouseButton::Left,
                             Default::default(),
                         );
+                        if swap_pen_handle {
+                            paint(window);
+                            item.read_with(window, |item, cx| {
+                                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                                let current =
+                                    Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                                assert!(canvas.tool_status(current).is_some_and(|status| {
+                                    status.cursor == MouseCursorIcon::Default
+                                }));
+                            });
+                        }
                     } else {
                         click_graph_point(
                             window,
@@ -46761,6 +46843,48 @@ pub(crate) mod tests {
                     vector.colinear_manipulators.is_empty(),
                     "C must break the current Pen join before completing the path"
                 );
+            }
+            if swap_pen_handle {
+                use graphite_std::vector_types::kurbo;
+
+                let middle_id = points
+                    .iter()
+                    .find_map(|(id, point)| point.abs_diff_eq(middle, 1e-3).then_some(*id))
+                    .expect("middle anchor");
+                let point_vector = |vector: kurbo::Vec2| DVec2::new(vector.x, vector.y);
+                let (in_geometry, start_id) = vector
+                    .segment_iter()
+                    .find_map(|(_, geometry, start, end)| {
+                        (end == middle_id).then_some((geometry, start))
+                    })
+                    .expect("incoming segment");
+                let (out_geometry, end_id) = vector
+                    .segment_iter()
+                    .find_map(|(_, geometry, start, end)| {
+                        (start == middle_id).then_some((geometry, end))
+                    })
+                    .expect("outgoing segment");
+                let in_handle = match in_geometry {
+                    kurbo::PathSeg::Cubic(curve) => point_vector(curve.p2 - curve.p3),
+                    kurbo::PathSeg::Quad(curve) => point_vector(curve.p1 - curve.p2),
+                    other => panic!("Missing incoming handle: {other:?}"),
+                };
+                let out_handle = match out_geometry {
+                    kurbo::PathSeg::Cubic(curve) => point_vector(curve.p1 - curve.p0),
+                    kurbo::PathSeg::Quad(curve) => point_vector(curve.p1 - curve.p0),
+                    other => panic!("Missing outgoing handle: {other:?}"),
+                };
+                let start = vector
+                    .point_domain
+                    .position_from_id(start_id)
+                    .expect("start anchor");
+                let end = vector
+                    .point_domain
+                    .position_from_id(end_id)
+                    .expect("end anchor");
+                let direction = (end - start).normalize();
+                assert!(out_handle.normalize().abs_diff_eq(direction, 1e-3));
+                assert!(in_handle.normalize().perp_dot(direction).abs() > 0.1);
             }
             if !pen {
                 let interface = &document.network_interface;
