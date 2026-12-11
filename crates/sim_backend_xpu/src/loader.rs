@@ -905,7 +905,7 @@ fn query_device_facts(
         ))?;
     let name_bytes = properties.name[..name_end]
         .iter()
-        .map(|character| *character as u8)
+        .map(|character| u8::from_ne_bytes(character.to_ne_bytes()))
         .collect::<Vec<_>>();
     let name = std::str::from_utf8(&name_bytes)
         .map_err(|_| XpuLoadError::InvalidDeviceProperties("device name is not UTF-8"))?
