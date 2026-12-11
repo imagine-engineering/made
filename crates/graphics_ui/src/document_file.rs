@@ -45098,12 +45098,56 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn at_gra_path_016_2_workspace_sets_the_selected_path_anchor_x(cx: &mut TestAppContext) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Coordinate(XY::X)).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Coordinate {
+                axis: XY::X,
+                target: NativePathCoordinateTarget::CubicAnchor,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
     async fn at_gra_path_017_2_workspace_sets_the_selected_path_handle_y(cx: &mut TestAppContext) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Coordinate(XY::Y)).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Coordinate {
+                axis: XY::Y,
+                target: NativePathCoordinateTarget::CubicControl,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_016_2_workspace_sets_x_on_a_collinear_path_control(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Coordinate {
+                axis: XY::X,
+                target: NativePathCoordinateTarget::CollinearControl,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_017_2_workspace_sets_y_on_a_quadratic_path_end_anchor(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Coordinate {
+                axis: XY::Y,
+                target: NativePathCoordinateTarget::QuadraticEnd,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -51237,6 +51281,13 @@ pub(crate) mod tests {
         Handles,
     }
 
+    enum NativePathCoordinateTarget {
+        CubicAnchor,
+        CubicControl,
+        CollinearControl,
+        QuadraticEnd,
+    }
+
     enum NativePathTopologyTest {
         Pen,
         ConnectedContour,
@@ -51276,7 +51327,10 @@ pub(crate) mod tests {
             cancel_on_tool_switch: bool,
             use_segment: bool,
         },
-        Coordinate(XY),
+        Coordinate {
+            axis: XY,
+            target: NativePathCoordinateTarget,
+        },
         Nudge {
             use_segment: bool,
             rapid: bool,
@@ -51343,6 +51397,22 @@ pub(crate) mod tests {
                 None,
                 SavedVectorFixturePath::FullWithThirdCurve {
                     collinear: false,
+                    short_handle: false,
+                },
+            )
+            .await
+        } else if matches!(
+            edit,
+            NativePathTopologyTest::Coordinate {
+                target: NativePathCoordinateTarget::CollinearControl,
+                ..
+            },
+        ) {
+            saved_vector_fixture_with_path(
+                None,
+                None,
+                SavedVectorFixturePath::FullWithThirdCurve {
+                    collinear: true,
                     short_handle: false,
                 },
             )
@@ -53109,31 +53179,85 @@ pub(crate) mod tests {
                 before.segment_domain.end_point()
             );
             transformed
-        } else if let NativePathTopologyTest::Coordinate(axis) = edit {
-            use graphite_std::vector::misc::ManipulatorPointId;
+        } else if let NativePathTopologyTest::Coordinate { axis, target } = edit {
+            use graphite_std::{vector::misc::ManipulatorPointId, vector_types::kurbo::PathSeg};
 
             let position_control = "GRAPHITE-GDD-CANVAS-PATH-POSITION";
             assert!(window.debug_bounds(position_control).is_none());
-            choose_point(window, *joining);
-            let point = match axis {
-                XY::X => ManipulatorPointId::Anchor(*joining),
-                XY::Y => {
-                    let handle = item.read_with(window, |item, cx| {
+            let (point, related_control) = match target {
+                NativePathCoordinateTarget::CubicAnchor => {
+                    choose_point(window, *joining);
+                    (ManipulatorPointId::Anchor(*joining), None)
+                }
+                NativePathCoordinateTarget::QuadraticEnd => {
+                    let (segment, _, _, end) = before
+                        .segment_iter()
+                        .find(|(_, geometry, _, _)| matches!(geometry, PathSeg::Quad(_)))
+                        .expect("quadratic contour");
+                    let pan_start = pane.center();
+                    let pan_end = pan_start - gpui::point(px(0.), px(120.));
+                    window.simulate_mouse_down(
+                        pan_start,
+                        gpui::MouseButton::Middle,
+                        Default::default(),
+                    );
+                    window.simulate_mouse_move(
+                        pan_end,
+                        gpui::MouseButton::Middle,
+                        Default::default(),
+                    );
+                    window.simulate_mouse_up(
+                        pan_end,
+                        gpui::MouseButton::Middle,
+                        Default::default(),
+                    );
+                    window.run_until_parked();
+                    paint(window);
+                    choose_point(window, end);
+                    (
+                        ManipulatorPointId::Anchor(end),
+                        Some(ManipulatorPointId::PrimaryHandle(segment)),
+                    )
+                }
+                NativePathCoordinateTarget::CubicControl
+                | NativePathCoordinateTarget::CollinearControl => {
+                    let (segment, ..) =
+                        if matches!(target, NativePathCoordinateTarget::CollinearControl) {
+                            segment_at(window, 2)
+                        } else {
+                            first_segment(window)
+                        };
+                    let point = if matches!(target, NativePathCoordinateTarget::CollinearControl) {
+                        assert!(before.colinear(ManipulatorPointId::PrimaryHandle(segment)));
+                        ManipulatorPointId::PrimaryHandle(segment)
+                    } else {
+                        ManipulatorPointId::EndHandle(segment)
+                    };
+                    click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+                    click(window, "MENU_ITEM-All Handles");
+                    let position = item.read_with(window, |item, cx| {
                         let (archive, document, artwork) =
                             item.scene_path_context(cx).expect("selected source Path");
-                        let (segment, ..) = before.segment_iter().next().expect("first cubic");
-                        let point = ManipulatorPointId::EndHandle(segment);
                         archive
                             .canvas_path_handle_markers(document, &artwork)
                             .expect("visible handles")
                             .into_iter()
                             .find(|handle| handle.point == point)
-                            .expect("incoming cubic handle")
+                            .expect("source control")
+                            .position
                     });
-                    pick(window, handle.position);
-                    handle.point
+                    pick(window, position);
+                    (point, None)
                 }
             };
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Path tool");
+                assert_eq!(tool.selected, [point]);
+            });
             click(window, position_control);
             let transform = DAffine2::from_translation(origin) * curve_to_artboard;
             let original_position =
@@ -53220,11 +53344,22 @@ pub(crate) mod tests {
                 if point
                     .as_anchor()
                     .is_some_and(|anchor| anchor == start || anchor == end)
-                    || point == ManipulatorPointId::EndHandle(id)
+                    || point.as_handle().is_some_and(|handle| handle.segment == id)
                 {
                     continue;
                 }
                 assert_eq!(actual_geometry, geometry);
+            }
+            if let Some(control) = related_control {
+                let original = control.get_position(&before).expect("original control");
+                let edited = control.get_position(&positioned).expect("edited control");
+                let delta = transform
+                    .inverse()
+                    .transform_vector2(expected - original_position);
+                assert!(edited.abs_diff_eq(original + delta, 1e-8));
+            }
+            if matches!(target, NativePathCoordinateTarget::CollinearControl) {
+                assert!(!positioned.colinear(point));
             }
             positioned
         } else if let NativePathTopologyTest::Close(selection) = edit {
