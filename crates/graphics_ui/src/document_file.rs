@@ -179,6 +179,8 @@ actions!(
         CancelTransferCurveDrag,
         /// Cancels an active Path anchor drag on the Canvas.
         CancelCanvasPathAnchorDrag,
+        /// Cancels the active Graphite artwork selection box.
+        CancelCanvasArtworkBox,
         /// Swaps the active Path handle selection to its opposing handle.
         SwapCanvasPathHandle,
         /// Breaks the saved Path at the selected anchor.
@@ -319,6 +321,11 @@ pub(crate) fn init(cx: &mut App) {
             "escape",
             CancelTransferCurveDrag,
             Some("GraphiteTransferCurveDrag"),
+        ),
+        gpui::KeyBinding::new(
+            "escape",
+            CancelCanvasArtworkBox,
+            Some("GraphiteCanvasArtworkBox"),
         ),
         gpui::KeyBinding::new(
             "escape",
@@ -1343,6 +1350,7 @@ struct SavedSceneCanvas {
     draw_armed: bool,
     selected_artboard: Option<StorageNodeId>,
     artwork_hit: Option<GddCanvasArtworkHit>,
+    artwork_box: Option<SavedSceneArtworkBox>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     path_nudges: Option<SavedScenePathNudges>,
     path_editing_mode: CanvasPathEditingMode,
@@ -1385,6 +1393,15 @@ struct SavedSceneCanvas {
     brush_error: Option<SharedString>,
     can_draw_artboard: bool,
     frame: SavedSceneFrame,
+}
+
+struct SavedSceneArtworkBox {
+    pane: gpui::Bounds<gpui::Pixels>,
+    frame: Arc<RenderImage>,
+    start: GddCanvasPathPointer,
+    end: GddCanvasPathPointer,
+    moved: bool,
+    cancelled: bool,
 }
 
 enum CanvasNudgeRequest {
@@ -1449,7 +1466,7 @@ struct SavedCanvasTextDraft {
     font_preview: NodeOutputPreview,
 }
 
-fn canvas_text_pointer(
+fn canvas_path_pointer(
     position: gpui::Point<gpui::Pixels>,
     modifiers: gpui::Modifiers,
 ) -> GddCanvasPathPointer {
@@ -2131,6 +2148,9 @@ impl SavedSceneCanvas {
     }
 
     fn clear_canvas_vector_tools(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        if let Some(artwork_box) = &mut self.artwork_box {
+            artwork_box.cancelled = true;
+        }
         drop(self.take_path_anchor_drag(window.as_deref_mut(), cx));
         self.clear_fill_hover(window, cx);
         self.path_tool = None;
@@ -3530,6 +3550,7 @@ impl GraphiteDocumentItem {
             draw_armed: false,
             selected_artboard: None,
             artwork_hit: None,
+            artwork_box: None,
             path_tool: None,
             path_nudges: None,
             path_editing_mode: CanvasPathEditingMode::default(),
@@ -3942,6 +3963,17 @@ impl GraphiteDocumentItem {
                 Some("The Canvas changed before the render mode was ready. Try again.".into());
         }
         if retry || revision_changed || target_changed {
+            if let Some(artwork_box) = &mut canvas.artwork_box
+                && !artwork_box.cancelled
+            {
+                artwork_box.cancelled = true;
+                if artwork_box.moved {
+                    self.copy_feedback = Some((
+                        "The Canvas changed during box selection. Try again.".into(),
+                        Color::Error,
+                    ));
+                }
+            }
             canvas.fill_press = None;
             canvas.text_press = None;
             canvas.text_style_form = None;
@@ -5911,7 +5943,7 @@ impl GraphiteDocumentItem {
         if !pane.contains(&event.position) {
             return true;
         }
-        let start = canvas_text_pointer(event.position - pane.origin, event.modifiers);
+        let start = canvas_path_pointer(event.position - pane.origin, event.modifiers);
         let resize = (|| -> anyhow::Result<_> {
             let Some(visibility) = canvas
                 .overlay_visibility(self.model.read(cx))
@@ -5973,7 +6005,7 @@ impl GraphiteDocumentItem {
         let Some(resize) = &mut press.resize else {
             return false;
         };
-        let pointer = canvas_text_pointer(event.position - pane.origin, event.modifiers);
+        let pointer = canvas_path_pointer(event.position - pane.origin, event.modifiers);
         if let Err(error) = resize.move_pointer(pointer) {
             self.copy_feedback = Some((error.to_string().into(), Color::Error));
         } else {
@@ -6018,7 +6050,7 @@ impl GraphiteDocumentItem {
         }
         let target = view.target;
         let revision = self.model.read(cx).revision.clone();
-        let pointer = canvas_text_pointer(event.position - pane.origin, event.modifiers);
+        let pointer = canvas_path_pointer(event.position - pane.origin, event.modifiers);
         if let Some(resize) = resize {
             return self.finish_scene_text_bounds(*resize, pointer, view, revision, window, cx);
         }
@@ -10481,10 +10513,17 @@ impl GraphiteDocumentItem {
             && let NodeCopyPanel::Ready(form) = &self.node_copy
             && Arc::ptr_eq(&form.revision, &canvas.revision)
             && form.pending_canvas_source.is_none()
-            && let Some(node) = form.selected_node()
-            && node.is_document_layer(document)
         {
-            selection.push(node.clone());
+            selection.extend(
+                form.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, node)| {
+                        (form.selected == Some(*index) || form.node_selection.contains(index))
+                            && node.is_document_layer(document)
+                    })
+                    .map(|(_, node)| node.clone()),
+            );
         }
         if selection
             .iter()
@@ -11554,6 +11593,187 @@ impl GraphiteDocumentItem {
             cx.notify();
         }
         cancelled
+    }
+
+    fn start_scene_artwork_box(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((archive, document)) = self.scene_vector_document(cx) else {
+            return false;
+        };
+        let start = canvas_path_pointer(event.position - pane.origin, event.modifiers);
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            canvas.select_tool_active()
+                && canvas.artwork_transform.is_none()
+                && canvas.artwork_nudge.is_none()
+                && Arc::ptr_eq(&canvas.instance, instance)
+                && canvas.target == SavedSceneTarget::measure(pane.size, window.scale_factor())
+                && pane.contains(&event.position)
+                && event.click_count == 1
+                && !start.control
+        }) else {
+            return false;
+        };
+        let SavedSceneFrame::Ready(frame) = &canvas.frame else {
+            return false;
+        };
+        if archive
+            .hit_test_canvas_artwork(document, start.position)
+            .is_some()
+        {
+            return false;
+        }
+        let artwork_box = SavedSceneArtworkBox {
+            pane,
+            frame: frame.clone(),
+            start,
+            end: start,
+            moved: false,
+            cancelled: false,
+        };
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        canvas.artwork_box = Some(artwork_box);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn move_scene_artwork_box(
+        &mut self,
+        instance: &Arc<()>,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.pressed_button != Some(gpui::MouseButton::Left) {
+            return false;
+        }
+        let Some(artwork_box) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))
+            .and_then(|canvas| canvas.artwork_box.as_mut())
+        else {
+            return false;
+        };
+        if !artwork_box.cancelled {
+            artwork_box.end =
+                canvas_path_pointer(event.position - artwork_box.pane.origin, event.modifiers);
+            artwork_box.moved |= artwork_box
+                .start
+                .position
+                .distance(artwork_box.end.position)
+                > graphite_editor::consts::DRAG_THRESHOLD;
+            if artwork_box.moved {
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    fn finish_scene_artwork_box(
+        &mut self,
+        instance: &Arc<()>,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(artwork_box) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))
+            .and_then(|canvas| canvas.artwork_box.take())
+        else {
+            return false;
+        };
+        let end = canvas_path_pointer(event.position - artwork_box.pane.origin, event.modifiers);
+        if !artwork_box.cancelled
+            && !artwork_box.moved
+            && artwork_box.start.position.distance(end.position)
+                <= graphite_editor::consts::DRAG_THRESHOLD
+        {
+            return false;
+        }
+
+        cx.stop_propagation();
+        cx.notify();
+        if artwork_box.cancelled
+            || artwork_box.start.position.distance(end.position)
+                <= graphite_editor::consts::DRAG_THRESHOLD
+            || artwork_box.pane != pane
+            || !pane.contains(&event.position)
+        {
+            return true;
+        }
+        let Some((archive, document)) = self.scene_vector_document(cx) else {
+            return true;
+        };
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            canvas.select_tool_active()
+                && matches!(&canvas.frame, SavedSceneFrame::Ready(frame) if Arc::ptr_eq(frame, &artwork_box.frame))
+        }) else {
+            return true;
+        };
+        let Some(target) = canvas.target.filter(|target| {
+            Some(*target) == SavedSceneTarget::measure(pane.size, window.scale_factor())
+        }) else {
+            return true;
+        };
+        let current_selection = self.scene_selected_artwork(canvas, document);
+        match archive.select_canvas_artwork_box(
+            document,
+            (target.logical_size(), target.scale),
+            [artwork_box.start, end],
+            &current_selection,
+        ) {
+            Ok(ids) => {
+                self.show_node_copy(None, window, cx);
+                if let NodeCopyPanel::Ready(form) = &mut self.node_copy
+                    && form.active_network.is_some()
+                {
+                    form.select_network(None);
+                }
+                self.select_layer_storage_ids(&ids, window, cx);
+                let hit = self
+                    .scene_vector_document(cx)
+                    .and_then(|(archive, document)| {
+                        let NodeCopyPanel::Ready(form) = &self.node_copy else {
+                            return None;
+                        };
+                        let node = form.selected_node()?;
+                        archive.canvas_artwork_selection(document, node.storage_id())
+                    });
+                if let Some(canvas) = &mut self.scene_canvas {
+                    canvas.artwork_hit = hit;
+                }
+                self.copy_feedback = None;
+            }
+            Err(error) => self.copy_feedback = Some((error.to_string().into(), Color::Error)),
+        }
+        true
+    }
+
+    fn cancel_scene_artwork_box(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(artwork_box) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.artwork_box.as_mut())
+        else {
+            return false;
+        };
+        artwork_box.cancelled = true;
+        if artwork_box.moved {
+            self.copy_feedback = Some(("Box selection cancelled.".into(), Color::Muted));
+        }
+        cx.notify();
+        true
     }
 
     fn pick_scene_node(
@@ -13951,7 +14171,9 @@ canvas.resize_armed = !canvas.resize_armed;
                     )
                     .when(!graph_overlay_open && !artwork_menu_open, |pane| pane.on_click(
                         cx.listener(move |item, event: &gpui::ClickEvent, window, cx| {
-                            if let Some(pane) = pick_bounds.get() {
+                            if !matches!(event, gpui::ClickEvent::Mouse(mouse) if mouse.up.button != gpui::MouseButton::Left)
+                                && let Some(pane) = pick_bounds.get()
+                            {
                                 item.pick_scene_node(
                                     &pick_instance,
                                     pane,
@@ -13973,6 +14195,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     || item.start_scene_gradient(&move_instance, pane, event, window, cx)
                                     || item.start_scene_path_anchor(&move_instance, pane, event, window, cx)
                                     || item.start_scene_brush(&move_instance, pane, event, window, cx)
+                                    || item.start_scene_artwork_box(&move_instance, pane, event, window, cx)
                                 {
                                     return;
                                 }
@@ -14207,6 +14430,22 @@ canvas.resize_armed = !canvas.resize_armed;
                             .maybe_menu(move |window, cx| Self::scene_artwork_menu(&artwork_menu_item, window, cx))
                             .trigger(|_, _, _| div().absolute()),
                     )
+                    .when_some(canvas.artwork_box.as_ref().filter(|region| current && show_overlays && !region.cancelled && region.moved), |pane, region| {
+                        let start = region.start.position.min(region.end.position);
+                        let size = (region.end.position - region.start.position).abs();
+                        use graphite_editor::consts::{COLOR_OVERLAY_BLUE, COLOR_OVERLAY_BLUE_05};
+
+                        let stroke = gpui::Rgba::try_from(COLOR_OVERLAY_BLUE).ok();
+                        let fill = gpui::Rgba::try_from(COLOR_OVERLAY_BLUE_05).ok();
+                        pane.child(
+                            div().absolute()
+                                .left(px(start.x as f32)).top(px(start.y as f32))
+                                .w(px(size.x as f32)).h(px(size.y as f32))
+                                .when_some(stroke, |outline, stroke| outline.border_1().border_color(stroke))
+                                .when_some(fill, |outline, fill| outline.bg(fill))
+                                .debug_selector(|| "GRAPHITE-GDD-CANVAS-ARTWORK-BOX".into())
+                        )
+                    })
                     .when_some(eyedropper_preview, |pane, preview| pane.child(preview))
                     .when_some(canvas.gradient_stop_form.as_ref(), |pane, form| {
                         pane.child(self.render_scene_gradient_stop_color(form, cx))
@@ -14690,6 +14929,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         || item.move_scene_eyedropper(&move_instance, pane, event, cx)
                         || item.move_scene_gradient(&move_instance, pane, event, cx)
                         || item.move_scene_path_anchor(&move_instance, pane, event, window, cx)
+                        || item.move_scene_artwork_box(&move_instance, event, cx)
                     {
                         return;
                     }
@@ -14807,6 +15047,13 @@ canvas.resize_armed = !canvas.resize_armed;
                             window,
                             cx,
                         ) || item.finish_scene_fill(&release_instance, pane, event, window, cx)
+                            || item.finish_scene_artwork_box(
+                                &release_instance,
+                                pane,
+                                event,
+                                window,
+                                cx,
+                            )
                             || item.finish_scene_path_anchor(
                                 &release_instance,
                                 pane,
@@ -14845,6 +15092,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || item.cancel_scene_pen_segment(window, cx)
                             || item.end_scene_pen_path_between_anchors(window, cx)
                             || item.cancel_scene_path_anchor(window, cx)
+                            || item.cancel_scene_artwork_box(cx)
                             || item.cancel_scene_brush(window, cx)
                             || item.cancel_scene_artboard_edit(window, cx))
                     {
@@ -24298,6 +24546,14 @@ impl Render for GraphiteDocumentItem {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasPan"
                 }
                 Some(canvas)
+                    if canvas
+                        .artwork_box
+                        .as_ref()
+                        .is_some_and(|region| !region.cancelled) =>
+                {
+                    "GraphiteGdd GraphiteCanvas GraphiteCanvasArtworkBox"
+                }
+                Some(canvas)
                     if canvas.artboard_drag.is_some() || canvas.artboard_draw.is_some() =>
                 {
                     "GraphiteGdd GraphiteCanvas GraphiteCanvasArtboardEdit"
@@ -24775,6 +25031,13 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
+            .on_action(cx.listener(|item, _: &CancelCanvasArtworkBox, _, cx| {
+                if item.cancel_scene_artwork_box(cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|item, _: &CancelTransferCurveDrag, _, cx| {
                 if item.cancel_transfer_curve_drag(cx) {
                     cx.stop_propagation();
@@ -59542,17 +59805,29 @@ pub(crate) mod tests {
     async fn at_gra_view_013_2_workspace_picks_f_vector_source_layer_paths(
         cx: &mut TestAppContext,
     ) {
-        check_f_vector_canvas_selection(cx, false).await;
+        check_f_vector_canvas_selection(cx, false, false).await;
     }
 
     #[gpui::test]
     async fn at_gra_tool_001_2_workspace_switches_to_select_without_committing_a_path_drag(
         cx: &mut TestAppContext,
     ) {
-        check_f_vector_canvas_selection(cx, true).await;
+        check_f_vector_canvas_selection(cx, true, false).await;
     }
 
-    async fn check_f_vector_canvas_selection(cx: &mut TestAppContext, activate_tool: bool) {
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_001_2_workspace_box_selects_f_vector_layers(cx: &mut TestAppContext) {
+        for working_copy in [false, true] {
+            check_f_vector_canvas_selection(cx, working_copy, true).await;
+        }
+    }
+
+    async fn check_f_vector_canvas_selection(
+        cx: &mut TestAppContext,
+        activate_tool: bool,
+        select_box: bool,
+    ) {
         let SavedVectorFixture {
             original,
             origin,
@@ -59659,6 +59934,142 @@ pub(crate) mod tests {
         };
         click_point(window, curve_point);
         assert_selected(window, curve.storage_id);
+        let drag_artwork_box = |window: &mut gpui::VisualTestContext, start, end, modifiers| {
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, modifiers);
+            window.simulate_mouse_move(end, gpui::MouseButton::Left, modifiers);
+            window.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
+            window.run_until_parked();
+            paint(window);
+        };
+        if select_box && !activate_tool {
+            let (pane, _) = pane_point(window, curve_point);
+            let start = pane.origin + gpui::point(px(8.), px(8.));
+            let end =
+                pane.origin + gpui::point(pane.size.width - px(8.), pane.size.height - px(8.));
+            drag_artwork_box(window, start, end, Default::default());
+            assert_selected(window, curve.storage_id);
+        }
+        if select_box && activate_tool {
+            let (pane, _) = pane_point(window, curve_point);
+            let start = pane.origin + gpui::point(px(8.), px(8.));
+            let end =
+                pane.origin + gpui::point(pane.size.width - px(8.), pane.size.height - px(8.));
+            item.read_with(window, |item, cx| {
+                let (archive, document) = item.scene_vector_document(cx).expect("editable Canvas");
+                assert!(
+                    archive
+                        .hit_test_canvas_artwork(document, logical_vector(start - pane.origin))
+                        .is_none()
+                );
+            });
+            let assert_box_selection = |window: &mut gpui::VisualTestContext,
+                                        expected: &[StorageNodeId],
+                                        action: &str| {
+                item.read_with(window, |item, cx| {
+                    let (_, document) = item.scene_vector_document(cx).expect("editable Canvas");
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas view");
+                    let selected = item
+                        .scene_selected_artwork(canvas, document)
+                        .iter()
+                        .map(GddGraphNode::storage_id)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(
+                        selected,
+                        expected.iter().copied().collect(),
+                        "Unexpected F-VECTOR selection after {action}"
+                    );
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                    assert!(
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("working archive")
+                            .history_len()
+                            == contents.history_len()
+                    );
+                    assert!(!item.is_dirty(cx));
+                });
+            };
+            drag_artwork_box(window, start, end, Default::default());
+            assert_box_selection(window, &[group.storage_id], "covering the group");
+
+            let (_, rectangle_center) = pane_point(window, rectangle_point);
+            let rectangle_corner = rectangle_center + gpui::point(px(36.), px(36.));
+            drag_artwork_box(window, start, rectangle_corner, Default::default());
+            assert_box_selection(window, &[rectangle.storage_id], "touching the rectangle");
+            click_point(window, curve_point);
+            drag_artwork_box(
+                window,
+                start,
+                rectangle_corner,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            assert_box_selection(
+                window,
+                &[curve.storage_id, rectangle.storage_id],
+                "Shift-add",
+            );
+            drag_artwork_box(
+                window,
+                start,
+                rectangle_corner,
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            );
+            assert_box_selection(window, &[], "Alt-subtracting the touched group descendants");
+            click_point(window, curve_point);
+            assert_selected(window, curve.storage_id);
+            for keyboard in [true, false] {
+                window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+                window.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Default::default());
+                paint(window);
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-ARTWORK-BOX")
+                        .is_some()
+                );
+                if keyboard {
+                    window.simulate_keystrokes("escape");
+                } else {
+                    click_graph_point(window, end, gpui::MouseButton::Right, Default::default());
+                }
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                let cancellation = if keyboard { "Escape" } else { "right-click" };
+                assert_box_selection(window, &[curve.storage_id], cancellation);
+                item.read_with(window, |item, _| {
+                    assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Muted)) if message.as_ref() == "Box selection cancelled."), "Missing box cancellation feedback for {cancellation}");
+                });
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-ARTWORK-BOX")
+                        .is_none()
+                );
+            }
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+            window.simulate_mouse_move(end, Some(gpui::MouseButton::Left), Default::default());
+            window.simulate_resize(gpui::size(px(1320.), px(960.)));
+            window.run_until_parked();
+            paint(window);
+            window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+            window.run_until_parked();
+            paint(window);
+            assert_box_selection(window, &[curve.storage_id], "releasing on a resized Canvas");
+            item.read_with(window, |item, _| {
+                assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error)) if message.as_ref() == "The Canvas changed during box selection. Try again."));
+            });
+            window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+            window.run_until_parked();
+            paint(window);
+            click_point(window, curve_point);
+            assert_selected(window, curve.storage_id);
+        }
         if activate_tool {
             assert!(
                 window

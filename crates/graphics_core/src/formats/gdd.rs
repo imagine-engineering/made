@@ -420,6 +420,8 @@ pub enum GddArchiveError {
     InvalidRectangleCorners,
     #[error("Fill requires editable vector artwork or a supported color layer.")]
     UnsupportedCanvasFill,
+    #[error("The Graphite Canvas cannot select artwork in this region.")]
+    UnsupportedCanvasArtworkBoxSelection,
     #[error("The Gradient tool requires supported editable vector artwork.")]
     UnsupportedCanvasGradient,
     #[error("The Gradient target layer is locked.")]
@@ -11958,6 +11960,98 @@ impl InspectedGddV1 {
         }
         let layer = document.click_based_on_position(point)?;
         self.canvas_artwork_hit_for_layer(document, layer)
+    }
+
+    pub fn select_canvas_artwork_box(
+        &self,
+        document: &DocumentMessageHandler,
+        (viewport_size, viewport_scale): (DVec2, f64),
+        [start, end]: [GddCanvasPathPointer; 2],
+        selection: &[GddGraphNode],
+    ) -> Result<Vec<StorageNodeId>, GddArchiveError> {
+        use graphite_editor::messages::{
+            portfolio::document::utility_types::nodes::SelectedNodes,
+            tool::tool_messages::select_tool::filter_nested_selection,
+        };
+        use graphite_std::math::quad::Quad;
+
+        if !start.position.is_finite()
+            || !end.position.is_finite()
+            || start.control
+            || !viewport_size.is_finite()
+            || viewport_size.min_element() <= 0.
+            || !viewport_scale.is_finite()
+            || viewport_scale <= 0.
+            || self
+                .hit_test_canvas_artwork(document, start.position)
+                .is_some()
+        {
+            return Err(GddArchiveError::UnsupportedCanvasArtworkBoxSelection);
+        }
+        if selection.iter().any(|node| {
+            !Arc::ptr_eq(&self.snapshot, &node.snapshot) || !node.network_path.is_empty()
+        }) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+
+        let mut viewport = ViewportMessageHandler::default();
+        viewport.process_message(
+            ViewportMessage::Update {
+                x: 0.,
+                y: 0.,
+                width: viewport_size.x,
+                height: viewport_size.y,
+                scale: viewport_scale,
+            },
+            &mut VecDeque::new(),
+            (),
+        );
+        let region = Quad::from_box([start.position, end.position]);
+        let touched: HashSet<_> = document
+            .intersect_quad_no_artboards(region, &viewport)
+            .collect();
+        let metadata = document.metadata();
+        let interface = &document.network_interface;
+        let storage = StorageMetadataView::new(interface);
+        let prior = SelectedNodes(
+            metadata
+                .all_layers()
+                .map(LayerNodeIdentifier::to_node)
+                .filter(|node| {
+                    storage.storage_node_id(&[], *node).is_some_and(|id| {
+                        selection.iter().any(|selected| id == selected.storage_id())
+                    })
+                })
+                .collect(),
+        );
+
+        // The native canvas picks the deepest layer. Use the source box intersection and
+        // nesting rule directly so a detached tool cannot start a transform on a hidden gizmo.
+        let layers = if end.alt {
+            prior
+                .selected_layers(metadata)
+                .filter(|layer| {
+                    !touched
+                        .iter()
+                        .any(|selected| layer.starts_with(*selected, metadata))
+                })
+                .collect()
+        } else {
+            let mut layers = filter_nested_selection(metadata, &touched);
+            if start.shift || start.alt {
+                layers.extend(prior.selected_visible_and_unlocked_layers(interface));
+            }
+            layers
+        };
+        metadata
+            .all_layers()
+            .filter(|layer| layers.contains(layer))
+            .map(|layer| {
+                storage
+                    .storage_node_id(&[], layer.to_node())
+                    .ok_or(GddArchiveError::StaleGraphNode)
+            })
+            .collect()
     }
 
     fn detached_canvas_fill_document(
