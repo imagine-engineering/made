@@ -718,6 +718,8 @@ struct BlockingWorkerPluginProvider {
     entered: AtomicBool,
 }
 
+const WORKER_LOSS_RESPONSE_HOLD: Duration = Duration::from_secs(6);
+
 #[derive(Default)]
 struct WorkerLossProvider {
     calls: AtomicUsize,
@@ -735,7 +737,7 @@ impl ProviderRequestActuator for WorkerLossProvider {
             .check_active()
             .map_err(|error| PluginServiceActuatorError::new(error.to_string()))?;
         if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            std::thread::sleep(Duration::from_secs(6));
+            std::thread::sleep(WORKER_LOSS_RESPONSE_HOLD);
         }
         context
             .check_active()
@@ -4146,6 +4148,7 @@ mod bfl_legacy_png_process_probe {
 
     const NODE: &str = "FluxProUltraImageNode";
     const NAMESPACE: &str = "zed.sim.provider.bfl";
+    const WORKER_LOSS_THEN_RETRY: u8 = 10;
     const PNG: &[u8] = include_bytes!("../fixtures/providers/bfl/downloaded-image.png");
 
     fn bfl_probe_manifest(digest: String) -> Result<PluginManifest, Box<dyn Error>> {
@@ -4290,6 +4293,7 @@ mod bfl_legacy_png_process_probe {
         calls: AtomicUsize,
         response: Vec<u8>,
         cancel_after_request: Option<CancellationToken>,
+        hold_first_response_for_worker_loss: bool,
     }
     impl ProviderRequestActuator for BflPngActuator {
         fn execute(
@@ -4315,7 +4319,11 @@ mod bfl_legacy_png_process_probe {
                     "scripted BFL development request identity mismatch",
                 ));
             }
-            self.calls.fetch_add(1, Ordering::AcqRel);
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            if self.hold_first_response_for_worker_loss && call == 0 {
+                // Keep the provider response outstanding until the fixture worker exits.
+                std::thread::sleep(WORKER_LOSS_RESPONSE_HOLD);
+            }
             if let Some(cancellation) = &self.cancel_after_request {
                 cancellation.cancel();
             }
@@ -4459,7 +4467,7 @@ mod bfl_legacy_png_process_probe {
             .ok_or("provider binding is absent")?
             .bindings_sha256
             .clone();
-        let (_asset_directory, assets) = worker_plugin_assets()?;
+        let (asset_directory, assets) = worker_plugin_assets()?;
         let clock = Arc::new(WorkerPluginClock::new(Instant::now()));
         let cancellation = CancellationToken::default();
         let scripted_response = match mode {
@@ -4493,6 +4501,7 @@ mod bfl_legacy_png_process_probe {
             calls: AtomicUsize::new(0),
             response: scripted_response,
             cancel_after_request: matches!(mode, 2 | 9).then(|| cancellation.clone()),
+            hold_first_response_for_worker_loss: mode == WORKER_LOSS_THEN_RETRY,
         });
         let cost_issuer = Arc::new(ProviderCostAcceptanceIssuer::generate(clock.utc_now())?);
         let cost_authority = Arc::new(ProviderCostApprovalAuthority::new(
@@ -4518,13 +4527,25 @@ mod bfl_legacy_png_process_probe {
             PluginRngPolicy::new(RngProfileVersion::V2, RngAlgorithm::Philox4x32_10, 21_078),
         );
         let receipt_issuer = Arc::new(ProviderResultReceiptIssuer::generate(clock.utc_now())?);
-        let launch = WorkerLaunchConfig::new(
+        let loss_marker = asset_directory.path().join("bfl-worker-loss-once.marker");
+        let mut launch = WorkerLaunchConfig::new(
             env!("CARGO_BIN_EXE_sim_plugin_worker_fixture"),
             profile_id,
             WorkerId(Uuid::from_u128(0x21079)),
             "worker-provider-v1",
             8 * 1024 * 1024 * 1024,
         );
+        if mode == WORKER_LOSS_THEN_RETRY {
+            launch.arguments = vec![
+                "--exit-after-ms-once".to_owned(),
+                "5000".to_owned(),
+                "--exit-marker".to_owned(),
+                loss_marker
+                    .to_str()
+                    .ok_or("worker loss marker path is not UTF-8")?
+                    .to_owned(),
+            ];
+        }
         let boundary = ComponentExecutionBoundary::private_worker(
             PrivateWorkerPluginExecutor::new_with_provider_authorities(
                 launch,
@@ -4578,26 +4599,31 @@ mod bfl_legacy_png_process_probe {
             "https://fixture.invalid/v1/generate",
         )
         .map_err(|error| format!("provider approval identity is invalid: {error}"))?;
-        let cost_approval = ProviderCostApproval::new(
-            TEST_PROFILE_ID,
-            TEST_PROFILE_ID,
-            COMPILED_PLAN_SHA256,
-            NODE,
-            0,
-            manifest.identifier.clone(),
-            component_digest,
-            binding_sha256,
-            "fixture",
-            "https://fixture.invalid/v1/generate",
-            &price_badge,
-            ProviderPriceBound::new("USD", 1_000_000)?,
-            clock.utc_now() + Duration::from_secs(30),
-            ProviderCostNonce::new([0x79; 32])?,
-        )
-        .map_err(|error| format!("provider cost approval construction failed: {error}"))?;
-        cost_authority
-            .approve(cost_approval)
-            .map_err(|error| format!("provider cost approval admission failed: {error}"))?;
+        let approve = |nonce| -> Result<(), Box<dyn Error>> {
+            let cost_approval = ProviderCostApproval::new(
+                TEST_PROFILE_ID,
+                TEST_PROFILE_ID,
+                COMPILED_PLAN_SHA256,
+                NODE,
+                0,
+                manifest.identifier.clone(),
+                component_digest.clone(),
+                binding_sha256.clone(),
+                "fixture",
+                "https://fixture.invalid/v1/generate",
+                &price_badge,
+                ProviderPriceBound::new("USD", 1_000_000)?,
+                clock.utc_now() + Duration::from_secs(30),
+                ProviderCostNonce::new(nonce)?,
+            )
+            .map_err(|error| format!("provider cost approval construction failed: {error}"))?;
+            cost_authority
+                .approve(cost_approval)
+                .map_err(|error| format!("provider cost approval admission failed: {error}"))?;
+
+            Ok(())
+        };
+        approve([0x79; 32])?;
 
         let prompt_id = PromptId(Uuid::from_u128(0x2107_9001));
         let attempt_id = AttemptId(Uuid::from_u128(0x2107_9002));
@@ -4631,7 +4657,47 @@ mod bfl_legacy_png_process_probe {
                 }),
             )
             .await;
-        if !matches!(mode, 0 | 5) {
+        let (outcome, context, store, cancellation) = if mode == WORKER_LOSS_THEN_RETRY {
+            let failure = outcome.expect_err("worker loss must abort the in-flight PNG invocation");
+            assert!(
+                failure.message.contains("worker"),
+                "unexpected BFL worker loss: {failure:?}"
+            );
+            assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+            assert!(loss_marker.try_exists()?);
+            assert_eq!(generation.len(), 0);
+            assert_eq!(context.scratch.in_use_bytes(), 0);
+            assert_eq!(
+                context
+                    .compute_session()?
+                    .backend()
+                    .memory_snapshot()
+                    .current_bytes,
+                0
+            );
+
+            let retry_attempt_id = AttemptId(Uuid::from_u128(0x2107_9004));
+            let retry_store = generation.handle_store_for_attempt(retry_attempt_id);
+            let retry_cancellation = CancellationToken::default();
+            let retry_context = provider_node_context(
+                prompt_id,
+                retry_attempt_id,
+                NodeId(NODE.to_owned()),
+                retry_cancellation.clone(),
+                retry_store.clone(),
+                COMPILED_PLAN_SHA256,
+            )?;
+            approve([0x7a; 32])?;
+            let recovered = registry
+                .node(NODE)
+                .ok_or("provider binding disappeared during worker recovery")?
+                .execute(retry_context.clone(), bfl_probe_inputs("fixture prompt"))
+                .await;
+            (recovered, retry_context, retry_store, retry_cancellation)
+        } else {
+            (outcome, context, store, cancellation)
+        };
+        if !matches!(mode, 0 | 5 | WORKER_LOSS_THEN_RETRY) {
             let failure = outcome
                 .expect_err("invalid response/contract, forged receipt or cancellation must fail");
             assert!(!failure.message.is_empty());
@@ -4656,6 +4722,7 @@ mod bfl_legacy_png_process_probe {
             );
             return Ok(());
         }
+        let expected_calls = if mode == WORKER_LOSS_THEN_RETRY { 2 } else { 1 };
         let outcome = outcome?;
         let NodeOutcome::Values {
             outputs, effects, ..
@@ -4705,7 +4772,7 @@ mod bfl_legacy_png_process_probe {
             0
         );
         assert_eq!(context.scratch.in_use_bytes(), 0);
-        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+        assert_eq!(provider.calls.load(Ordering::Acquire), expected_calls);
 
         let replay_generation = NativeHandleStoreGeneration::new()?;
         let replay_store =
@@ -4727,7 +4794,7 @@ mod bfl_legacy_png_process_probe {
             .await
             .expect_err("spent cost approval must deny replay before provider actuation");
         assert!(replay.message.contains("cost") || replay.message.contains("denied"));
-        assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+        assert_eq!(provider.calls.load(Ordering::Acquire), expected_calls);
         Ok(())
     }
 
@@ -4784,6 +4851,26 @@ mod bfl_legacy_png_process_probe {
             "signed legacy PNG process probe failed: {result:?}"
         );
     }
+    #[gpui::test(seed = 43779)]
+    #[ignore = "requires coordinator-built distinct signed legacy BFL PNG process probe"]
+    async fn bfl_legacy_png_process_recovers_from_worker_loss_and_retries(
+        executor: BackgroundExecutor,
+    ) {
+        executor.allow_parking();
+        let result: Result<(), Box<dyn Error>> = async {
+            exercise_bfl_png_process(
+                ProfileId(Uuid::parse_str(TEST_PROFILE_ID)?),
+                WORKER_LOSS_THEN_RETRY,
+            )
+            .await
+        }
+        .await;
+        assert!(
+            result.is_ok(),
+            "signed legacy PNG worker recovery failed: {result:?}"
+        );
+    }
+
     #[gpui::test(seed = 43774)]
     #[ignore = "requires coordinator-built distinct signed legacy BFL PNG process probe"]
     async fn bfl_signed_png_probe_manifest_identity_mismatch_is_rejected(

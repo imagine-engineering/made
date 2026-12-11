@@ -167,8 +167,20 @@ scripted provider responses.
 
 The process checks cover checked PNG publication after receipt settlement,
 rejection and rollback, late cancellation, structured image compatibility,
-and rejection of a mismatched manifest. Registry deployment applies the
-default one-tick epoch deadline during preflight, which can interrupt the
-manifest call. Task 437 remains open for deployment timing stability,
-production guest integration, full native media, worker restart, and
-application verification.
+and rejection of a mismatched manifest. The worker-loss case holds the first
+provider response during an actual worker exit. It checks that the attempt
+publishes nothing, then submits a fresh request through the replacement worker
+with a new fixture cost approval. The retry must settle its receipt and
+publish the exact PNG pixels. An attempt to reuse the spent approval is
+rejected before another provider call.
+
+```sh
+cargo test --locked -p sim_test_support --test plugin_e2e \
+  bfl_legacy_png_process_probe::bfl_legacy_png_process_recovers_from_worker_loss_and_retries \
+  -- --exact --ignored
+```
+
+Registry deployment applies the default one-tick epoch deadline during
+preflight, which can interrupt the manifest call. Task 437 remains open for
+deployment timing stability, production guest integration, full native media,
+and application verification.
