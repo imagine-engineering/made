@@ -310,7 +310,7 @@ pub(crate) enum CanvasPathTarget {
     },
     MoveSegments {
         gesture: Box<GddCanvasPathDragGesture>,
-        segment: SegmentId,
+        target: CanvasPathSelectionTarget,
         previous: Vec<SegmentId>,
         previous_points: Vec<ManipulatorPointId>,
         moved: bool,
@@ -332,6 +332,10 @@ impl CanvasPathTarget {
                 group_point,
                 ..
             } => group_point.or_else(|| gesture.selected_handle()),
+            Self::MoveSegments {
+                target: CanvasPathSelectionTarget::Point(point),
+                ..
+            } => Some(*point),
             Self::MoldSegment { .. }
             | Self::MoveSegments { .. }
             | Self::Transform(_)
