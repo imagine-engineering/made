@@ -46375,6 +46375,24 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_holds_and_releases_alt_during_a_pen_handle_drag(
+        cx: &mut TestAppContext,
+    ) {
+        for release_before_mouse_up in [false, true] {
+            check_workspace_draws_and_saves_a_new_path(
+                cx,
+                GddCanvasDrawingTool::Pen,
+                None,
+                Some(PenDrawingInteraction::AltHandle {
+                    release_before_mouse_up,
+                }),
+            )
+            .await;
+        }
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_draws_and_saves_a_freehand_path(cx: &mut TestAppContext) {
         check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None, None)
             .await;
@@ -46438,6 +46456,7 @@ pub(crate) mod tests {
         EndWithEscape,
         EndWithRightClick,
         RemovePreviousHandle(&'static str),
+        AltHandle { release_before_mouse_up: bool },
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
@@ -46531,6 +46550,12 @@ pub(crate) mod tests {
         });
         let window_position =
             |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
+        let alt_handle = match pen_interaction {
+            Some(PenDrawingInteraction::AltHandle {
+                release_before_mouse_up,
+            }) => Some(release_before_mouse_up),
+            _ => None,
+        };
         let swap_pen_handle = pen_interaction == Some(PenDrawingInteraction::SwapHandle);
         let break_collinearity =
             pen_interaction == Some(PenDrawingInteraction::BreakCollinearity) || swap_pen_handle;
@@ -46657,7 +46682,54 @@ pub(crate) mod tests {
                 }
                 for &point in &samples[1..] {
                     window.simulate_mouse_move(window_position(point), None, Default::default());
-                    if break_collinearity && point == middle {
+                    if point == middle
+                        && let Some(release_before_mouse_up) = alt_handle
+                    {
+                        let direction = second - first;
+                        let initial_handle = middle + direction / 6.;
+                        let final_handle = middle + direction / 3.;
+                        let alt = gpui::Modifiers {
+                            alt: true,
+                            ..Default::default()
+                        };
+                        let modifier_change = |window: &mut gpui::VisualTestContext, modifiers| {
+                            window.simulate_event(gpui::ModifiersChangedEvent {
+                                modifiers,
+                                capslock: Default::default(),
+                            });
+                        };
+                        window.simulate_mouse_down(
+                            window_position(middle),
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                        );
+                        window.simulate_mouse_move(
+                            window_position(initial_handle),
+                            Some(gpui::MouseButton::Left),
+                            Default::default(),
+                        );
+                        modifier_change(window, alt);
+                        window.simulate_mouse_move(
+                            window_position(final_handle),
+                            Some(gpui::MouseButton::Left),
+                            alt,
+                        );
+                        if release_before_mouse_up {
+                            modifier_change(window, Default::default());
+                        }
+                        window.simulate_mouse_up(
+                            window_position(final_handle),
+                            gpui::MouseButton::Left,
+                            if release_before_mouse_up {
+                                Default::default()
+                            } else {
+                                alt
+                            },
+                        );
+                        if !release_before_mouse_up {
+                            modifier_change(window, Default::default());
+                        }
+                    } else if break_collinearity && point == middle {
                         let direction = second - first;
                         let initial_handle = middle + direction / 4.;
                         let final_handle = initial_handle + direction.perp() / 2.;
@@ -47096,7 +47168,7 @@ pub(crate) mod tests {
             });
         }
 
-        let midpoint = if break_collinearity {
+        let midpoint = if break_collinearity || alt_handle.is_some() {
             middle
         } else {
             (first + if pen { second } else { middle }) / 2.
@@ -47132,6 +47204,39 @@ pub(crate) mod tests {
                     vector.colinear_manipulators.is_empty(),
                     "C must break the current Pen join before completing the path"
                 );
+            }
+            if let Some(release_before_mouse_up) = alt_handle {
+                use graphite_std::vector_types::kurbo::PathSeg;
+
+                let middle_id = points
+                    .iter()
+                    .find_map(|(id, point)| point.abs_diff_eq(middle, 1e-3).then_some(*id))
+                    .expect("middle anchor");
+                let handle_length = |incoming| {
+                    vector
+                        .segment_iter()
+                        .find_map(|(_, segment, start, end)| {
+                            if (incoming && end != middle_id) || (!incoming && start != middle_id) {
+                                return None;
+                            }
+                            match (segment, incoming) {
+                                (PathSeg::Cubic(curve), true) => Some(curve.p2.distance(curve.p3)),
+                                (PathSeg::Cubic(curve), false) => Some(curve.p0.distance(curve.p1)),
+                                (PathSeg::Quad(curve), true) => Some(curve.p1.distance(curve.p2)),
+                                (PathSeg::Quad(curve), false) => Some(curve.p0.distance(curve.p1)),
+                                _ => None,
+                            }
+                        })
+                        .expect("Pen handle")
+                };
+                let incoming = handle_length(true);
+                let outgoing = handle_length(false);
+                let expected_ratio = if release_before_mouse_up { 1. } else { 0.5 };
+                assert!(
+                    (incoming / outgoing - expected_ratio).abs() < 1e-3,
+                    "Alt must hold the opposite Pen handle length until release: incoming={incoming}, outgoing={outgoing}, expected ratio={expected_ratio}"
+                );
+                assert!(!vector.colinear_manipulators.is_empty());
             }
             if remove_previous_handle.is_some() {
                 use graphite_std::vector_types::kurbo;
