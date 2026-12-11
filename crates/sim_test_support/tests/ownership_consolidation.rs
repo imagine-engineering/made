@@ -918,7 +918,6 @@ fn task391_dinov2_has_one_crate_private_backbone_owner() -> Result<(), Box<dyn s
     }
     assert!(da3.contains("backbone.project_state_tensor"));
     assert!(da3.contains("get_intermediate_layers_da3"));
-    assert!(!moge.contains("NativeDino2Backbone"));
     assert!(moge.contains("\"mask_token\":              \"embeddings.mask_token\""));
     assert!(owner.contains("use_mask_token"));
     assert!(owner.contains("embeddings.mask_token"));
@@ -1052,10 +1051,16 @@ fn task391_dinov2_has_one_crate_private_backbone_owner() -> Result<(), Box<dyn s
         row.iter()
             .any(|field| field == "authoritative_owner_confirmed")
     );
-    assert!(
-        row.iter()
-            .any(|field| field.contains("canonical@crates/sim_model/src/dino2.rs"))
-    );
+    for binding in [
+        "canonical@crates/sim_model/src/dino2.rs",
+        "adapter@crates/sim_model/src/depth_anything_3.rs",
+        "adapter@crates/sim_model/src/moge.rs",
+    ] {
+        assert!(
+            row.iter().any(|field| field.contains(binding)),
+            "DINOv2 ownership catalog omits {binding}"
+        );
+    }
     Ok(())
 }
 
