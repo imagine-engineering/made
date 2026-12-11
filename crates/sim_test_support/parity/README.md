@@ -28,6 +28,19 @@ records which native media, node, runtime, and worker fixture checks ran. A
 `partial` report records those results while leaving full catalog coverage,
 visual application verification, and signed target codec qualification open.
 
+## Provider source oracles
+
+Run a provider's `generate_source_contract.py --check` with the pinned ComfyUI
+source checkout in the layout used by the generator. Generators that accept
+`--source-root` can use that option to select the same pinned tree elsewhere.
+
+The byte comparison includes captured dependency provenance. The reference
+profile is Linux x86-64 with CPython 3.12.14, Torch 2.8.0+cpu, NumPy 1.26.4,
+Pillow 12.3.0, aiohttp 3.11.8, and Pydantic 2.13.5. Run the checks with
+network access disabled after installing the dependencies. A match verifies
+the checked-in source fixture. Guest deployment, native media, and application
+checks have separate acceptance criteria.
+
 The sampler all-target suite checks the native compute closure against two
 live patch conformance receipts. Run these commands from the same checkout
 with the pinned ComfyUI sources:
