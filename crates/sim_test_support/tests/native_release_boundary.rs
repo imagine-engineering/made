@@ -135,6 +135,8 @@ fn cargo_metadata(workspace_root: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     let output = smol::block_on(async {
         smol::process::Command::new(env!("CARGO"))
             .args(["metadata", "--locked", "--format-version", "1"])
+            // The receipt destination must not change the captured dependency metadata.
+            .env_remove("CARGO_TARGET_DIR")
             .current_dir(workspace_root)
             .output()
             .await
