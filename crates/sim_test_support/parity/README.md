@@ -62,6 +62,27 @@ attempt completes with the fixture's exact typed text. The test uses scripted
 responses and fixture trust. Image execution and release qualification have
 separate acceptance criteria.
 
+## SD15 model and sampler recovery in GPUI
+
+Generate a fresh worker handoff from the pinned SD15 fixture, then run the
+two phase-specific GPUI tests against that handoff.
+
+```sh
+mkdir -p target/comfy-parity &&
+SIM_SD15_GPUI_EVIDENCE_DIR=$(mktemp -d "$PWD/target/comfy-parity/sd15-recovery.XXXXXXXX") &&
+export SIM_SD15_GPUI_EVIDENCE_DIR &&
+cargo test --locked -p sim_test_support --test native_diffusion_e2e val_native_e2e_002 -- --exact &&
+cargo test --locked -p sim_ui --features test-support --test native_diffusion_interaction \
+  val_recovery_003_gpui_ -- --ignored --test-threads=1
+```
+
+The fixture worker waits at the completed model or sampler boundary until the
+test observes the corresponding progress over IPC. GPUI projects the real
+worker interruption and issues an explicit retry. Each retry must commit the
+same PNG bytes as the pinned worker run. The evidence directory retains the
+model and sampler receipts and their PNGs. Packaged desktop fault trials and
+signed accelerator replacement have separate acceptance criteria.
+
 ## CUDA SDK header verification
 
 Place the six reviewed headers from the Linux x86-64 wheels in the

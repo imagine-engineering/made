@@ -4,15 +4,16 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sim_runtime::{
-    AssetNamespace, AssetRoots, AssetService, AttemptEventKind, AttemptState,
+    AssetNamespace, AssetRoots, AssetService, AttemptEvent, AttemptEventKind, AttemptState,
     CanonicalClipCacheIdentities, CanonicalConditioningCacheIdentities,
     CanonicalNativeDiffusionCacheIdentities, CanonicalVaeCacheIdentities, CompiledPlan,
-    ExecutionControlCommand, ExecutionControlCommandKind, ExecutionController, ExecutionDataSource,
-    ExecutionEventBus, ExecutionFailure, ExecutionOutputAvailability, ExecutionPresentationOwner,
-    ExecutionPresentationService, ExecutionSnapshotStatus, NATIVE_IMAGE_REGISTRY_VERSION,
-    NativeDiffusionBundle, NativeDiffusionProvider, NativeExecutionController,
-    NativeExecutionControllerConfig, NativeImageRuntimeError, ProfileId, SelectionMode,
-    WorkerLaunchConfig, WorkflowStorageProvider, compile_native_diffusion_workflow,
+    ExecutionCommandOutcome, ExecutionControlCommand, ExecutionControlCommandKind,
+    ExecutionController, ExecutionDataSource, ExecutionEventBus, ExecutionFailure,
+    ExecutionOutputAvailability, ExecutionPresentationOwner, ExecutionPresentationService,
+    ExecutionSnapshotStatus, NATIVE_IMAGE_REGISTRY_VERSION, NativeDiffusionBundle,
+    NativeDiffusionProvider, NativeExecutionController, NativeExecutionControllerConfig,
+    NativeImageRuntimeError, ProfileId, SelectionMode, WorkerLaunchConfig, WorkflowStorageProvider,
+    compile_native_diffusion_workflow,
 };
 use sim_tensor::{CancellationToken, CpuBackend, ExecutionContext};
 use sim_types::{AttemptId, WorkerId};
@@ -22,7 +23,7 @@ use sim_ui::{
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -304,10 +305,50 @@ struct Sd15WorkerHandoff {
 #[gpui::test(seed = 37038)]
 #[ignore = "requires the fresh VAL-NATIVE-E2E-002 worker handoff"]
 fn val_native_e2e_002_gpui(cx: &mut TestAppContext) {
-    execute_sd15_in_gpui(cx).expect("execute the pinned SD15 workflow through the GPUI graph");
+    execute_sd15_in_gpui(cx, None)
+        .expect("execute the pinned SD15 workflow through the GPUI graph");
 }
 
-fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
+#[gpui::test(seed = 37039)]
+#[ignore = "requires the fresh VAL-NATIVE-E2E-002 worker handoff"]
+fn val_recovery_003_gpui_model(cx: &mut TestAppContext) {
+    execute_sd15_in_gpui(cx, Some(Sd15RecoveryPhase::Model))
+        .expect("recover the pinned SD15 model attempt in GPUI");
+}
+
+#[gpui::test(seed = 37040)]
+#[ignore = "requires the fresh VAL-NATIVE-E2E-002 worker handoff"]
+fn val_recovery_003_gpui_sampler(cx: &mut TestAppContext) {
+    execute_sd15_in_gpui(cx, Some(Sd15RecoveryPhase::Sampler))
+        .expect("recover the pinned SD15 sampler attempt in GPUI");
+}
+
+#[derive(Clone, Copy)]
+enum Sd15RecoveryPhase {
+    Model,
+    Sampler,
+}
+
+impl Sd15RecoveryPhase {
+    fn node_id(self) -> &'static str {
+        match self {
+            Self::Model => "1",
+            Self::Sampler => "5",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Sampler => "sampler",
+        }
+    }
+}
+
+fn execute_sd15_in_gpui(
+    cx: &mut TestAppContext,
+    recovery: Option<Sd15RecoveryPhase>,
+) -> Result<()> {
     let evidence_directory = std::env::var_os("SIM_SD15_GPUI_EVIDENCE_DIR")
         .map(PathBuf::from)
         .context("SIM_SD15_GPUI_EVIDENCE_DIR must identify the fresh worker handoff")?;
@@ -361,16 +402,25 @@ fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
     ];
     worker.working_directory = Some(directory.path().to_path_buf());
     worker.environment = vec![("PATH".to_owned(), String::new())];
+    if let Some(phase) = recovery {
+        worker.environment.extend([
+            (
+                "SIM_TEST_RECOVERY_PAUSE_NODE".to_owned(),
+                phase.node_id().to_owned(),
+            ),
+            ("SIM_TEST_RECOVERY_AWAIT_EXIT".to_owned(), "1".to_owned()),
+        ]);
+    }
     worker.policy.ready_timeout = Duration::from_secs(30);
     let config = NativeExecutionControllerConfig::new(assets, presentation.clone(), worker, true)?
         .with_reduced_fixture_model_resources_for_test();
     let worker_bus = ExecutionEventBus::new(128)?;
     let events = worker_bus.subscribe();
     let projection_bus = ExecutionEventBus::new(128)?;
-    let controller = NativeExecutionController::start(config, worker_bus)
+    let controller = NativeExecutionController::start(config, worker_bus.clone())
         .context("start the private SD15 fixture worker")?;
 
-    cx.update(|cx| -> Result<()> {
+    let model = cx.update(|cx| -> Result<_> {
         cx.set_global(db::AppDatabase::test_new());
         workspace::AppState::test(cx);
         sim_ui::init_for_profile(PROFILE, cx);
@@ -387,8 +437,8 @@ fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
             model.attach_profile_event_bus(PROFILE, projection_bus.clone(), cx);
             Ok(())
         })?;
-        cx.set_global(GlobalExecutionUiModel(model));
-        Ok(())
+        cx.set_global(GlobalExecutionUiModel(model.clone()));
+        Ok(model)
     })?;
 
     let graph = GraphWorkspaceModel::open(
@@ -436,58 +486,90 @@ fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
                 )
             })
     })?;
-    // The real worker runs outside GPUI's simulated clock. Relay its events on the test thread.
-    let worker_events = std::thread::scope(|scope| -> Result<_> {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let worker_receiver = &events;
-        let attempt_id = attempt.attempt_id;
-        let reader = scope.spawn(move || {
-            let collect_events = || -> Result<Vec<_>> {
-                let mut worker_events = Vec::new();
-                loop {
-                    let event = worker_receiver.recv_blocking()?;
-                    if event.attempt_id != attempt_id {
-                        continue;
-                    }
-                    let terminal = matches!(
-                        event.kind,
-                        AttemptEventKind::Succeeded
-                            | AttemptEventKind::Failed { .. }
-                            | AttemptEventKind::Cancelled
-                            | AttemptEventKind::Interrupted { .. }
-                            | AttemptEventKind::RecoveryInterrupted { .. }
-                    );
-                    worker_events.push(event);
-                    if terminal {
-                        return Ok(worker_events);
-                    }
-                }
-            };
-            sender.send(collect_events())
-        });
-        let result = receiver.recv_timeout(Duration::from_secs(600));
-        events.close();
-        reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("SD15 worker event reader panicked"))??;
-        result.with_context(|| format!("waiting for terminal SD15 attempt {attempt_id:?}"))?
-    })?;
-    let terminal = worker_events.last().context("no SD15 worker events")?;
-    ensure!(
-        terminal.kind == AttemptEventKind::Succeeded,
-        "SD15 worker ended with {:?}",
-        terminal.kind
-    );
-    for event in worker_events {
+    let initial_attempt = attempt.attempt_id;
+    let initial_events = await_sd15_terminal(
+        &events,
+        initial_attempt,
+        recovery.map(|phase| (phase, directory.path())),
+    )?;
+    let terminal_kind = initial_events
+        .last()
+        .context("no SD15 worker events")?
+        .kind
+        .clone();
+    for event in initial_events {
         projection_bus.publish(event)?;
     }
     window.run_until_parked();
-    let state = item
+    let initial_state = item
         .read_with(window, |item, cx| {
             item.active_execution_presentation_for_test(cx)
         })
-        .context("the graph should retain the terminal SD15 attempt")?;
-    ensure!(state.attempt_id == attempt.attempt_id && state.state == AttemptState::Succeeded);
+        .context("the graph omitted the terminal SD15 attempt")?;
+    ensure!(initial_state.attempt_id == initial_attempt);
+
+    let state = if let Some(phase) = recovery {
+        ensure!(
+            matches!(
+                terminal_kind,
+                AttemptEventKind::Interrupted { .. } | AttemptEventKind::RecoveryInterrupted { .. }
+            ),
+            "SD15 {} fault ended with {:?}",
+            phase.name(),
+            terminal_kind
+        );
+        ensure!(
+            initial_state.state == AttemptState::Interrupted && initial_state.outputs.is_empty()
+        );
+        ensure!(
+            fs::read_dir(directory.path().join("output"))?
+                .next()
+                .is_none()
+        );
+        let retry_events = worker_bus.subscribe();
+        let ack = model.update(window, |model, cx| {
+            let snapshot = model.shared_service().snapshot(PROFILE)?;
+            ensure!(
+                snapshot.attempts.len() == 1,
+                "SD15 fault started an implicit retry"
+            );
+            Ok::<_, anyhow::Error>(model.retry(PROFILE, initial_attempt, cx)?)
+        })?;
+        let ExecutionCommandOutcome::Accepted {
+            assigned_attempt_id: Some(retry_id),
+        } = ack.outcome
+        else {
+            anyhow::bail!(
+                "SD15 {} retry was rejected: {:?}",
+                phase.name(),
+                ack.outcome
+            );
+        };
+        ensure!(retry_id != initial_attempt);
+        let retry_events = await_sd15_terminal(&retry_events, retry_id, None)?;
+        let terminal = retry_events.last().context("no SD15 retry events")?;
+        ensure!(
+            terminal.kind == AttemptEventKind::Succeeded,
+            "SD15 retry ended with {:?}",
+            terminal.kind
+        );
+        for event in retry_events {
+            projection_bus.publish(event)?;
+        }
+        window.run_until_parked();
+        let retried = model
+            .read_with(window, |model, _| model.attempt(PROFILE, retry_id))?
+            .context("GPUI omitted the retried SD15 attempt")?;
+        ensure!(retried.attempt_id == retry_id && retried.retry_of == Some(initial_attempt));
+        retried
+    } else {
+        ensure!(
+            terminal_kind == AttemptEventKind::Succeeded,
+            "SD15 worker ended with {terminal_kind:?}"
+        );
+        initial_state
+    };
+    ensure!(state.state == AttemptState::Succeeded);
     let [output] = state.outputs.as_slice() else {
         anyhow::bail!(
             "expected exactly one committed SD15 output, got {:?}",
@@ -513,6 +595,32 @@ fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
         output_sha256 == handoff.output_sha256,
         "SD15 output bytes differed from the worker E2E"
     );
+    if let Some(phase) = recovery {
+        fs::write(
+            evidence_directory.join(format!("sd15-{}-retry.png", phase.name())),
+            &output_bytes,
+        )?;
+        let receipt = json!({
+            "validation_id": "VAL-RECOVERY-003",
+            "scope": "cpu-sd15-gpui-controlled-worker-exit",
+            "phase": phase.name(),
+            "node_id": phase.node_id(),
+            "workflow_sha256": handoff.workflow_sha256,
+            "output_sha256": output_sha256,
+            "interrupted_attempt_id": initial_attempt,
+            "retry_attempt_id": state.attempt_id,
+            "cases": {
+                "worker_phase_confirmed_over_ipc": true,
+                "graph_projects_interruption_without_output": true,
+                "explicit_retry_commits_exact_png": true,
+            },
+        });
+        fs::write(
+            evidence_directory.join(format!("val-recovery-003-gpui-{}.json", phase.name())),
+            serde_json::to_vec_pretty(&receipt)?,
+        )?;
+        return Ok(());
+    }
     fs::write(
         evidence_directory.join("sd15-gpui-output.png"),
         &output_bytes,
@@ -533,4 +641,61 @@ fn execute_sd15_in_gpui(cx: &mut TestAppContext) -> Result<()> {
         serde_json::to_vec_pretty(&receipt)?,
     )?;
     Ok(())
+}
+
+fn await_sd15_terminal(
+    events: &smol::channel::Receiver<AttemptEvent>,
+    attempt_id: AttemptId,
+    recovery: Option<(Sd15RecoveryPhase, &Path)>,
+) -> Result<Vec<AttemptEvent>> {
+    // The private worker runs outside GPUI's simulated clock.
+    std::thread::scope(|scope| -> Result<_> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = scope.spawn(move || {
+            let collect_events = || -> Result<Vec<_>> {
+                let mut collected = Vec::new();
+                let mut exit_requested = false;
+                loop {
+                    let event = events.recv_blocking()?;
+                    if event.attempt_id != attempt_id {
+                        continue;
+                    }
+                    if let Some((phase, directory)) = recovery
+                        && !exit_requested
+                        && matches!(event.kind, AttemptEventKind::Progress { .. })
+                        && event
+                            .node_id
+                            .as_ref()
+                            .is_some_and(|node| node.0 == phase.node_id())
+                    {
+                        fs::File::create_new(directory.join("recovery-exit"))?;
+                        exit_requested = true;
+                    }
+                    let terminal = matches!(
+                        event.kind,
+                        AttemptEventKind::Succeeded
+                            | AttemptEventKind::Failed { .. }
+                            | AttemptEventKind::Cancelled
+                            | AttemptEventKind::Interrupted { .. }
+                            | AttemptEventKind::RecoveryInterrupted { .. }
+                    );
+                    collected.push(event);
+                    if terminal {
+                        ensure!(
+                            recovery.is_none() || exit_requested,
+                            "SD15 recovery boundary was not reached"
+                        );
+                        return Ok(collected);
+                    }
+                }
+            };
+            sender.send(collect_events())
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(600));
+        events.close();
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("SD15 worker event reader panicked"))??;
+        result.with_context(|| format!("waiting for terminal SD15 attempt {attempt_id:?}"))?
+    })
 }

@@ -46,12 +46,19 @@ pub fn rust_source_before_test_module(source: &str) -> &str {
 #[doc(hidden)]
 pub fn install_worker_recovery_pause() -> anyhow::Result<()> {
     use sim_runtime::{AttemptEventKind, observe_execution_events_in_fixture};
-    use std::{env, fs::OpenOptions, io::ErrorKind, time::Duration};
+    use std::{
+        env,
+        fs::OpenOptions,
+        io::ErrorKind,
+        path::Path,
+        time::{Duration, Instant},
+    };
 
     if let Some(node_id) = env::var_os("SIM_TEST_RECOVERY_PAUSE_NODE") {
         let node_id = node_id
             .into_string()
             .map_err(|_| anyhow::anyhow!("the fixture pause node ID must be UTF-8"))?;
+        let await_exit_request = env::var_os("SIM_TEST_RECOVERY_AWAIT_EXIT").is_some();
         observe_execution_events_in_fixture(move |event| {
             if event.node_id.as_ref().map(|node_id| node_id.0.as_str()) != Some(node_id.as_str())
                 || !matches!(
@@ -70,7 +77,22 @@ pub fn install_worker_recovery_pause() -> anyhow::Result<()> {
                     drop(marker);
                     // The replacement inherits the launch configuration. The marker lets it
                     // execute the explicit retry without pausing at the same boundary.
-                    std::thread::sleep(Duration::from_secs(30));
+                    if await_exit_request {
+                        // The GPUI test confirms the phase over IPC before requesting the exit.
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while Instant::now() < deadline {
+                            match Path::new("recovery-exit").try_exists() {
+                                Ok(true) => std::process::exit(71),
+                                Ok(false) => std::thread::sleep(Duration::from_millis(10)),
+                                Err(error) => {
+                                    eprintln!("could not check fixture recovery exit: {error}");
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_secs(30));
+                    }
                 }
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => eprintln!("could not record fixture recovery pause: {error}"),
