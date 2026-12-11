@@ -6297,23 +6297,23 @@ impl GraphiteDocumentItem {
         }
     }
 
-    fn toggle_scene_fill_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.scene_vector_document(cx).is_none() {
-            return false;
-        }
-        let activate = self
+    fn activate_scene_fill_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
             .scene_canvas
             .as_ref()
-            .is_some_and(|canvas| !canvas.fill_armed);
-        if !self.activate_scene_select_tool(window, cx) {
+            .is_some_and(|canvas| canvas.fill_armed)
+        {
+            return true;
+        }
+        if self.scene_vector_document(cx).is_none() || !self.activate_scene_select_tool(window, cx)
+        {
             return false;
         }
-        if let Some(canvas) = &mut self.scene_canvas {
-            canvas.fill_armed = activate;
-        }
-        if activate {
-            self.set_scene_ready_tool_status(ToolType::Fill);
-        }
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        canvas.fill_armed = true;
+        self.set_scene_ready_tool_status(ToolType::Fill);
         cx.notify();
         true
     }
@@ -6459,23 +6459,23 @@ impl GraphiteDocumentItem {
         cx.notify();
     }
 
-    fn toggle_scene_eyedropper(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.scene_vector_document(cx).is_none() {
-            return false;
-        }
-        let activate = self
+    fn activate_scene_eyedropper(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
             .scene_canvas
             .as_ref()
-            .is_some_and(|canvas| !canvas.eyedropper_armed);
-        if !self.activate_scene_select_tool(window, cx) {
+            .is_some_and(|canvas| canvas.eyedropper_armed)
+        {
+            return true;
+        }
+        if self.scene_vector_document(cx).is_none() || !self.activate_scene_select_tool(window, cx)
+        {
             return false;
         }
-        if let Some(canvas) = &mut self.scene_canvas {
-            canvas.eyedropper_armed = activate;
-        }
-        if activate {
-            self.set_scene_ready_tool_status(ToolType::Eyedropper);
-        }
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        canvas.eyedropper_armed = true;
+        self.set_scene_ready_tool_status(ToolType::Eyedropper);
         cx.notify();
         true
     }
@@ -6715,23 +6715,27 @@ impl GraphiteDocumentItem {
         cancelled
     }
 
-    fn toggle_scene_gradient_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.scene_vector_document(cx).is_none() {
-            return false;
-        }
-        let activate = self
+    fn activate_scene_gradient_tool(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
             .scene_canvas
             .as_ref()
-            .is_some_and(|canvas| !canvas.gradient_armed);
-        if !self.activate_scene_select_tool(window, cx) {
+            .is_some_and(|canvas| canvas.gradient_armed)
+        {
+            return true;
+        }
+        if self.scene_vector_document(cx).is_none() || !self.activate_scene_select_tool(window, cx)
+        {
             return false;
         }
-        if let Some(canvas) = &mut self.scene_canvas {
-            canvas.gradient_armed = activate;
-        }
-        if activate {
-            self.set_scene_ready_tool_status(ToolType::Gradient);
-        }
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        canvas.gradient_armed = true;
+        self.set_scene_ready_tool_status(ToolType::Gradient);
         cx.notify();
         true
     }
@@ -14166,7 +14170,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-gdd-canvas-spline-tool", "Spline")
                                     .toggle_state(spline_active)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Spline), window, cx);
+                                        item.activate_scene_drawing_tool(GddCanvasDrawingTool::Spline, window, cx);
                                     }))),
                         ))
                         .when(can_edit_vector || canvas.fill_armed, |controls| controls.child(
@@ -14174,7 +14178,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-gdd-canvas-fill-tool", "Fill")
                                     .toggle_state(canvas.fill_armed)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_fill_tool(window, cx);
+                                        item.activate_scene_fill_tool(window, cx);
                                     }))),
                         ))
                         .when(can_edit_vector || canvas.eyedropper_armed, |controls| controls.child(
@@ -14182,15 +14186,15 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .child(Button::new("graphite-gdd-canvas-eyedropper-tool", "Eyedropper")
                                     .toggle_state(canvas.eyedropper_armed)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_eyedropper(window, cx);
+                                        item.activate_scene_eyedropper(window, cx);
                                     }))),
                         ))
                         .when(can_edit_vector || canvas.gradient_armed, |controls| controls.child(
-                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-GRADIENT-TOOL".into())
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-GRADIENT-TOOL".into())
                                 .child(Button::new("graphite-gdd-canvas-gradient-tool", "Gradient")
                                     .toggle_state(canvas.gradient_armed)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_gradient_tool(window, cx);
+                                        item.activate_scene_gradient_tool(window, cx);
                                     }))),
                         ))
                         .when_some(gradient_options, |controls, options| controls.child(options))
@@ -14218,19 +14222,19 @@ canvas.resize_armed = !canvas.resize_armed;
                             )
                         })
                         .when(can_draw_path || can_edit_path || pen_active, |controls| controls.child(
-                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-PEN-TOOL".into())
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-PEN-TOOL".into())
                                 .child(Button::new("graphite-gdd-canvas-pen-tool", "Pen")
                                     .toggle_state(pen_active)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Pen), window, cx);
+                                        item.activate_scene_drawing_tool(GddCanvasDrawingTool::Pen, window, cx);
                                     }))),
                         ))
                         .when(can_draw_path || can_edit_path || freehand_active, |controls| controls.child(
-                            div().debug_selector(|| "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL".into())
+                            div().occlude().debug_selector(|| "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL".into())
                                 .child(Button::new("graphite-gdd-canvas-freehand-tool", "Freehand")
                                     .toggle_state(freehand_active)
                                     .on_click(cx.listener(|item, _, window, cx| {
-                                        item.toggle_scene_path_tool(Some(GddCanvasDrawingTool::Freehand), window, cx);
+                                        item.activate_scene_drawing_tool(GddCanvasDrawingTool::Freehand, window, cx);
                                     }))),
                         ))
                         .when(canvas.drawing_option_tool().is_some_and(|tool| !matches!(tool, GddCanvasDrawingTool::Shape(_))), |controls| controls.child(
@@ -24390,11 +24394,7 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasGradientTool, window, cx| {
                     if item.focus_handle.is_focused(window)
-                        && (item
-                            .scene_canvas
-                            .as_ref()
-                            .is_some_and(|canvas| canvas.gradient_armed)
-                            || item.toggle_scene_gradient_tool(window, cx))
+                        && item.activate_scene_gradient_tool(window, cx)
                     {
                         cx.stop_propagation();
                     } else {
@@ -24405,11 +24405,7 @@ impl Render for GraphiteDocumentItem {
             .on_action(
                 cx.listener(|item, _: &ActivateCanvasEyedropperTool, window, cx| {
                     if item.focus_handle.is_focused(window)
-                        && (item
-                            .scene_canvas
-                            .as_ref()
-                            .is_some_and(|canvas| canvas.eyedropper_armed)
-                            || item.toggle_scene_eyedropper(window, cx))
+                        && item.activate_scene_eyedropper(window, cx)
                     {
                         cx.stop_propagation();
                     } else {
@@ -24464,12 +24460,7 @@ impl Render for GraphiteDocumentItem {
                 }),
             )
             .on_action(cx.listener(|item, _: &ActivateCanvasFillTool, window, cx| {
-                if item.focus_handle.is_focused(window)
-                    && (item
-                        .scene_canvas
-                        .as_ref()
-                        .is_some_and(|canvas| canvas.fill_armed)
-                        || item.toggle_scene_fill_tool(window, cx))
+                if item.focus_handle.is_focused(window) && item.activate_scene_fill_tool(window, cx)
                 {
                     cx.stop_propagation();
                 } else {
@@ -50626,7 +50617,7 @@ pub(crate) mod tests {
             ..
         } = saved_vector_fixture_with_full_path(None, None, false).await;
         let (workspace, window) = native_workspace(cx).await;
-        window.simulate_resize(gpui::size(px(1200.), px(900.)));
+        window.simulate_resize(gpui::size(px(1600.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
@@ -50721,6 +50712,76 @@ pub(crate) mod tests {
         };
         let original_fill = fill(window);
         assert_eq!(original_fill, Color::RED);
+        let tools = [
+            ("GRAPHITE-GDD-CANVAS-PEN-TOOL", ToolType::Pen),
+            ("GRAPHITE-GDD-CANVAS-FREEHAND-TOOL", ToolType::Freehand),
+            ("GRAPHITE-GDD-CANVAS-SPLINE-TOOL", ToolType::Spline),
+            ("GRAPHITE-GDD-CANVAS-FILL-TOOL", ToolType::Fill),
+            ("GRAPHITE-GDD-CANVAS-GRADIENT-TOOL", ToolType::Gradient),
+            ("GRAPHITE-GDD-CANVAS-EYEDROPPER-TOOL", ToolType::Eyedropper),
+        ];
+        let tool_is_active = |window: &gpui::VisualTestContext, tool| {
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let drawing_tool = canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool);
+                match tool {
+                    ToolType::Pen => drawing_tool == Some(GddCanvasDrawingTool::Pen),
+                    ToolType::Freehand => drawing_tool == Some(GddCanvasDrawingTool::Freehand),
+                    ToolType::Spline => drawing_tool == Some(GddCanvasDrawingTool::Spline),
+                    ToolType::Fill => canvas.fill_armed,
+                    ToolType::Gradient => canvas.gradient_armed,
+                    ToolType::Eyedropper => canvas.eyedropper_armed,
+                    _ => false,
+                }
+            })
+        };
+        let click_tool = |window: &mut gpui::VisualTestContext, selector| {
+            let pointer = window
+                .debug_bounds(selector)
+                .expect("visible tool")
+                .center();
+            window.simulate_mouse_move(pointer, None, Default::default());
+            paint(window);
+            click(window, selector);
+        };
+        let mut deselected = Vec::new();
+        let mut drew_through_toolbar = Vec::new();
+        for (selector, tool) in tools {
+            window.simulate_keystrokes("v");
+            paint(window);
+            item.read_with(window, |item, _| {
+                assert!(
+                    item.scene_canvas
+                        .as_ref()
+                        .expect("Canvas")
+                        .select_tool_active()
+                );
+            });
+            click_tool(window, selector);
+            assert!(
+                tool_is_active(window, tool),
+                "{tool:?} must activate on click"
+            );
+            click_tool(window, selector);
+            if !tool_is_active(window, tool) {
+                deselected.push(tool);
+            }
+            let drawing = item.read_with(window, |item, _| {
+                item.scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .is_some_and(|tool| tool.drag.is_some())
+            });
+            if drawing {
+                drew_through_toolbar.push(tool);
+            }
+            assert_clean(window);
+        }
+        assert!(
+            deselected.is_empty() && drew_through_toolbar.is_empty(),
+            "Clicking the active tool must leave it selected without drawing: deselected={deselected:?}, drawing={drew_through_toolbar:?}"
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
         window.simulate_keystrokes("f");
         paint(window);
         window.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
