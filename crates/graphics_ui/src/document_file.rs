@@ -8053,19 +8053,14 @@ impl GraphiteDocumentItem {
                 return None;
             }
             let target = if let Some(handle) = handle.as_ref() {
-                tool.selected
-                    .iter()
-                    .all(|point| point.as_handle().is_some())
-                    .then_some(GddCanvasPathPointTarget::Handle(handle))
+                GddCanvasPathPointTarget::Handle(handle)
             } else {
                 let anchor = anchor.as_ref()?;
-                ((extend || tool.selected.contains(&point))
-                    && tool
-                        .selected
-                        .iter()
-                        .all(|point| point.as_anchor().is_some()))
-                .then_some(GddCanvasPathPointTarget::Anchor(anchor))
-            }?;
+                if !extend && !tool.selected.contains(&point) {
+                    return None;
+                }
+                GddCanvasPathPointTarget::Anchor(anchor)
+            };
             Some((target, point, tool))
         });
         let point_click = clicked_point.and_then(|point| {
@@ -44627,6 +44622,38 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_drags_a_mixed_saved_path_group_from_an_anchor(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::MoveSegments {
+                extend: true,
+                point: Some(NativePathSegmentPoint::Anchor),
+                point_origin: Some(NativePathDragOrigin::MixedSelectedAnchor),
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_shift_drags_a_handle_into_saved_anchors_and_segments(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::MoveSegments {
+                extend: true,
+                point: Some(NativePathSegmentPoint::Handle),
+                point_origin: Some(NativePathDragOrigin::MixedShiftHandle),
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_002_2_workspace_molds_a_saved_cubic_segment(cx: &mut TestAppContext) {
         check_native_path_topology_edit(
             cx,
@@ -50830,6 +50857,8 @@ pub(crate) mod tests {
         SelectedHandle,
         ShiftHandle,
         UnselectedHandle,
+        MixedSelectedAnchor,
+        MixedShiftHandle,
     }
 
     enum NativePathTopologyTest {
@@ -52935,19 +52964,39 @@ pub(crate) mod tests {
                 let canvas = item.scene_canvas.as_ref().expect("Canvas");
                 assert_eq!(canvas.path_editing_mode, expected_mode);
             });
-            let with_anchor = matches!(&point, Some(NativePathSegmentPoint::Anchor));
-            let with_handle = matches!(&point, Some(NativePathSegmentPoint::Handle));
+            let mixed_origin = matches!(
+                point_origin,
+                Some(
+                    NativePathDragOrigin::MixedSelectedAnchor
+                        | NativePathDragOrigin::MixedShiftHandle
+                ),
+            );
+            let with_anchor =
+                mixed_origin || matches!(&point, Some(NativePathSegmentPoint::Anchor));
+            let with_handle =
+                mixed_origin || matches!(&point, Some(NativePathSegmentPoint::Handle));
             let from_anchor = matches!(
                 point_origin,
-                Some(NativePathDragOrigin::SelectedAnchor | NativePathDragOrigin::ShiftAnchor),
+                Some(
+                    NativePathDragOrigin::SelectedAnchor
+                        | NativePathDragOrigin::ShiftAnchor
+                        | NativePathDragOrigin::MixedSelectedAnchor
+                ),
             );
             let from_point = point_origin.is_some();
-            let from_handle = from_point && with_handle;
+            let from_handle = from_point && !from_anchor;
             let selected_origin = matches!(
                 point_origin,
-                Some(NativePathDragOrigin::SelectedAnchor | NativePathDragOrigin::SelectedHandle),
+                Some(
+                    NativePathDragOrigin::SelectedAnchor
+                        | NativePathDragOrigin::SelectedHandle
+                        | NativePathDragOrigin::MixedSelectedAnchor
+                ),
             );
-            let shift_handle = matches!(point_origin, Some(NativePathDragOrigin::ShiftHandle));
+            let shift_handle = matches!(
+                point_origin,
+                Some(NativePathDragOrigin::ShiftHandle | NativePathDragOrigin::MixedShiftHandle),
+            );
             let retain_segments =
                 !matches!(point_origin, Some(NativePathDragOrigin::UnselectedHandle),);
             let drag_modifiers = if selected_origin || (with_handle && !shift_handle) {
@@ -52964,7 +53013,7 @@ pub(crate) mod tests {
             if extend {
                 pick(window, first_position);
             }
-            let extra_segment = from_anchor.then(|| segment_at(window, 1));
+            let extra_segment = (from_anchor && !mixed_origin).then(|| segment_at(window, 1));
             let select_extra_segment = |window: &mut gpui::VisualTestContext| {
                 if let Some((_, position, _)) = extra_segment {
                     let position =
@@ -52973,6 +53022,11 @@ pub(crate) mod tests {
                 }
             };
             select_extra_segment(window);
+            let handle_point = with_handle.then(|| {
+                let (second, _, _) = segment_at(window, 1);
+                ManipulatorPointId::EndHandle(second)
+            });
+            let handle_owner = handle_point.and_then(|point| point.get_anchor(&before));
             let other_anchor = with_anchor.then(|| {
                 use graphite_std::vector_types::kurbo::PathSeg;
 
@@ -52981,7 +53035,8 @@ pub(crate) mod tests {
                     .filter(|(_, geometry, _, _)| matches!(geometry, PathSeg::Line(_)))
                     .flat_map(|(_, _, start, end)| [start, end])
                     .filter(|anchor| {
-                        !first_endpoints.contains(anchor)
+                        Some(*anchor) != handle_owner
+                            && !first_endpoints.contains(anchor)
                             && !endpoints.contains(anchor)
                             && !extra_segment
                                 .is_some_and(|(_, _, endpoints)| endpoints.contains(anchor))
@@ -53022,9 +53077,8 @@ pub(crate) mod tests {
             let other_handle = with_handle.then(|| {
                 click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
                 click(window, "MENU_ITEM-All Handles");
-                let (second, _, _) = segment_at(window, 1);
-                let point = ManipulatorPointId::EndHandle(second);
-                if from_handle {
+                let point = handle_point.expect("cubic control");
+                if from_point {
                     let owner = point.get_anchor(&before).expect("cubic control owner");
                     assert!(!first_endpoints.contains(&owner));
                 }
@@ -53046,13 +53100,13 @@ pub(crate) mod tests {
                 }
                 marker
             });
-            let selected_points = other_anchor
-                .map(|(anchor, _)| ManipulatorPointId::Anchor(anchor))
-                .or(other_handle.as_ref().map(|marker| marker.point))
+            let anchor_point = other_anchor.map(|(anchor, _)| ManipulatorPointId::Anchor(anchor));
+            let selected_points = anchor_point
                 .into_iter()
+                .chain(handle_point)
                 .collect::<Vec<_>>();
             let previous_points = if from_point && !selected_origin {
-                Vec::new()
+                anchor_point.filter(|_| mixed_origin).into_iter().collect()
             } else {
                 selected_points.clone()
             };
@@ -53105,7 +53159,7 @@ pub(crate) mod tests {
                 pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
             };
             let raw_delta = DVec2::new(17., 0.);
-            let delta = if shift_handle {
+            let delta = if shift_handle && !mixed_origin {
                 let marker = other_handle.as_ref().expect("visible drag origin");
                 let ray = marker.position + raw_delta - marker.anchor;
                 let increment = graphite_editor::consts::HANDLE_ROTATE_SNAP_ANGLE.to_radians();
@@ -53207,10 +53261,10 @@ pub(crate) mod tests {
                 }
                 assert!(!snapping(window));
             }
-            if with_handle && !from_handle && !snapping(window) {
+            if with_handle && !from_point && !snapping(window) {
                 click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
             }
-            begin(window, with_handle && !from_handle);
+            begin(window, with_handle && !from_point);
             window.simulate_keystrokes("escape");
             window.simulate_mouse_up(finish, gpui::MouseButton::Left, drag_modifiers);
             paint(window);
@@ -53235,7 +53289,11 @@ pub(crate) mod tests {
                         .as_ref()
                         .and_then(|canvas| canvas.path_tool.as_ref())
                         .expect("Path tool after stationary point click");
-                    assert_eq!(tool.selected, selected_points);
+                    if mixed_origin && from_anchor {
+                        assert_eq!(tool.selected, anchor_point.into_iter().collect::<Vec<_>>());
+                    } else {
+                        assert_eq!(tool.selected, selected_points);
+                    }
                     if !drag_modifiers.shift {
                         assert!(tool.selected_segments.is_empty());
                     } else {
@@ -53250,9 +53308,15 @@ pub(crate) mod tests {
                 if selected_origin || drag_modifiers.shift {
                     click_graph_point(window, start, gpui::MouseButton::Left, modifiers);
                 }
+                if mixed_origin && from_anchor {
+                    let handle = other_handle.as_ref().expect("visible control");
+                    let handle_position = pane.origin
+                        + gpui::point(px(handle.position.x as f32), px(handle.position.y as f32));
+                    click_graph_point(window, handle_position, gpui::MouseButton::Left, modifiers);
+                }
             }
 
-            if with_handle && !from_handle {
+            if with_handle && !from_point {
                 click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
                 assert!(!snapping(window));
             }
@@ -53322,7 +53386,7 @@ pub(crate) mod tests {
                         .iter()
                         .copied()
                         .collect::<BTreeSet<_>>(),
-                    if from_handle {
+                    if from_handle && !mixed_origin {
                         selected_before.iter().copied().collect()
                     } else {
                         selection
@@ -53330,7 +53394,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     tool.selected,
-                    if from_handle {
+                    if from_handle && !mixed_origin {
                         previous_points
                     } else {
                         selected_points
