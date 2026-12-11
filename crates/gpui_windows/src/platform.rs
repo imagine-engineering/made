@@ -783,7 +783,8 @@ impl Platform for WindowsPlatform {
     }
 
     fn is_cursor_visible(&self) -> bool {
-        self.inner.state.cursor_visible.load(Ordering::Relaxed)
+        let state = &self.inner.state;
+        state.cursor_visible.load(Ordering::Relaxed) && state.current_cursor.get().is_some()
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

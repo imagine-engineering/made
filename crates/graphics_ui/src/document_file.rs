@@ -13293,6 +13293,7 @@ impl GraphiteDocumentItem {
         let tool_status = canvas.tool_status(current);
         let tool_cursor = tool_status.and_then(|status| match status.cursor {
             MouseCursorIcon::Default => Some(gpui::CursorStyle::Arrow),
+            MouseCursorIcon::None => Some(gpui::CursorStyle::Hidden),
             MouseCursorIcon::Crosshair => Some(gpui::CursorStyle::Crosshair),
             MouseCursorIcon::Text => Some(gpui::CursorStyle::IBeam),
             _ => None,
@@ -50325,6 +50326,14 @@ pub(crate) mod tests {
         let pane = window
             .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
             .expect("ready Canvas");
+        window.update(|window, _| window.activate_window());
+        window.simulate_hover_status_change(true);
+        let cursor_visible = |window: &mut gpui::VisualTestContext| {
+            window.update(|window, cx| {
+                assert!(window.is_window_hovered());
+                cx.is_cursor_visible()
+            })
+        };
         for modifiers in [
             gpui::Modifiers::default(),
             gpui::Modifiers {
@@ -50333,7 +50342,12 @@ pub(crate) mod tests {
             },
         ] {
             let pointer = pane.center();
-            window.simulate_mouse_move(pointer, None, Default::default());
+            window.simulate_mouse_move(pointer, None, modifiers);
+            paint(window);
+            assert!(
+                cursor_visible(window),
+                "The ready Eyedropper cursor must be visible"
+            );
             window.simulate_mouse_down(pointer, gpui::MouseButton::Left, modifiers);
             paint(window);
             assert!(
@@ -50352,11 +50366,35 @@ pub(crate) mod tests {
                 assert!(status.hints[0].ends_with("Cancel"));
                 assert_eq!(status.cursor, MouseCursorIcon::None);
             });
-            window.simulate_keystrokes("escape");
+            assert!(
+                !cursor_visible(window),
+                "The native Eyedropper cursor must stay hidden while sampling"
+            );
+            let moved = pointer + gpui::point(px(8.), px(5.));
+            window.simulate_mouse_move(moved, Some(gpui::MouseButton::Left), modifiers);
+            paint(window);
+            assert!(
+                !cursor_visible(window),
+                "Mouse motion must keep the sampling cursor hidden"
+            );
+
+            if modifiers.shift {
+                window.simulate_mouse_up(moved, gpui::MouseButton::Left, modifiers);
+            } else {
+                window.simulate_keystrokes("escape");
+                paint(window);
+                assert!(
+                    cursor_visible(window),
+                    "Cancelling sampling must restore the cursor"
+                );
+                window.simulate_mouse_up(moved, gpui::MouseButton::Left, modifiers);
+            }
             paint(window);
             check(window, "Sample to Primary", MouseCursorIcon::Default);
-            window.simulate_mouse_up(pointer, gpui::MouseButton::Left, Default::default());
-            paint(window);
+            assert!(
+                cursor_visible(window),
+                "Releasing the Eyedropper must restore the cursor"
+            );
             assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
         }
         assert_eq!(

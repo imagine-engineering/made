@@ -508,6 +508,7 @@ impl Platform for WebPlatform {
     fn set_cursor_style(&self, style: CursorStyle) {
         let css_cursor = match style {
             CursorStyle::Arrow => "default",
+            CursorStyle::Hidden => "none",
             CursorStyle::IBeam => "text",
             CursorStyle::Crosshair => "crosshair",
             CursorStyle::ClosedHand => "grabbing",
@@ -544,7 +545,7 @@ impl Platform for WebPlatform {
     }
 
     fn is_cursor_visible(&self) -> bool {
-        self.cursor_visible.get()
+        self.cursor_visible.get() && self.last_cursor_css.get() != "none"
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

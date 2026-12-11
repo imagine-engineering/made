@@ -323,41 +323,70 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
     )
 }
 
-/// Stores the cursor style on the active GPUI window and invalidates its cursor rects.
-///
-/// # Safety
-///
-/// This function is not thread safe. Callers must ensure this is called on the AppKit main
-/// thread because it reads the active AppKit window and updates GPUI window state associated
-/// with Objective-C objects.
-pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
-    // SAFETY: The caller guarantees AppKit main-thread access. `is_gpui_window` ensures the
-    // window has our WINDOW_STATE_IVAR before reading it.
+unsafe fn active_gpui_window() -> Option<id> {
+    // SAFETY: The caller guarantees AppKit main-thread access.
     unsafe {
         let app = NSApplication::sharedApplication(nil);
         let key_window: id = msg_send![app, keyWindow];
         let main_window: id = msg_send![app, mainWindow];
-        let active_window = if !key_window.is_null() && is_gpui_window(key_window) {
-            Some(key_window)
-        } else if !main_window.is_null() && is_gpui_window(main_window) {
-            Some(main_window)
-        } else {
-            None
-        };
+        [key_window, main_window]
+            .into_iter()
+            .find(|window| !window.is_null() && is_gpui_window(*window))
+    }
+}
 
-        let Some(active_window) = active_window else {
+/// Stores the cursor style on the active GPUI window and invalidates its cursor rects.
+///
+/// # Safety
+/// Must be called on the AppKit main thread.
+pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
+    // SAFETY: The active window has our state ivar and the caller is on the AppKit main thread.
+    unsafe {
+        let Some(active_window) = active_gpui_window() else {
             return;
         };
-
         let window_state = get_window_state(&*active_window);
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
+        let native_view = {
+            let mut state = window_state.lock();
+            if state.cursor_style == style {
+                return;
+            }
+            state.cursor_style = style;
+            state.native_view.as_ptr()
+        };
+        // AppKit can synchronously reset the view's cursor rects and read the window state.
+        let _: () = msg_send![active_window, invalidateCursorRectsForView:native_view];
+    }
+}
+
+/// Reports whether the pointer is over the active GPUI view with its transparent cursor.
+///
+/// # Safety
+/// Must be called on the AppKit main thread.
+pub(crate) unsafe fn is_active_window_cursor_hidden() -> bool {
+    // SAFETY: The active window has our state ivar and the caller is on the AppKit main thread.
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let app_is_active: BOOL = msg_send![app, isActive];
+        if app_is_active == NO {
+            return false;
         }
+        let Some(active_window) = active_gpui_window() else {
+            return false;
+        };
+        let window_state = get_window_state(&*active_window);
+        let state = window_state.lock();
+        if state.cursor_style != CursorStyle::Hidden || state.invisible_cursor.is_none() {
+            return false;
+        }
+        let view = state.native_view.as_ptr();
+        let location = state.native_window.mouseLocationOutsideOfEventStream();
+        let point: NSPoint = msg_send![view, convertPoint:location fromView:nil];
+        let bounds = NSView::bounds(view);
+        point.x >= bounds.origin.x
+            && point.y >= bounds.origin.y
+            && point.x < bounds.origin.x + bounds.size.width
+            && point.y < bounds.origin.y + bounds.size.height
     }
 }
 
@@ -506,6 +535,7 @@ struct MacWindowState {
     blurred_view: Option<id>,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
+    invisible_cursor: Option<Retained<Objc2Object>>,
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
     renderer: renderer::Renderer,
@@ -903,6 +933,7 @@ impl MacWindow {
                 blurred_view: None,
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 cursor_style: CursorStyle::Arrow,
+                invisible_cursor: None,
                 cursor_visible,
                 frame_source: None,
                 renderer: renderer::new_renderer(
@@ -2144,6 +2175,46 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
     }
 }
 
+fn transparent_cursor() -> Option<Retained<Objc2Object>> {
+    unsafe extern "C" {
+        static NSDeviceRGBColorSpace: id;
+    }
+    // SAFETY: The cursor registration callback runs on the AppKit main thread. AppKit owns
+    // the initialized representation's four-byte RGBA allocation until its last retain is released.
+    unsafe {
+        let bitmap: id = msg_send![class!(NSBitmapImageRep), alloc];
+        let bitmap: id = msg_send![
+            bitmap,
+            initWithBitmapDataPlanes: ptr::null_mut::<*mut u8>()
+            pixelsWide: 1 as NSInteger
+            pixelsHigh: 1 as NSInteger
+            bitsPerSample: 8 as NSInteger
+            samplesPerPixel: 4 as NSInteger
+            hasAlpha: YES
+            isPlanar: NO
+            colorSpaceName: NSDeviceRGBColorSpace
+            bytesPerRow: 4 as NSInteger
+            bitsPerPixel: 32 as NSInteger
+        ];
+        let bitmap = Retained::from_raw(bitmap.cast::<Objc2Object>())?;
+        let bitmap: id = Retained::as_ptr(&bitmap).cast_mut().cast();
+        let pixels: *mut u8 = msg_send![bitmap, bitmapData];
+        if pixels.is_null() {
+            return None;
+        }
+        pixels.write_bytes(0, 4);
+
+        let image: id = msg_send![class!(NSImage), alloc];
+        let image: id = msg_send![image, initWithSize:NSSize::new(1., 1.)];
+        let image = Retained::from_raw(image.cast::<Objc2Object>())?;
+        let native_image: id = Retained::as_ptr(&image).cast_mut().cast();
+        let _: () = msg_send![native_image, addRepresentation:bitmap];
+        let cursor: id = msg_send![class!(NSCursor), alloc];
+        let cursor: id = msg_send![cursor, initWithImage:native_image hotSpot:NSPoint::new(0., 0.)];
+        Retained::from_raw(cursor.cast::<Objc2Object>())
+    }
+}
+
 extern "C" fn reset_cursor_rects(this: &Object, _: Sel) {
     // SAFETY: AppKit invokes cursor-rect updates on the main thread for GPUIView instances,
     // whose WINDOW_STATE_IVAR is initialized when the view is created. The cursor registered
@@ -2152,9 +2223,18 @@ extern "C" fn reset_cursor_rects(this: &Object, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = window_state.lock().cursor_style;
+        let mut state = window_state.lock();
 
-        let cursor: id = match cursor_style {
+        let cursor: id = match state.cursor_style {
+            CursorStyle::Hidden => {
+                if state.invisible_cursor.is_none() {
+                    state.invisible_cursor = transparent_cursor();
+                }
+                match state.invisible_cursor.as_ref() {
+                    Some(cursor) => Retained::as_ptr(cursor).cast_mut().cast(),
+                    None => msg_send![class!(NSCursor), arrowCursor],
+                }
+            }
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],

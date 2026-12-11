@@ -1,7 +1,7 @@
 use crate::{
     BoolExt, MacDispatcher, MacDisplay, MacKeyboardLayout, MacKeyboardMapper, MacWindow,
-    events::key_to_native, ns_string, pasteboard::Pasteboard, renderer,
-    set_active_window_cursor_style,
+    events::key_to_native, is_active_window_cursor_hidden, ns_string, pasteboard::Pasteboard,
+    renderer, set_active_window_cursor_style,
 };
 use anyhow::{Context as _, anyhow};
 use block::ConcreteBlock;
@@ -1108,7 +1108,9 @@ impl Platform for MacPlatform {
     }
 
     fn is_cursor_visible(&self) -> bool {
-        self.0.lock().cursor_visible.load(Ordering::Relaxed)
+        let visible = self.0.lock().cursor_visible.load(Ordering::Relaxed);
+        // SAFETY: GPUI queries cursor state on the AppKit main thread.
+        visible && !unsafe { is_active_window_cursor_hidden() }
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

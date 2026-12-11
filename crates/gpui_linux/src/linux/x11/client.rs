@@ -1726,7 +1726,12 @@ impl LinuxClient for X11Client {
     }
 
     fn is_cursor_visible(&self) -> bool {
-        self.0.borrow().cursor_hidden_window.is_none()
+        let state = self.0.borrow();
+        state.cursor_hidden_window.is_none()
+            && state
+                .mouse_focused_window
+                .and_then(|window| state.cursor_styles.get(&window))
+                != Some(&CursorStyle::Hidden)
     }
 
     fn open_uri(&self, uri: &str) {
@@ -2023,6 +2028,9 @@ impl X11ClientState {
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
+        if style == CursorStyle::Hidden {
+            return self.get_or_create_invisible_cursor();
+        }
         if let Some(cursor) = self.cursor_cache.get(&style) {
             return *cursor;
         }

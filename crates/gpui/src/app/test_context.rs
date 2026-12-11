@@ -936,6 +936,13 @@ impl VisualTestContext {
         self.background_executor.run_until_parked();
     }
 
+    /// Simulates the pointer entering or leaving the window.
+    pub fn simulate_hover_status_change(&mut self, hovered: bool) {
+        self.test_window(self.window)
+            .simulate_hover_status_change(hovered);
+        self.background_executor.run_until_parked();
+    }
+
     /// Simulates the user blurring the window.
     pub fn deactivate_window(&mut self) {
         if Some(self.window) == self.test_platform.active_window() {
