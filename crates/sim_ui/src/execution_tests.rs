@@ -2623,6 +2623,19 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
             cx,
         )
     });
+    let expected_rejection = "select at least one output node before queuing";
+    let rejected = item.update(window, |item, cx| {
+        item.apply_graph_command(GraphCommand::ClearSelection, cx);
+        item.dispatch_shell_command("Sim.QueueSelectedOutputNodes", cx)
+    });
+    window.run_until_parked();
+    if !matches!(rejected, CommandDispatchOutcome::Rejected { ref error, .. } if error == expected_rejection)
+        || window.debug_bounds("SIM-GRAPH-ERROR").is_none()
+    {
+        return Err(format!(
+            "the selected-output rejection did not render: {rejected:?}"
+        ));
+    }
     let mut command_outcomes = item.update_in(window, |item, window, cx| {
         item.focus_graph(window, cx);
         if !item.focus_handle(cx).is_focused(window) {
@@ -2647,6 +2660,23 @@ fn gpui_interaction_case(cx: &mut TestAppContext) -> Result<Value, String> {
         Ok(outcomes)
     })?;
     window.run_until_parked();
+    if window.debug_bounds("SIM-GRAPH-ERROR").is_some()
+        || item.read_with(window, |item, _| item.model().last_error.is_some())
+    {
+        return Err(
+            "the rejected queue banner remained after an accepted queue command".to_owned(),
+        );
+    }
+    if !item.read_with(window, |item, _| {
+        item.model()
+            .operation_errors
+            .iter()
+            .any(|error| error == expected_rejection)
+    }) {
+        return Err(
+            "the accepted queue command lost the prior rejection from graph history".to_owned(),
+        );
+    }
     if window.debug_bounds("SIM-EXECUTION-ACTIONBAR").is_none()
         || window.debug_bounds("SIM-EXECUTE-BUTTON").is_none()
         || window.debug_bounds("SIM-QUEUE-OVERLAY").is_none()

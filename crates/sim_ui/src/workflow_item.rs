@@ -1563,6 +1563,7 @@ impl GraphWorkspaceItem {
             ExecutionCommandOutcome::Accepted {
                 assigned_attempt_id: Some(attempt_id),
             } => {
+                self.model.last_error = None;
                 self.associate_execution_attempt(attempt_id, cx);
                 self.model.announcement =
                     Some(format!("Queued native execution attempt {}", attempt_id.0));
