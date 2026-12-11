@@ -9739,10 +9739,18 @@ impl GraphiteDocumentItem {
             }
             CanvasPathGestureUpdate::HandleKey { key, held } => {
                 let moved = match &mut drag.target {
-                    CanvasPathTarget::Drawing(gesture)
-                        if matches!(key, GddCanvasPathHandleKey::Space) =>
-                    {
-                        return gesture.update_pen_space(held);
+                    CanvasPathTarget::Drawing(gesture) => {
+                        match gesture.update_pen_handle_key(
+                            key,
+                            held,
+                            drag.motion.pointer_at(drag.start),
+                        ) {
+                            Ok(false) => return false,
+                            Ok(true) if matches!(key, GddCanvasPathHandleKey::Space) => {
+                                return true;
+                            }
+                            result => result,
+                        }
                     }
                     CanvasPathTarget::Handle { gesture, .. } => gesture.update_key(key, held),
                     CanvasPathTarget::MoveSegments {
@@ -46181,13 +46189,34 @@ pub(crate) mod tests {
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_002_2_workspace_draws_and_saves_a_new_pen_path(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Pen, None).await;
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasDrawingTool::Pen,
+            None,
+            Some(PenDrawingDrag::MoveAnchor),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_breaks_collinearity_while_drawing_with_pen(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasDrawingTool::Pen,
+            None,
+            Some(PenDrawingDrag::BreakCollinearity),
+        )
+        .await;
     }
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_draws_and_saves_a_freehand_path(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None).await;
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None, None)
+            .await;
     }
 
     #[gpui::test]
@@ -46203,14 +46232,20 @@ pub(crate) mod tests {
     async fn at_gra_tool_003_2_workspace_uses_the_selected_freehand_weight(
         cx: &mut TestAppContext,
     ) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, Some(7.25))
-            .await;
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasDrawingTool::Freehand,
+            Some(7.25),
+            None,
+        )
+        .await;
     }
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_004_2_workspace_draws_and_saves_a_new_spline(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Spline, None).await;
+        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Spline, None, None)
+            .await;
     }
 
     #[gpui::test]
@@ -46224,14 +46259,26 @@ pub(crate) mod tests {
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_004_2_workspace_uses_the_selected_spline_weight(cx: &mut TestAppContext) {
-        check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Spline, Some(7.25))
-            .await;
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasDrawingTool::Spline,
+            Some(7.25),
+            None,
+        )
+        .await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PenDrawingDrag {
+        MoveAnchor,
+        BreakCollinearity,
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
         cx: &mut TestAppContext,
         drawing_tool: GddCanvasDrawingTool,
         weight: Option<f64>,
+        pen_drag: Option<PenDrawingDrag>,
     ) {
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::{
@@ -46318,7 +46365,9 @@ pub(crate) mod tests {
         });
         let window_position =
             |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
-        let samples = if pen {
+        let break_collinearity = pen_drag == Some(PenDrawingDrag::BreakCollinearity);
+        let move_pen_anchor = pen_drag == Some(PenDrawingDrag::MoveAnchor);
+        let samples = if move_pen_anchor {
             vec![first, second]
         } else {
             vec![first, middle, second]
@@ -46338,7 +46387,7 @@ pub(crate) mod tests {
         };
         let draw = |window: &mut gpui::VisualTestContext| {
             if !freehand {
-                if pen {
+                if move_pen_anchor {
                     let pen_start = first - (second - first) / 4.;
                     let handle = pen_start + (second - first) / 3.;
                     let held_handle = handle + (second - first) / 20.;
@@ -46393,12 +46442,50 @@ pub(crate) mod tests {
                 }
                 for &point in &samples[1..] {
                     window.simulate_mouse_move(window_position(point), None, Default::default());
-                    click_graph_point(
-                        window,
-                        window_position(point),
-                        gpui::MouseButton::Left,
-                        Default::default(),
-                    );
+                    if break_collinearity && point == middle {
+                        let direction = second - first;
+                        let initial_handle = middle + direction / 4.;
+                        let final_handle = initial_handle + direction.perp() / 2.;
+                        let key = || gpui::Keystroke::parse("c").expect("C key");
+                        window.simulate_mouse_down(
+                            window_position(middle),
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                        );
+                        window.simulate_mouse_move(
+                            window_position(initial_handle),
+                            Some(gpui::MouseButton::Left),
+                            Default::default(),
+                        );
+                        window.simulate_event(gpui::KeyDownEvent {
+                            keystroke: key(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        });
+                        window.simulate_event(gpui::KeyDownEvent {
+                            keystroke: key(),
+                            is_held: true,
+                            prefer_character_input: false,
+                        });
+                        window.simulate_event(gpui::KeyUpEvent { keystroke: key() });
+                        window.simulate_mouse_move(
+                            window_position(final_handle),
+                            Some(gpui::MouseButton::Left),
+                            Default::default(),
+                        );
+                        window.simulate_mouse_up(
+                            window_position(final_handle),
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                        );
+                    } else {
+                        click_graph_point(
+                            window,
+                            window_position(point),
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                        );
+                    }
                 }
                 if spline {
                     window.simulate_mouse_move(window_position(hover), None, Default::default());
@@ -46638,7 +46725,11 @@ pub(crate) mod tests {
         window.run_until_parked();
         paint(window);
 
-        let midpoint = (first + if pen { second } else { middle }) / 2.;
+        let midpoint = if break_collinearity {
+            middle
+        } else {
+            (first + if pen { second } else { middle }) / 2.
+        };
         let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
             let artwork = archive
                 .hit_test_canvas_artwork(document, midpoint)
@@ -46647,7 +46738,7 @@ pub(crate) mod tests {
                 .canvas_path_anchor_positions(document, &artwork)
                 .expect("saved drawing anchors");
             assert_eq!(points.len(), samples.len());
-            if pen {
+            if move_pen_anchor {
                 assert!(
                     points
                         .iter()
@@ -46665,6 +46756,12 @@ pub(crate) mod tests {
             }
             let vector = selected_f_path_vector(document, &artwork);
             assert_eq!(vector.segment_domain.ids().len(), samples.len() - 1);
+            if break_collinearity {
+                assert!(
+                    vector.colinear_manipulators.is_empty(),
+                    "C must break the current Pen join before completing the path"
+                );
+            }
             if !pen {
                 let interface = &document.network_interface;
                 let storage = StorageMetadataView::new(interface);

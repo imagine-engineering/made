@@ -4570,17 +4570,31 @@ impl GddCanvasDrawingGesture {
         Ok(())
     }
 
-    pub fn update_pen_space(&mut self, held: bool) -> bool {
-        let space_held = self.input.keyboard.key(Key::Space);
-        if !self.pen_pointer_held && (held || !space_held) {
-            return false;
+    pub fn update_pen_handle_key(
+        &mut self,
+        key: GddCanvasPathHandleKey,
+        held: bool,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<bool, GddArchiveError> {
+        let source_key = match key {
+            GddCanvasPathHandleKey::Space => Key::Space,
+            GddCanvasPathHandleKey::Collinearity => Key::KeyC,
+        };
+        let previously_held = self.input.keyboard.key(source_key);
+        if !self.pen_pointer_held && (held || !previously_held) {
+            return Ok(false);
         }
-        if held {
-            self.input.keyboard.set(Key::Space as usize);
-        } else {
-            self.input.keyboard.unset(Key::Space as usize);
+        if previously_held != held {
+            if held {
+                self.input.keyboard.set(source_key as usize);
+            } else {
+                self.input.keyboard.unset(source_key as usize);
+            }
+            if self.pen_pointer_held && matches!(key, GddCanvasPathHandleKey::Collinearity) {
+                self.move_pointer(pointer)?;
+            }
         }
-        true
+        Ok(true)
     }
 
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
