@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     rc::Rc,
@@ -1340,6 +1340,7 @@ struct SavedSceneCanvas {
     selected_artboard: Option<StorageNodeId>,
     artwork_hit: Option<GddCanvasArtworkHit>,
     path_tool: Option<crate::tools::CanvasPathTool>,
+    path_nudges: Option<SavedScenePathNudges>,
     path_editing_mode: CanvasPathEditingMode,
     fill_armed: bool,
     text_armed: bool,
@@ -1376,6 +1377,27 @@ struct SavedSceneCanvas {
     brush_error: Option<SharedString>,
     can_draw_artboard: bool,
     frame: SavedSceneFrame,
+}
+
+struct SavedScenePathNudges {
+    request: Arc<()>,
+    revision: Arc<()>,
+    layer_path: Vec<StorageNodeId>,
+    points: Vec<graphite_std::vector::misc::ManipulatorPointId>,
+    segments: Vec<graphite_std::vector::SegmentId>,
+    deltas: VecDeque<DVec2>,
+}
+
+impl SavedScenePathNudges {
+    fn matches(&self, tool: &crate::tools::CanvasPathTool, revision: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.revision, revision)
+            && self.layer_path == tool.layer_path
+            && self.points == tool.selected
+            && self.segments == tool.selected_segments
+            && tool.drawing_tool.is_none()
+            && tool.drag.is_none()
+            && tool.selection_press.is_none()
+    }
 }
 
 struct SavedCanvasTextPress {
@@ -2016,6 +2038,7 @@ impl SavedSceneCanvas {
         drop(self.take_path_anchor_drag(window.as_deref_mut(), cx));
         self.clear_fill_hover(window, cx);
         self.path_tool = None;
+        self.path_nudges = None;
         self.drawing_option_form = None;
         self.artwork_transform = None;
         self.artwork_nudge = None;
@@ -3392,6 +3415,7 @@ impl GraphiteDocumentItem {
             selected_artboard: None,
             artwork_hit: None,
             path_tool: None,
+            path_nudges: None,
             path_editing_mode: CanvasPathEditingMode::default(),
             fill_armed: false,
             text_armed: false,
@@ -3884,9 +3908,9 @@ impl GraphiteDocumentItem {
         let request = Arc::new(());
         canvas.frame = SavedSceneFrame::Pending {
             request: request.clone(),
-            _task: cx.spawn(async move |item, cx| {
+            _task: cx.spawn_in(window, async move |item, cx| {
                 let result = render.await;
-                if let Err(error) = item.update(cx, |item, cx| {
+                if let Err(error) = item.update_in(cx, |item, window, cx| {
                     let Some(canvas) = &mut item.scene_canvas else {
                         return;
                     };
@@ -3900,8 +3924,12 @@ impl GraphiteDocumentItem {
                         Ok((mode, frame)) => {
                             item.canvas_render_mode = mode;
                             canvas.accept_frame(frame, model.snapping_preferences.as_ref());
+                            item.apply_next_scene_path_nudge(window, cx);
                         }
-                        Err(error) => canvas.frame = SavedSceneFrame::Failed(error.into()),
+                        Err(error) => {
+                            canvas.path_nudges = None;
+                            canvas.frame = SavedSceneFrame::Failed(error.into());
+                        }
                     }
                     cx.notify();
                 }) {
@@ -5679,7 +5707,7 @@ impl GraphiteDocumentItem {
                 path_selection: None,
             })
         });
-        self.install_working_snapshot(revision, staged, window, cx);
+        self.install_working_snapshot(revision, staged, None, window, cx);
         true
     }
 
@@ -5859,7 +5887,7 @@ impl GraphiteDocumentItem {
                 path_selection: None,
             })
         });
-        self.install_working_snapshot(revision, staged, window, cx);
+        self.install_working_snapshot(revision, staged, None, window, cx);
         true
     }
 
@@ -9490,7 +9518,7 @@ impl GraphiteDocumentItem {
                 path_selection: Some(path_selection),
             })
         });
-        self.install_working_snapshot(revision, staged, window, cx);
+        self.install_working_snapshot(revision, staged, None, window, cx);
         true
     }
 
@@ -10299,44 +10327,107 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
-        let Some(tool) = self
+        let ready = self.scene_path_context(cx).is_some();
+        let revision = self.model.read(cx).revision.clone();
+        let Some(canvas) = self
             .scene_canvas
-            .as_ref()
-            .and_then(|canvas| canvas.path_tool.as_ref())
-            .filter(|tool| {
-                tool.drag.is_none()
-                    && tool.selection_press.is_none()
-                    && (!tool.selected.is_empty() || !tool.selected_segments.is_empty())
-            })
+            .as_mut()
+            .filter(|canvas| canvas.graph_overlay.is_none() && canvas.pan.is_none())
         else {
             return false;
         };
-        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+        let Some(tool) = canvas.path_tool.as_ref().filter(|tool| {
+            tool.drawing_tool.is_none()
+                && tool.drag.is_none()
+                && tool.selection_press.is_none()
+                && (!tool.selected.is_empty() || !tool.selected_segments.is_empty())
+        }) else {
             return false;
+        };
+        match &mut canvas.path_nudges {
+            Some(nudges) if nudges.matches(tool, &revision) => nudges.deltas.push_back(delta),
+            _ if ready => {
+                canvas.path_nudges = Some(SavedScenePathNudges {
+                    request: Arc::new(()),
+                    revision,
+                    layer_path: tool.layer_path.clone(),
+                    points: tool.selected.clone(),
+                    segments: tool.selected_segments.clone(),
+                    deltas: [delta].into(),
+                });
+            }
+            _ => return false,
+        }
+        self.apply_next_scene_path_nudge(window, cx);
+        true
+    }
+
+    fn apply_next_scene_path_nudge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(canvas) = &self.scene_canvas else {
+            return;
+        };
+        let Some(nudges) = &canvas.path_nudges else {
+            return;
+        };
+        let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
+            return;
+        };
+        let Some(delta) = nudges.deltas.front().copied().filter(|_| {
+            canvas
+                .path_tool
+                .as_ref()
+                .is_some_and(|tool| nudges.matches(tool, &canvas.revision))
+        }) else {
+            if let Some(canvas) = &mut self.scene_canvas {
+                canvas.path_nudges = None;
+            }
+            return;
         };
         let edit = archive.prepare_canvas_path_nudge(
             document,
             &artwork,
-            &tool.selected,
-            &tool.selected_segments,
+            &nudges.points,
+            &nudges.segments,
             delta,
         );
         let model = self.model.read(cx);
         let Some(archive) = model.gdd_contents().cloned() else {
-            return false;
+            return;
         };
         let revision = model.revision.clone();
-        self.stage_working_snapshot(
-            revision,
-            async move {
-                archive
-                    .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
-                    .await
-            },
-            window,
-            cx,
-        );
-        true
+        let request = nudges.request.clone();
+        let path_selection = SavedScenePathSelection {
+            instance: canvas.instance.clone(),
+            layer_path: nudges.layer_path.clone(),
+            previous: nudges.points.clone(),
+            points: nudges.points.clone(),
+            segments: Some(SavedSceneSegmentSelection {
+                previous: nudges.segments.clone(),
+                next: nudges.segments.clone(),
+            }),
+        };
+        if let Some(nudges) = self
+            .scene_canvas
+            .as_mut()
+            .and_then(|canvas| canvas.path_nudges.as_mut())
+        {
+            nudges.deltas.pop_front();
+        }
+        let staged = cx.background_spawn(async move {
+            let contents = archive
+                .edit_canvas_path_in_copy(&edit?, ARCHIVE_BUDGET)
+                .await?;
+            let inspection = contents.graph_inspection().await?;
+            anyhow::Ok(PreparedWorkingSnapshot {
+                contents: Arc::new(contents),
+                inspection,
+                cut_clipboard: None,
+                layer_selection: None,
+                canvas_placement: None,
+                path_selection: Some(path_selection),
+            })
+        });
+        self.install_working_snapshot(revision, staged, Some(request), window, cx);
     }
 
     fn toggle_scene_path_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16084,7 +16175,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         path_selection: None,
                     })
                 });
-                self.install_working_snapshot(revision, staged, window, cx);
+                self.install_working_snapshot(revision, staged, None, window, cx);
             }
             request => self.save_copy(request, window, cx),
         }
@@ -16913,7 +17004,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     path_selection: None,
                 })
             });
-            self.install_working_snapshot(revision, staged, window, cx);
+            self.install_working_snapshot(revision, staged, None, window, cx);
             return;
         }
         let copy = cx.background_spawn(async move {
@@ -17066,7 +17157,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 path_selection: None,
             })
         });
-        self.install_working_snapshot(revision, staged, window, cx);
+        self.install_working_snapshot(revision, staged, None, window, cx);
     }
 
     fn local_image_filesystem(&self, cx: &App) -> Option<Arc<dyn project::Fs>> {
@@ -17245,7 +17336,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 path_selection: None,
             })
         });
-        self.install_working_snapshot(revision, staged, window, cx);
+        self.install_working_snapshot(revision, staged, None, window, cx);
         true
     }
 
@@ -18077,7 +18168,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 path_selection: None,
             })
         });
-        self.install_working_snapshot(expected, staged, window, cx);
+        self.install_working_snapshot(expected, staged, None, window, cx);
     }
 
     fn stage_working_layer_snapshot(
@@ -18101,16 +18192,22 @@ canvas.resize_armed = !canvas.resize_armed;
                 path_selection: None,
             })
         });
-        self.install_working_snapshot(expected, staged, window, cx);
+        self.install_working_snapshot(expected, staged, None, window, cx);
     }
 
     fn install_working_snapshot(
         &mut self,
         expected: Arc<()>,
         staged: Task<anyhow::Result<PreparedWorkingSnapshot>>,
+        path_nudge_request: Option<Arc<()>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if path_nudge_request.is_none()
+            && let Some(canvas) = &mut self.scene_canvas
+        {
+            canvas.path_nudges = None;
+        }
         self.copy_feedback = None;
         self.copy_task = Some(cx.spawn_in(window, async move |item, cx| {
             let staged = staged.await;
@@ -18188,6 +18285,17 @@ canvas.resize_armed = !canvas.resize_armed;
                     }
                     Ok((staged.cut_clipboard, staged.layer_selection))
                 });
+                if let Some(request) = path_nudge_request
+                    && let Some(canvas) = &mut item.scene_canvas
+                    && let Some(nudges) = &mut canvas.path_nudges
+                    && Arc::ptr_eq(&request, &nudges.request)
+                {
+                    if result.is_ok() {
+                        nudges.revision = item.model.read(cx).revision.clone();
+                    } else {
+                        canvas.path_nudges = None;
+                    }
+                }
                 match result {
                     Ok((clipboard, selection)) => {
                         if let Some(selection) = selection {
@@ -44951,14 +45059,41 @@ pub(crate) mod tests {
     async fn at_gra_path_015_2_workspace_nudges_selected_anchors_in_document_axes(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge { use_segment: false })
-            .await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Nudge {
+                use_segment: false,
+                rapid: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_015_2_workspace_applies_rapid_saved_path_nudges_in_order(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Nudge {
+                use_segment: false,
+                rapid: true,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
     async fn at_gra_path_015_2_workspace_nudges_a_selected_segment(cx: &mut TestAppContext) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Nudge { use_segment: true })
-            .await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Nudge {
+                use_segment: true,
+                rapid: false,
+            },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -51144,6 +51279,7 @@ pub(crate) mod tests {
         Coordinate(XY),
         Nudge {
             use_segment: bool,
+            rapid: bool,
         },
         Break {
             multiple: bool,
@@ -52149,6 +52285,7 @@ pub(crate) mod tests {
             _ => 1,
         };
         let mut after_cut = None;
+        let mut first_nudge = None;
         let edited = if matches!(edit, NativePathTopologyTest::Pen) {
             click(window, "GRAPHITE-GDD-CANVAS-PEN-TOOL");
             let start = anchor_position(window, *joining);
@@ -52525,7 +52662,7 @@ pub(crate) mod tests {
                 );
             });
             pasted
-        } else if let NativePathTopologyTest::Nudge { use_segment } = edit {
+        } else if let NativePathTopologyTest::Nudge { use_segment, rapid } = edit {
             use graphite_editor::consts::{BIG_NUDGE_AMOUNT, NUDGE_AMOUNT};
 
             let moved_anchors = if use_segment {
@@ -52544,23 +52681,35 @@ pub(crate) mod tests {
                 );
                 [*endpoint, *joining]
             };
-            window.simulate_keystrokes("right");
-            window.run_until_parked();
-            paint(window);
-            item.read_with(window, |item, cx| {
-                assert_eq!(
-                    item.model
-                        .read(cx)
-                        .gdd_contents()
-                        .expect("nudged archive")
-                        .history_len(),
-                    baseline.1 + 1
-                );
-            });
-            window.simulate_keystrokes("shift-down");
+            if rapid {
+                window.simulate_keystrokes("right shift-down");
+            } else {
+                window.simulate_keystrokes("right");
+                window.run_until_parked();
+                paint(window);
+                item.read_with(window, |item, cx| {
+                    assert_eq!(
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("nudged archive")
+                            .history_len(),
+                        baseline.1 + 1
+                    );
+                });
+                window.simulate_keystrokes("shift-down");
+            }
             window.run_until_parked();
             paint(window);
             let nudged = saved_vector(window);
+            if rapid {
+                first_nudge = Some((
+                    moved_anchors,
+                    curve_to_artboard
+                        .inverse()
+                        .transform_vector2(DVec2::X * NUDGE_AMOUNT),
+                ));
+            }
             let expected_delta = curve_to_artboard
                 .inverse()
                 .transform_vector2(DVec2::new(NUDGE_AMOUNT, BIG_NUDGE_AMOUNT));
@@ -52585,7 +52734,11 @@ pub(crate) mod tests {
                     .position_from_id(id)
                     .expect("existing anchor");
                 if moved_anchors.contains(&id) {
-                    assert!(edited.abs_diff_eq(original + expected_delta, 1e-8));
+                    assert!(
+                        edited.abs_diff_eq(original + expected_delta, 1e-8),
+                        "anchor {id:?} is at {edited:?}, expected {:?}",
+                        original + expected_delta
+                    );
                 } else {
                     assert_eq!(edited, original);
                 }
@@ -55721,6 +55874,23 @@ pub(crate) mod tests {
                 && let Some(cut) = &after_cut
             {
                 assert_eq!(&saved_vector(window), cut);
+            }
+            if step == 0
+                && let Some((anchors, delta)) = first_nudge
+            {
+                let intermediate = saved_vector(window);
+                for (id, point) in before.point_domain.iter() {
+                    let expected = if anchors.contains(&id) {
+                        point + delta
+                    } else {
+                        point
+                    };
+                    let actual = intermediate
+                        .point_domain
+                        .position_from_id(id)
+                        .expect("existing anchor");
+                    assert!(actual.abs_diff_eq(expected, 1e-8));
+                }
             }
         }
         assert_eq!(saved_vector(window), before);
