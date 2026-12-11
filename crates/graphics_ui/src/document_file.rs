@@ -45267,7 +45267,16 @@ pub(crate) mod tests {
     async fn at_gra_path_020_2_workspace_slides_a_saved_path_point_along_its_curve(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Slide).await;
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Slide { outgoing: false })
+            .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_020_2_workspace_slides_outgoing_after_right_click_cancellation(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::Slide { outgoing: true }).await;
     }
 
     #[gpui::test]
@@ -51377,7 +51386,9 @@ pub(crate) mod tests {
         Cut,
         CutAndPaste,
         Paste,
-        Slide,
+        Slide {
+            outgoing: bool,
+        },
         Transform {
             reference: ReferencePoint,
             cancel_on_tool_switch: bool,
@@ -51753,7 +51764,7 @@ pub(crate) mod tests {
             };
         let before = if matches!(
             edit,
-            NativePathTopologyTest::Slide | NativePathTopologyTest::DissolveSegment { .. }
+            NativePathTopologyTest::Slide { .. } | NativePathTopologyTest::DissolveSegment { .. }
         ) {
             choose_point(window, *joining);
             click(window, "GRAPHITE-GDD-CANVAS-PATH-COLLINEAR");
@@ -52870,13 +52881,14 @@ pub(crate) mod tests {
                 }
             }
             nudged
-        } else if matches!(edit, NativePathTopologyTest::Slide) {
+        } else if let NativePathTopologyTest::Slide { outgoing } = edit {
             use graphite_std::vector_types::kurbo::ParamCurve;
 
-            let Some((_, segment, _, _)) = before.segment_iter().next() else {
-                panic!("source Path segment");
-            };
-            let on_curve = segment.eval(0.6);
+            let (_, segment, _, _) = before
+                .segment_iter()
+                .nth(usize::from(outgoing))
+                .expect("incident original Path segment");
+            let on_curve = segment.eval(if outgoing { 0.4 } else { 0.6 });
             let document_position =
                 origin + curve_to_artboard.transform_point2(DVec2::new(on_curve.x, on_curve.y));
             let destination = item.read_with(window, |item, _| {
@@ -52954,13 +52966,38 @@ pub(crate) mod tests {
                     );
                 });
             };
+            let dirty_before_slide = item.read_with(window, |item, cx| item.is_dirty(cx));
             slide(window);
-            window.simulate_keystrokes("escape");
-            paint(window);
+            if outgoing {
+                click_graph_point(
+                    window,
+                    project(destination),
+                    gpui::MouseButton::Right,
+                    Default::default(),
+                );
+            } else {
+                window.simulate_keystrokes("escape");
+                paint(window);
+            }
             assert_idle(window);
             assert_eq!(saved_vector(window), before);
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                assert!(Arc::ptr_eq(&model.revision, &baseline.0));
+                assert_eq!(
+                    model.gdd_contents().expect("source archive").history_len(),
+                    baseline.1
+                );
+                assert_eq!(item.is_dirty(cx), dirty_before_slide);
+            });
             slide(window);
-            pick(window, destination);
+            if outgoing {
+                window.simulate_keystrokes("enter");
+                window.run_until_parked();
+                paint(window);
+            } else {
+                pick(window, destination);
+            }
             assert_idle(window);
             assert!(anchor_position(window, *joining).abs_diff_eq(destination, 1e-3));
             let slid = saved_vector(window);
