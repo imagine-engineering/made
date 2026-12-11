@@ -62,6 +62,25 @@ attempt completes with the fixture's exact typed text. The test uses scripted
 responses and fixture trust. Image execution and release qualification have
 separate acceptance criteria.
 
+## CUDA SDK header verification
+
+Place the six reviewed headers from the Linux x86-64 wheels in the
+`include/` directory under a local SDK fixture root.
+
+| Wheel | Version | Headers |
+| --- | --- | --- |
+| `nvidia-cuda-runtime-cu12` | `12.2.140` | `cuda.h` |
+| `nvidia-cuda-nvrtc-cu12` | `12.2.91` | `nvrtc.h` |
+| `nvidia-cublas-cu12` | `12.2.5.6` | `cublasLt.h` |
+| `nvidia-cudnn-cu12` | `9.0.0.312` | `cudnn_v9.h`, `cudnn_graph_v9.h`, `cudnn_version_v9.h` |
+
+With Python 3.10 or newer, run
+`script/package-sim-backend-cuda --verify-sdk "$SDK_ROOT"` to check those
+raw header digests and the reviewed declarations. Run
+`script/package-sim-backend-cuda --self-test` for the local package structure
+and kernel digest checks. Device readiness requires a supported GPU and the
+release-qualified package.
+
 ## Sampler and native boundary validation
 
 The sampler all-target suite checks the native compute closure against two
