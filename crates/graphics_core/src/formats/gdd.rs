@@ -2341,6 +2341,7 @@ struct DrawingSourcePath {
     endpoint: Option<PointId>,
     source_vector: Vector,
     original_points: BTreeSet<PointId>,
+    original_endpoints: BTreeSet<PointId>,
     original_segments: BTreeSet<SegmentId>,
 }
 
@@ -3759,7 +3760,9 @@ impl GddCanvasDrawingGesture {
                 self.input.keyboard.set(key as usize);
             }
         }
+        let pen_release = matches!(message, ToolMessage::Pen(PenToolMessage::DragStop));
         let mut pending = VecDeque::from([Message::Tool(message)]);
+        let mut release_continuity = Vec::new();
         let mut processed = 0;
         while let Some(message) = pending.pop_front() {
             processed += 1;
@@ -3827,7 +3830,20 @@ impl GddCanvasDrawingGesture {
                 Message::Portfolio(PortfolioMessage::Document(
                     DocumentMessage::GraphOperation(operation),
                 )) => {
-                    self.apply_operation(operation)?;
+                    if pen_release
+                        && matches!(
+                            operation,
+                            GraphOperationMessage::Vector {
+                                modification_type: VectorModificationType::SetG1Continuous { .. },
+                                ..
+                            }
+                        )
+                    {
+                        // The Pen can link the closing segment's handle before inserting that segment.
+                        release_continuity.push(operation);
+                    } else {
+                        self.apply_operation(operation)?;
+                    }
                 }
                 Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
                     NodeGraphMessage::SelectedNodesSet { nodes },
@@ -3855,6 +3871,9 @@ impl GddCanvasDrawingGesture {
                 }
                 _ => {}
             }
+        }
+        for operation in release_continuity {
+            self.apply_operation(operation)?;
         }
         Ok(())
     }
@@ -4233,15 +4252,11 @@ impl GddCanvasDrawingGesture {
                 id,
                 points,
                 handles,
-            } if points.iter().all(|point| {
-                self.source
-                    .as_ref()
-                    .is_some_and(|source| Some(*point) == source.endpoint)
-                    || self.inserted_points.contains(point)
-            }) && handles
-                .into_iter()
-                .flatten()
-                .all(|handle| handle.is_finite())
+            } if self.drawing_segment_endpoints(points)
+                && handles
+                    .into_iter()
+                    .flatten()
+                    .all(|handle| handle.is_finite())
                 && !self
                     .source
                     .as_ref()
@@ -4284,6 +4299,48 @@ impl GddCanvasDrawingGesture {
             .network_interface
             .vector_modify(&path, modification_type);
         Ok(())
+    }
+
+    fn drawing_segment_endpoints(&self, points: [PointId; 2]) -> bool {
+        let current = |point| {
+            self.inserted_points.contains(&point)
+                || self
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.endpoint == Some(point))
+        };
+        let [start, end] = points;
+        points.into_iter().all(current)
+            || matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
+                && start != end
+                && points.into_iter().any(current)
+                && points.into_iter().all(|point| {
+                    current(point)
+                        || self
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| source.original_endpoints.contains(&point))
+                })
+    }
+
+    pub fn pen_path_closed(&self) -> bool {
+        use graphite_editor::utility_traits::ToDiscriminant;
+
+        let SourceCanvasDrawingTool::Pen(tool) = &self.tool else {
+            return false;
+        };
+        // The source also exposes FinalPosition during handle transforms, which this adapter does not start.
+        let final_position = Message::from(ToolMessage::Pen(PenToolMessage::FinalPosition {
+            final_position: DVec2::ZERO,
+        }))
+        .to_discriminant();
+        !self.aborted
+            && !self.inserted_segments.is_empty()
+            && tool
+                .actions()
+                .into_iter()
+                .flatten()
+                .any(|action| action == final_position)
     }
 
     pub fn awaits_confirmation(&self) -> bool {
@@ -4413,7 +4470,9 @@ impl GddCanvasDrawingGesture {
             {
                 return Err(GddArchiveError::InvalidCanvasShapeGeometry);
             }
-        } else if self.inserted_points.is_empty() || self.inserted_segments.is_empty() {
+        } else if self.inserted_segments.is_empty()
+            || self.inserted_points.is_empty() && !(self.source.is_some() && self.pen_path_closed())
+        {
             return Ok(None);
         }
         if let Some(source) = &self.source {
@@ -13729,6 +13788,7 @@ impl InspectedGddV1 {
                         endpoint,
                         source_vector: document.metadata().vector_modify.get(&path)?.clone(),
                         original_points: vector.point_domain.ids().iter().copied().collect(),
+                        original_endpoints: vector.anchor_endpoints().collect(),
                         original_segments: vector.segment_domain.ids().iter().copied().collect(),
                     },
                 ))

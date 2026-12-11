@@ -7936,6 +7936,9 @@ impl GraphiteDocumentItem {
             drag.preview_task = None;
             drag.preview_attempted = None;
             match step(gesture, motion.pointer_at(drag.start)) {
+                Ok(()) if gesture.pen_path_closed() => {
+                    self.finish_scene_path_modal_edit(window, cx);
+                }
                 Ok(()) => self.render_scene_path_anchor_draft(window, cx),
                 Err(error) => {
                     drag.gesture_failed = true;
@@ -45448,6 +45451,14 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_closes_a_saved_path_on_pen_release(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::PenClose).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_002_2_workspace_draws_and_saves_a_new_pen_path(cx: &mut TestAppContext) {
         check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Pen, None).await;
     }
@@ -51480,6 +51491,7 @@ pub(crate) mod tests {
 
     enum NativePathTopologyTest {
         Pen,
+        PenClose,
         ConnectedContour,
         ClearOnCanvasClick,
         HandleOverlay,
@@ -51553,6 +51565,7 @@ pub(crate) mod tests {
         let full_path = !matches!(
             edit,
             NativePathTopologyTest::Pen
+                | NativePathTopologyTest::PenClose
                 | NativePathTopologyTest::Close(NativePathCloseSelection::Handles)
                 | NativePathTopologyTest::Connect {
                     single_contour: true
@@ -52785,7 +52798,74 @@ pub(crate) mod tests {
         };
         let mut after_cut = None;
         let mut first_nudge = None;
-        let edited = if matches!(edit, NativePathTopologyTest::Pen) {
+        let edited = if matches!(edit, NativePathTopologyTest::PenClose) {
+            click(window, "GRAPHITE-GDD-CANVAS-PEN-TOOL");
+            let start = anchor_position(window, *joining);
+            let finish = anchor_position(window, *endpoint);
+            pick(window, start);
+            window.simulate_keystrokes("escape");
+            paint(window);
+            assert_eq!(saved_vector(window), before);
+
+            pick(window, start);
+            let position = pane.origin + gpui::point(px(finish.x as f32), px(finish.y as f32));
+            window.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            window.simulate_mouse_down(
+                position,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                assert!(!item.is_dirty(cx));
+            });
+            window.simulate_mouse_up(
+                position,
+                gpui::MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+
+            let closed = saved_vector(window);
+            assert_eq!(closed.point_domain.ids(), before.point_domain.ids());
+            assert_eq!(
+                closed.segment_domain.ids().len(),
+                before.segment_domain.ids().len() + 1,
+                "releasing the Pen on the existing endpoint must commit the closing segment",
+            );
+            assert_eq!(closed.anchor_endpoints().count(), 0);
+            let (closing, _, start, end) = closed
+                .segment_iter()
+                .find(|(id, ..)| !before.segment_domain.ids().contains(id))
+                .expect("closing segment");
+            assert_eq!([start, end], [*joining, *endpoint]);
+            use graphite_std::vector::HandleId;
+
+            let [previous] = before.segment_domain.ids() else {
+                panic!("one original cubic segment");
+            };
+            assert_eq!(
+                closed.colinear_manipulators,
+                [[HandleId::end(closing), HandleId::primary(*previous)]],
+            );
+            for (id, geometry, start, end) in before.segment_iter() {
+                assert_eq!(
+                    closed.segment_points_from_id(id),
+                    Some((start, end, geometry))
+                );
+            }
+            item.read_with(window, |item, _| {
+                let tool = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .expect("Pen remains active");
+                assert!(tool.drag.is_none());
+                assert_eq!(tool.drawing_tool, Some(GddCanvasDrawingTool::Pen));
+            });
+            closed
+        } else if matches!(edit, NativePathTopologyTest::Pen) {
             click(window, "GRAPHITE-GDD-CANVAS-PEN-TOOL");
             let start = anchor_position(window, *joining);
             let local_destination = DVec2::new(118., 12.);
