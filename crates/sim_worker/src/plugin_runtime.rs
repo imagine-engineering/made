@@ -1123,7 +1123,7 @@ impl WorkerPluginRuntimeError {
         }
     }
 
-    fn failure(&self) -> WorkerPluginExecutionFailure {
+    pub(crate) fn failure(&self) -> WorkerPluginExecutionFailure {
         match self {
             Self::StaleGeneration
             | Self::MissingComponent

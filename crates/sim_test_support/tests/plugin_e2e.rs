@@ -48,14 +48,15 @@ use sim_runtime::{
     NativePrimitive, NativeResolvedPayload, NativeStoredModelPayload, NativeStoredPayload,
     NativeValue, NodeContext, NodeOutcome, OutputCommitter, OutputExecutionScope, PermissionGrant,
     PermissionPolicy, PluginAuthorization, PluginCapabilityBroker, PluginRngPolicy,
-    PluginServiceActuatorError, PluginServiceOperationContext, PluginTrustPolicy,
-    PluginVerificationKey, ProfileId, ProviderCostAcceptanceIssuer, ProviderCostApproval,
-    ProviderCostApprovalAuthority, ProviderCostNonce, ProviderEndpoint, ProviderMode,
-    ProviderPolicy, ProviderPriceBound, ProviderRequestActuator, ProviderResultReceiptIssuer,
-    ProviderTransportPort, ProviderTransportResponse, ProviderTransportValue, SecretId,
-    SecretValue, SharedAssetService, WorkerLaunchConfig, authorize_native_output_committer,
-    authorize_native_plugin_asset_broker, native_image_catalog_bindings,
-    native_image_registry_projection, open_native_profile_asset_service,
+    PluginServiceActuatorError, PluginServiceInvocationContext, PluginServiceOperationContext,
+    PluginTrustPolicy, PluginVerificationKey, ProfileId, ProviderCostAcceptanceIssuer,
+    ProviderCostApproval, ProviderCostApprovalAuthority, ProviderCostNonce, ProviderEndpoint,
+    ProviderMode, ProviderPolicy, ProviderPriceBound, ProviderRequestActuator,
+    ProviderResultReceiptIssuer, ProviderTransportPort, ProviderTransportResponse,
+    ProviderTransportValue, RuntimeSupervisor, SecretId, SecretValue, SharedAssetService,
+    WorkerLaunchConfig, authorize_native_output_committer, authorize_native_plugin_asset_broker,
+    native_image_catalog_bindings, native_image_registry_projection,
+    open_native_profile_asset_service,
 };
 use sim_sampler::{NativeConditioningPayload, NativeDiffusionPayload};
 use sim_tensor::{
@@ -63,7 +64,10 @@ use sim_tensor::{
     RngProfileVersion, ScratchReservation, StreamId as TensorStreamId,
 };
 use sim_test_support::NativeDiffusionFixture;
-use sim_types::{AttemptId, HttpMethod, NodeId, PromptId, WorkerId};
+use sim_types::{
+    AttemptId, HttpMethod, NodeId, PromptId, WorkerId, WorkerPluginExecutionFailure,
+    WorkerPluginExecutionOutcome,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -2503,6 +2507,122 @@ async fn exercise_extension_store_component_lifecycle(
             oversized_inventory_rejected,
         ),
     ]))
+}
+
+#[gpui::test(seed = 21091)]
+async fn worker_rejects_failed_limit_recompile_without_restarting(executor: BackgroundExecutor) {
+    executor.allow_parking();
+    let result: Result<(), Box<dyn Error>> = async {
+        let profile_id = ProfileId(Uuid::parse_str(TEST_PROFILE_ID)?);
+        let component = component_fixture()?;
+        let limited_component_bytes = component.len().saturating_sub(1);
+        let trust = trust_policy()?;
+        let mut signed_manifest = manifest(format!("{:x}", Sha256::digest(&component)))?;
+        sign(&trust, &mut signed_manifest)?;
+        let permission = permission_policy(&signed_manifest)?;
+        let authorization = trust.authorize_manifest(&signed_manifest, &permission)?;
+        let limits = conformance_component_limits();
+        let host = ComponentHost::new(
+            ComponentRuntime::no_wasi()?,
+            trust,
+            permission,
+            ComponentExecutionBoundary::conformance_in_process(empty_services()),
+            limits.clone(),
+            native_image_registry_projection()?,
+        )?;
+        ComponentHostRouter::new(host.clone())
+            .synchronize(vec![InstalledComponent::checked(
+                Arc::from("test.echo-extension"),
+                Arc::from("1.2.3"),
+                serde_json::to_vec(&signed_manifest)?.into(),
+                component.into(),
+            )?])
+            .await?;
+        let generation = host.verified_generation()?;
+        let launch = WorkerLaunchConfig::new(
+            env!("CARGO_BIN_EXE_sim_plugin_worker_fixture"),
+            profile_id,
+            WorkerId(Uuid::from_u128(0x21091)),
+            "worker-component-limit-v1",
+            8 * 1024 * 1024 * 1024,
+        )
+        .with_registry_deployment(generation.worker_deployment_plan()?);
+        let mut supervisor = RuntimeSupervisor::start(launch).await?;
+        let process_id = supervisor
+            .worker_process_id()
+            .ok_or("worker process missing")?;
+        let (_asset_directory, assets) = worker_plugin_assets()?;
+        let (broker, clock, provider, _credentials) = worker_plugin_broker(assets)?;
+        clock.advance(Duration::from_millis(1_234));
+
+        for (attempt, component_limits, should_succeed, expected_provider_calls) in [
+            (1, limits.clone(), true, 1),
+            (
+                2,
+                ComponentLimits {
+                    maximum_component_bytes: limited_component_bytes,
+                    ..limits.clone()
+                },
+                false,
+                1,
+            ),
+            (3, limits, true, 2),
+        ] {
+            let prompt_id = PromptId(Uuid::from_u128(0x210a0 + attempt));
+            let attempt_id = AttemptId(Uuid::from_u128(0x210b0 + attempt));
+            let maximum_response_bytes = 64 * 1024;
+            let invocation = generation.prepare_worker_invocation(
+                "test.echo-extension",
+                "echo",
+                invocation_inputs()?,
+                10_000,
+                maximum_response_bytes,
+                component_limits,
+            )?;
+            let invocation_context = PluginServiceInvocationContext::new(
+                profile_id,
+                prompt_id,
+                attempt_id,
+                NodeId("echo".to_owned()),
+                authorization.clone(),
+                CancellationToken::default(),
+                Instant::now() + Duration::from_secs(10),
+                maximum_response_bytes,
+            )?;
+            let outcome = supervisor
+                .execute_plugin(
+                    prompt_id,
+                    attempt_id,
+                    invocation.to_bytes()?,
+                    broker.begin_invocation(invocation_context)?,
+                )
+                .await;
+            if should_succeed {
+                assert!(
+                    matches!(&outcome, Ok(WorkerPluginExecutionOutcome::Succeeded(_))),
+                    "worker did not execute the validated component: {outcome:?}"
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    Ok(WorkerPluginExecutionOutcome::Failed(
+                        WorkerPluginExecutionFailure::HostFailure
+                    ))
+                );
+            }
+            assert_eq!(supervisor.worker_process_id(), Some(process_id));
+            assert!(supervisor.snapshot().active_attempt_id.is_none());
+            assert_eq!(
+                provider.calls.load(Ordering::Acquire),
+                expected_provider_calls
+            );
+        }
+
+        assert!(supervisor.shutdown().await?.success());
+        Ok(())
+    }
+    .await;
+    result.expect("private worker component-limit rejection");
 }
 
 #[gpui::test(seed = 21027)]

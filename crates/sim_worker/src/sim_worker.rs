@@ -1176,8 +1176,19 @@ async fn run_initialized_worker_process(
                                                 "worker plugin authorization verifier is unavailable"
                                             )
                                         })?,
-                                    )?;
-                                    registry.compiled = Arc::new(candidate);
+                                    );
+                                    match candidate {
+                                        Ok(candidate) => registry.compiled = Arc::new(candidate),
+                                        Err(error) => {
+                                            let response = session.complete_plugin_execution(
+                                                WorkerPluginExecutionOutcome::Failed(
+                                                    error.failure(),
+                                                ),
+                                            )?;
+                                            write_frame(&mut stdout, &response)?;
+                                            continue 'worker;
+                                        }
+                                    }
                                 }
                                 let registry = plugin_registry
                                     .as_ref()
