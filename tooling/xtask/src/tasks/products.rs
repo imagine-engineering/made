@@ -79,7 +79,6 @@ fn audit_phase_one_consumers() -> Result<()> {
             "Rustlings",
             "repository_owner",
             "namespace-profile",
-            "self-hosted",
             "simtropolis/zed",
         ] {
             ensure!(

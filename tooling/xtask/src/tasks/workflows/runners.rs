@@ -1,3 +1,20 @@
+use gh_workflow::RunsOn;
+use serde_json::json;
+
+pub const MADE_CI_LINUX_ARM64: &str = "made-ci-linux-arm64";
+pub const MADE_CI_LINUX_X64: &str = "made-ci-linux-x64";
+pub const MADE_CI_MACOS_ARM64: &str = "made-ci-macos-arm64";
+pub const MADE_CI_WINDOWS_X64: &str = "made-ci-windows-x64";
+
+pub const MADE_RELEASE_LINUX_ARM64: &str = "made-release-linux-arm64";
+pub const MADE_RELEASE_LINUX_X64: &str = "made-release-linux-x64";
+pub const MADE_RELEASE_MACOS_ARM64: &str = "made-release-macos-arm64";
+pub const MADE_RELEASE_WINDOWS_X64: &str = "made-release-windows-x64";
+
+pub fn made_self_hosted(label: &str) -> RunsOn {
+    json!(["self-hosted", label]).into()
+}
+
 pub const LINUX_SMALL: Runner = Runner("namespace-profile-2x4-ubuntu-2404");
 pub const LINUX_DEFAULT: Runner = LINUX_XL;
 pub const LINUX_XL: Runner = Runner("namespace-profile-16x32-ubuntu-2204");

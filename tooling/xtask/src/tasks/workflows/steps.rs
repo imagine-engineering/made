@@ -255,6 +255,24 @@ pub fn free_linux_disk_space() -> Step<Run> {
     "#})
 }
 
+pub fn report_linux_workspace_space() -> Step<Run> {
+    named::bash("df -h .")
+}
+
+pub fn setup_ephemeral_cargo_config(platform: Platform) -> Step<Run> {
+    // Each job owns its checkout parent for its lifetime. Refuse to overwrite any existing config.
+    match platform {
+        Platform::Windows => named::pwsh(indoc::indoc! {r#"
+            New-Item -ItemType Directory -Path '../.cargo' -ErrorAction Stop | Out-Null
+            Copy-Item -LiteralPath '.cargo/ci-config.toml' -Destination '../.cargo/config.toml' -ErrorAction Stop
+        "#}),
+        Platform::Linux | Platform::Mac => named::bash(indoc::indoc! {r#"
+            mkdir ../.cargo
+            cp .cargo/ci-config.toml ../.cargo/config.toml
+        "#}),
+    }
+}
+
 pub fn cleanup_cargo_config(platform: Platform) -> Step<Run> {
     let step = match platform {
         Platform::Windows => named::pwsh(indoc::indoc! {r#"
@@ -385,7 +403,7 @@ pub fn setup_linux() -> Step<Run> {
     named::bash("./script/linux")
 }
 
-fn download_wasi_sdk() -> Step<Run> {
+pub fn download_wasi_sdk() -> Step<Run> {
     named::bash("./script/download-wasi-sdk")
 }
 

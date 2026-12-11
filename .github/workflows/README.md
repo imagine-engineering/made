@@ -85,14 +85,14 @@ Deferred suites are not counted as passing when they do not run.
 
 ### Hosted Collab server
 
-The `collab` package is the hosted collaboration server. Its `collab_tests` integration target requires the `test-support` feature and contains both portable tests using their intended default backend and tests that explicitly select PostgreSQL. The generated `hosted_collab_tests` workflow provides PostgreSQL 15 through `COLLAB_TEST_DATABASE_URL` without globally overriding the backend selected by each test, and runs manually or whenever hosted collaboration paths change:
+The `hosted_collab_tests` workflow is archived. To run the `collab` package's integration suite locally, provide PostgreSQL 15 through `COLLAB_TEST_DATABASE_URL` for tests that explicitly select PostgreSQL. Portable tests continue to use their intended default backend.
 
 ```sh
 cargo nextest run --package collab --features test-support --test collab_tests \
   --no-fail-fast --no-tests=warn
 ```
 
-This workflow validates the shared Collab server independently of the desktop product checks. It remains a separate PostgreSQL-backed gate rather than being mixed into lightweight desktop product tests.
+The suite runs separately from the desktop product checks.
 
 ### Sim runtime and evidence
 

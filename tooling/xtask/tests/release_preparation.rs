@@ -295,9 +295,30 @@ fn only_release_jobs_have_release_write_permissions() -> Result<()> {
             path.display()
         );
         for (name, job) in workflow["jobs"].as_object().context("jobs")? {
-            if path.file_name().is_some_and(|filename| {
+            let release_workflow = path.file_name().is_some_and(|filename| {
                 filename == "release_copper.yml" || filename == "release_groovy.yml"
-            }) && matches!(name.as_str(), "upload_release" | "create_release_tag")
+            });
+            if release_workflow {
+                assert!(job["environment"].is_null());
+                match name.as_str() {
+                    "signing_preflight" => assert_eq!(job["runs-on"], "ubuntu-22.04"),
+                    "product_builds" => assert_eq!(
+                        job["runs-on"],
+                        "${{ matrix.signing == 'off' && matrix.runner || matrix.hosted_runner }}"
+                    ),
+                    "application_builds" | "remote_server_builds" => {
+                        assert_eq!(
+                            job["runs-on"],
+                            serde_json::json!(["self-hosted", "${{ matrix.runner }}"])
+                        );
+                    }
+                    _ => assert_eq!(
+                        job["runs-on"],
+                        serde_json::json!(["self-hosted", "made-release-linux-arm64"])
+                    ),
+                }
+            }
+            if release_workflow && matches!(name.as_str(), "upload_release" | "create_release_tag")
             {
                 assert_eq!(job["permissions"]["contents"], "write");
                 continue;

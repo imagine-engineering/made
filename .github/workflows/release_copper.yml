@@ -8,7 +8,9 @@ permissions:
   contents: read
 jobs:
   prepare_release:
-    runs-on: ubuntu-22.04
+    runs-on:
+    - self-hosted
+    - made-release-linux-arm64
     permissions:
       actions: read
       contents: read
@@ -83,7 +85,9 @@ jobs:
     needs:
     - prepare_release
     if: needs.prepare_release.outputs.qualification_only == 'false' && needs.prepare_release.outputs.already_published != 'true'
-    runs-on: ubuntu-22.04
+    runs-on:
+    - self-hosted
+    - made-release-linux-arm64
     permissions:
       actions: read
       contents: write
@@ -164,7 +168,9 @@ jobs:
     needs:
     - prepare_release
     - signing_preflight
-    runs-on: ubuntu-22.04
+    runs-on:
+    - self-hosted
+    - made-release-linux-arm64
     permissions:
       contents: read
     steps:
@@ -209,7 +215,9 @@ jobs:
     needs:
     - prepare_release
     - release_licenses
-    runs-on: ${{ matrix.runner }}
+    runs-on:
+    - self-hosted
+    - ${{ matrix.runner }}
     permissions:
       contents: read
     env:
@@ -242,25 +250,9 @@ jobs:
       with:
         clean: false
         ref: ${{ needs.prepare_release.outputs.commit_sha }}
-    - name: steps::free_linux_disk_space
+    - name: steps::report_linux_workspace_space
       if: matrix.platform == 'linux'
-      run: |
-        sudo swapoff -a
-        sudo rm -rf -- \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /usr/share/dotnet \
-            /usr/local/share/boost \
-            /opt/hostedtoolcache \
-            /usr/share/swift \
-            /opt/az \
-            /opt/microsoft \
-            /usr/share/miniconda \
-            /usr/local/share/powershell \
-            /usr/local/share/chromium
-        sudo rm -f -- /mnt/swapfile
-        df -h /
+      run: df -h .
     - name: release::application_builds
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -305,9 +297,9 @@ jobs:
       if: matrix.platform == 'windows'
       run: git config --global core.longpaths true
       shell: pwsh
-    - name: release::application_builds
+    - name: steps::download_wasi_sdk
       if: matrix.platform == 'linux'
-      run: ./script/linux && ./script/download-wasi-sdk
+      run: ./script/download-wasi-sdk
     - name: release::application_builds
       if: matrix.platform == 'linux'
       run: |
@@ -422,7 +414,9 @@ jobs:
     needs:
     - prepare_release
     - signing_preflight
-    runs-on: ${{ matrix.runner }}
+    runs-on:
+    - self-hosted
+    - ${{ matrix.runner }}
     permissions:
       contents: read
     env:
@@ -470,9 +464,9 @@ jobs:
       if: matrix.platform == 'windows'
       run: git config --global core.longpaths true
       shell: pwsh
-    - name: release::remote_server_builds
+    - name: steps::download_wasi_sdk
       if: matrix.platform == 'linux'
-      run: ./script/linux && ./script/download-wasi-sdk
+      run: ./script/download-wasi-sdk
     - name: release::remote_server_builds
       if: matrix.platform == 'linux'
       run: |
@@ -573,7 +567,7 @@ jobs:
     - release_licenses
     - application_builds
     - remote_server_builds
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.signing == 'off' && matrix.runner || matrix.hosted_runner }}
     permissions:
       contents: read
     env:
@@ -716,9 +710,12 @@ jobs:
       if: matrix.platform == 'windows'
       run: git config --global core.longpaths true
       shell: pwsh
-    - name: release::product_builds
+    - name: steps::setup_linux
+      if: matrix.platform == 'linux' && matrix.signing != 'off'
+      run: ./script/linux
+    - name: steps::download_wasi_sdk
       if: matrix.platform == 'linux'
-      run: ./script/linux && ./script/download-wasi-sdk
+      run: ./script/download-wasi-sdk
     - name: release::product_builds
       if: matrix.platform == 'linux'
       run: |
@@ -830,7 +827,9 @@ jobs:
     - prepare_release
     - product_builds
     if: needs.prepare_release.outputs.qualification_only == 'false' && needs.product_builds.result == 'success'
-    runs-on: ubuntu-22.04
+    runs-on:
+    - self-hosted
+    - made-release-linux-arm64
     permissions:
       actions: read
       contents: write

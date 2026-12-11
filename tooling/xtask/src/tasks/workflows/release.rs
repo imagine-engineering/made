@@ -73,7 +73,7 @@ pub(crate) fn release_groovy_yaml(workflow: &Workflow) -> anyhow::Result<String>
 }
 
 fn release_yaml(workflow: &Workflow, product: &str, prefix: &str) -> anyhow::Result<String> {
-    // gh-workflow's dispatch inputs cannot serialize choice options.
+    // gh-workflow does not serialize dispatch choices.
     let mut workflow = serde_yaml::to_value(workflow)?;
     workflow["name"] = serde_yaml::Value::from(format!("Release {product}"));
     workflow["on"] = serde_yaml::from_str(&formatdoc! {"
@@ -223,7 +223,7 @@ fn prepare_release(groovy: bool) -> (NamedJob, PreparedRelease) {
     let signed_platforms = StepOutput::new_unchecked(&resolve, "signed_platforms");
     let already_published = StepOutput::new_unchecked(&resolve, "already_published");
     let job = Job::default()
-        .runs_on("ubuntu-22.04")
+        .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
         .timeout_minutes(20u32)
         .permissions(
             Permissions::default()
@@ -335,7 +335,7 @@ fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease, groovy: bo
         Job::default()
             .needs([prepare.name.clone()])
             .cond(Expression::new("needs.prepare_release.outputs.qualification_only == 'false' && needs.prepare_release.outputs.already_published != 'true'"))
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
             .timeout_minutes(5u32)
             .permissions(
                 Permissions::default()
@@ -375,7 +375,8 @@ pub(crate) fn product_matrix(product: &crate::product_manifest::Product) -> Vec<
                 "update_namespace": product.update_namespace,
                 "windows_installer_id": product.windows_installer_id,
                 "platform": "linux",
-                "runner": "ubuntu-22.04",
+                "runner": runners::MADE_RELEASE_LINUX_X64,
+                "hosted_runner": "ubuntu-22.04",
                 "target": "x86_64-unknown-linux-gnu",
                 "remote_target": "x86_64-unknown-linux-musl",
                 "application_features": application_features,
@@ -398,7 +399,8 @@ pub(crate) fn product_matrix(product: &crate::product_manifest::Product) -> Vec<
                 "update_namespace": product.update_namespace,
                 "windows_installer_id": product.windows_installer_id,
                 "platform": "macos",
-                "runner": "macos-15",
+                "runner": runners::MADE_RELEASE_MACOS_ARM64,
+                "hosted_runner": "macos-15",
                 "target": "aarch64-apple-darwin",
                 "remote_target": "aarch64-apple-darwin",
                 "application_features": application_features,
@@ -421,7 +423,8 @@ pub(crate) fn product_matrix(product: &crate::product_manifest::Product) -> Vec<
                 "update_namespace": product.update_namespace,
                 "windows_installer_id": product.windows_installer_id,
                 "platform": "windows",
-                "runner": "windows-2022",
+                "runner": runners::MADE_RELEASE_WINDOWS_X64,
+                "hosted_runner": "windows-2022",
                 "target": "x86_64-pc-windows-msvc",
                 "remote_target": "x86_64-pc-windows-msvc",
                 "application_features": application_features,
@@ -537,7 +540,7 @@ fn release_licenses(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJob 
     named::job(
         Job::default()
             .needs([prepare.name.clone(), "signing_preflight".to_owned()])
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
             .timeout_minutes(20u32)
             .permissions(Permissions::default().contents(Level::Read))
             .add_step(steps::checkout_repo().with_ref(prepared.commit_sha.to_string()))
@@ -596,7 +599,7 @@ fn application_builds(
     };
     let job = Job::default()
         .needs([prepare.name.clone(), licenses.name.clone()])
-        .runs_on("${{ matrix.runner }}")
+        .runs_on(runners::made_self_hosted("${{ matrix.runner }}"))
         // A cold ARM64 application build took 178 minutes before artifact upload.
         .timeout_minutes(360u32)
         .permissions(Permissions::default().contents(Level::Read))
@@ -608,7 +611,7 @@ fn application_builds(
         )
         .add_step(steps::checkout_repo().with_ref(prepared.commit_sha.to_string()))
         .add_step(
-            steps::free_linux_disk_space()
+            steps::report_linux_workspace_space()
                 .if_condition(Expression::new("matrix.platform == 'linux'")),
         )
         .add_step(
@@ -624,7 +627,7 @@ fn application_builds(
                 .if_condition(Expression::new("matrix.platform == 'windows'")),
         )
         .add_step(
-            named::bash("./script/linux && ./script/download-wasi-sdk")
+            steps::download_wasi_sdk()
                 .if_condition(Expression::new("matrix.platform == 'linux'")),
         )
         .add_step(
@@ -716,7 +719,7 @@ fn application_builds(
 fn remote_server_builds(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJob {
     let job = Job::default()
         .needs([prepare.name.clone(), "signing_preflight".to_owned()])
-        .runs_on("${{ matrix.runner }}")
+        .runs_on(runners::made_self_hosted("${{ matrix.runner }}"))
         .timeout_minutes(120u32)
         .permissions(Permissions::default().contents(Level::Read))
         .add_env(("RELEASE_VERSION", prepared.version.to_string()))
@@ -735,7 +738,7 @@ fn remote_server_builds(prepare: &NamedJob, prepared: &PreparedRelease) -> Named
                 .if_condition(Expression::new("matrix.platform == 'windows'")),
         )
         .add_step(
-            named::bash("./script/linux && ./script/download-wasi-sdk")
+            steps::download_wasi_sdk()
                 .if_condition(Expression::new("matrix.platform == 'linux'")),
         )
         .add_step(
@@ -845,7 +848,8 @@ if ($env:GROOVY_QUALIFICATION -eq 'true') { $options += '--groovy-qualification'
             applications.name.clone(),
             remote_servers.name.clone(),
         ])
-        .runs_on("${{ matrix.runner }}")
+        // A custom label on GitHub Free selects a runner but cannot restrict who can use it.
+        .runs_on("${{ matrix.signing == 'off' && matrix.runner || matrix.hosted_runner }}")
         .timeout_minutes(90u32)
         .permissions(Permissions::default().contents(Level::Read))
         .add_env(("RELEASE_VERSION", prepared.version.to_string()))
@@ -942,8 +946,11 @@ if ($env:GROOVY_QUALIFICATION -eq 'true') { $options += '--groovy-qualification'
             steps::enable_windows_long_paths()
                 .if_condition(Expression::new("matrix.platform == 'windows'")),
         )
+        .add_step(steps::setup_linux().if_condition(Expression::new(
+            "matrix.platform == 'linux' && matrix.signing != 'off'",
+        )))
         .add_step(
-            named::bash("./script/linux && ./script/download-wasi-sdk")
+            steps::download_wasi_sdk()
                 .if_condition(Expression::new("matrix.platform == 'linux'")),
         )
         .add_step(
@@ -1074,7 +1081,7 @@ fn upload_release(
         Job::default()
             .needs([prepare.name.clone(), build.name.clone()])
             .cond(Expression::new("needs.prepare_release.outputs.qualification_only == 'false' && needs.product_builds.result == 'success'"))
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
             .timeout_minutes(20u32)
             .permissions(
                 Permissions::default()
@@ -1113,22 +1120,27 @@ mod release_workflow_tests {
     use anyhow::Context as _;
 
     #[test]
-    fn linux_release_builds_reclaim_disk_before_installing_dependencies() -> anyhow::Result<()> {
+    fn linux_release_builds_use_preprovisioned_runner_dependencies() -> anyhow::Result<()> {
         for workflow in [release_copper(), release_groovy()] {
             let workflow = serde_json::to_value(workflow)?;
             let steps = workflow["jobs"]["application_builds"]["steps"]
                 .as_array()
                 .context("release application build steps")?;
-            let cleanup = steps
+            let disk_report = steps
                 .iter()
-                .position(|step| step["name"] == "steps::free_linux_disk_space")
-                .context("reclaim Linux runner disk space")?;
+                .position(|step| step["name"] == "steps::report_linux_workspace_space")
+                .context("report Linux working filesystem space")?;
             let setup = steps
                 .iter()
-                .position(|step| step["run"] == "./script/linux && ./script/download-wasi-sdk")
-                .context("install Linux build dependencies")?;
-            assert!(cleanup < setup);
-            assert_eq!(steps[cleanup]["if"], "matrix.platform == 'linux'");
+                .position(|step| step["run"] == "./script/download-wasi-sdk")
+                .context("download the workspace-local WASI SDK")?;
+            assert!(disk_report < setup);
+            assert_eq!(steps[disk_report]["if"], "matrix.platform == 'linux'");
+            assert!(
+                !steps
+                    .iter()
+                    .any(|step| step["name"] == "steps::free_linux_disk_space")
+            );
             let compile = steps
                 .iter()
                 .find(|step| {
@@ -1139,6 +1151,27 @@ mod release_workflow_tests {
                 .context("compile the Linux application")?;
             assert_eq!(compile["if"], "matrix.platform == 'linux'");
             assert_eq!(compile["env"]["CARGO_PROFILE_RELEASE_DEBUG"], "0");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_matrix_preserves_native_hosts_for_signed_packages() -> anyhow::Result<()> {
+        let manifest = crate::product_manifest::ProductManifest::load()?;
+        for product_id in ["rust", "jvm"] {
+            let rows = product_matrix(manifest.product(product_id)?);
+            for (target, runner, hosted_runner) in [
+                ("linux", runners::MADE_RELEASE_LINUX_X64, "ubuntu-22.04"),
+                ("macos", runners::MADE_RELEASE_MACOS_ARM64, "macos-15"),
+                ("windows", runners::MADE_RELEASE_WINDOWS_X64, "windows-2022"),
+            ] {
+                let row = rows
+                    .iter()
+                    .find(|row| row["platform"] == target)
+                    .with_context(|| format!("{product_id} release matrix is missing {target}"))?;
+                assert_eq!(row["runner"], runner);
+                assert_eq!(row["hosted_runner"], hosted_runner);
+            }
         }
         Ok(())
     }

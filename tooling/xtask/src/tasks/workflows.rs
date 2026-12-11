@@ -49,6 +49,7 @@ const ARCHIVED_ZED_WORKFLOWS: &[&str] = &[
     "extension_bump",
     "extension_tests",
     "extension_workflow_rollout",
+    "hosted_collab_tests",
     "nix_build",
     "publish_extension_cli",
     "release_nightly",
@@ -355,7 +356,6 @@ mod tests {
         assert_eq!(
             active_workflow_files,
             [
-                "hosted_collab_tests.yml",
                 "release_copper.yml",
                 "release_groovy.yml",
                 "run_tests.yml",

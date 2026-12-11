@@ -77,41 +77,43 @@ pub(crate) fn run_tests() -> Workflow {
         .add_job(product_smoke.name, product_smoke.job)
 }
 
+fn checkout_ci_source() -> Step<Use> {
+    Step::from(steps::checkout_repo()).add_with(("persist-credentials", false))
+}
+
 fn standard_workspace_profile() -> NamedJob {
     NamedJob {
         name: "multiplayer_tools_standard".into(),
         job: Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
             .timeout_minutes(120u32)
             .add_env(("ZED_PRODUCT_ID", RUST_PRODUCT_ID))
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
             .add_env(("CARGO_PROFILE_DEV_DEBUG", 0))
             .add_env(("CARGO_PROFILE_RELEASE_DEBUG", 0))
             .map(use_clang)
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .add_step(steps::setup_linux())
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
             .add_step(named::bash(
                 "./script/check-multiplayer-tools --full --profile standard",
-            ))
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            )),
     }
 }
 
 fn graphics_feature_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_X64))
             .timeout_minutes(120u32)
             .add_env(("ZED_PRODUCT_ID", RUST_PRODUCT_ID))
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
             .add_env(("CARGO_PROFILE_DEV_DEBUG", 0))
             .map(use_clang)
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .map(steps::install_linux_dependencies)
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
+            .add_step(steps::download_wasi_sdk())
             .add_step(named::bash(indoc::indoc! {r#"
                 cargo test --locked -p graphics_core -p graphics_ui --lib
                 cargo test --locked -p graphics_core --test native_worker
@@ -119,24 +121,21 @@ fn graphics_feature_validation() -> NamedJob {
                 cargo test --locked -p zed --no-default-features --features agentic-tools,sim --bin zed graphics_surface_respects_sim_feature
                 cargo test --locked -p zed --no-default-features --features agentic-tools,sim --bin zed native_sim_
                 ZED_PRODUCT_ID=jvm ZED_PRODUCT_DEV_PREVIEW=1 ZED_RELEASE_CHANNEL=dev cargo test --locked -p zed --no-default-features --features agentic-tools,jvm-tools --bin zed graphics_surface_respects_sim_feature
-            "#}))
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            "#})),
     )
 }
 
 fn shared_clippy() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
             .timeout_minutes(60u32)
             .map(use_clang)
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .add_step(steps::setup_linux())
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
             .add_step(steps::cargo_fmt())
-            .add_step(named::bash("./script/clippy"))
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            .add_step(named::bash("./script/clippy")),
     )
 }
 
@@ -223,7 +222,7 @@ fn rust_product_nextest_command(measure_foreground: bool) -> String {
 fn copper_tests() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_X64))
             .timeout_minutes(90u32)
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
             .add_env(("SCCACHE_GHA_ENABLED", "on"))
@@ -235,10 +234,10 @@ fn copper_tests() -> NamedJob {
                 RUST_PRODUCT_TEST_UPDATE_BASE_URL,
             ))
             .map(use_clang)
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .map(steps::install_linux_dependencies)
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
+            .add_step(steps::download_wasi_sdk())
             .add_step(steps::setup_release_sccache())
             .add_step(
                 Step::new("Configure Copper compiler cache")
@@ -262,15 +261,14 @@ fn copper_tests() -> NamedJob {
             .add_step(
                 steps::finalize_release_sccache(Platform::Linux)
                     .if_condition(Expression::new("always()")),
-            )
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            ),
     )
 }
 
 fn project_benchmarks() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
             .timeout_minutes(75u32)
             .strategy(Strategy::default().fail_fast(false).matrix(json!({
                 "include": [
@@ -279,10 +277,9 @@ fn project_benchmarks() -> NamedJob {
                 ],
             })))
             .map(use_clang)
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .add_step(steps::setup_linux())
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
             .add_step(
                 named::bash("cargo bench -p project --features cargo-workspace --bench cargo_workspace -- --noplot")
                     .if_condition(Expression::new("matrix.benchmark == 'cargo_workspace'")),
@@ -290,43 +287,40 @@ fn project_benchmarks() -> NamedJob {
             .add_step(
                 named::bash("cargo bench -p project --features structured-execution --bench structured_execution -- --noplot")
                     .if_condition(Expression::new("matrix.benchmark == 'structured_execution'")),
-            )
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            ),
     )
 }
 
 fn rust_tools_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
             .timeout_minutes(45u32)
             .map(use_clang)
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
             .add_step(named::bash(
                 "python3 script/test-rust-tools-environments-failures.py",
             ))
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .add_step(steps::setup_linux())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
             .add_step(named::bash("cargo fetch --locked"))
             .add_step(named::bash(
                 "cargo test --locked --offline -p native_task_helper --lib",
             ))
             .add_step(named::bash(
                 "./script/test-rust-tools-environments --matrix --offline",
-            ))
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            )),
     )
 }
 
 fn release_automation_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
             .timeout_minutes(30u32)
-            .add_step(steps::checkout_repo())
+            .add_step(checkout_ci_source())
             .add_step(setup_inventory_python())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
             .add_step(named::bash(indoc::indoc! {r#"
                 python3 -m unittest discover -s script -p 'test_refresh_website.py'
                 python3 -m unittest discover -s script -p 'test_product_release.py'
@@ -342,8 +336,7 @@ fn release_automation_validation() -> NamedJob {
                   --platform linux \
                   --target x86_64-unknown-linux-gnu \
                   --dry-run
-            "#}))
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            "#})),
     )
 }
 
@@ -354,7 +347,7 @@ fn windows_updater_tests() -> NamedJob {
         .expect("Rust product must exist");
     named::job(
         Job::default()
-            .runs_on("windows-2022")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_WINDOWS_X64))
             .timeout_minutes(45u32)
             .add_env(("RELEASE_VERSION", "1.2.3"))
             .add_env(("ZED_PRODUCT_DISPLAY_NAME", product.display_name.clone()))
@@ -364,7 +357,7 @@ fn windows_updater_tests() -> NamedJob {
             ))
             .add_env(("ZED_PRODUCT_ICON_SET", format!("${{{{ github.workspace }}}}/{}", product.icon_set)))
             .add_step(steps::enable_windows_long_paths())
-            .add_step(steps::checkout_repo())
+            .add_step(checkout_ci_source())
             .add_step(named::pwsh(indoc::indoc! {r#"
                 $ErrorActionPreference = 'Stop'
                 $PSNativeCommandUseErrorActionPreference = $true
@@ -413,11 +406,11 @@ fn windows_updater_tests() -> NamedJob {
 fn windows_jvm_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on("windows-2022")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_WINDOWS_X64))
             .timeout_minutes(90u32)
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
             .add_step(steps::enable_windows_long_paths())
-            .add_step(steps::checkout_repo())
+            .add_step(checkout_ci_source())
             .add_step(named::pwsh(
                 "cargo test --locked -p fs --features test-support --test integration real_fs_confined_file_rejects_replaced_paths",
             ))
@@ -467,7 +460,7 @@ fn shared_validation(workers: &[&NamedJob]) -> NamedJob {
         Job::default()
             .needs(worker_names)
             .cond(Expression::new("${{ always() }}"))
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
             .timeout_minutes(5u32)
             .add_step(check_results),
     )
@@ -477,21 +470,26 @@ fn sim_backend_validation() -> NamedJob {
     let include = vec![
         json!({
             "platform": "linux",
-            "runner": "ubuntu-22.04",
+            "runner": runners::MADE_CI_LINUX_X64,
+            "check_runner": "ubuntu-22.04",
         }),
         json!({
             "platform": "macos",
-            "runner": "macos-15",
+            "runner": runners::MADE_CI_MACOS_ARM64,
+            "check_runner": "macos-15",
         }),
         json!({
             "platform": "windows",
-            "runner": "windows-2022",
+            "runner": runners::MADE_CI_WINDOWS_X64,
+            "check_runner": "windows-2022",
         }),
     ];
 
     named::job(
         Job::default()
-            .runs_on("${{ matrix.runner }}")
+            // Keep existing check contexts when runner labels change.
+            .name("sim_backend_validation (${{ matrix.platform }}, ${{ matrix.check_runner }})")
+            .runs_on(runners::made_self_hosted("${{ matrix.runner }}"))
             .timeout_minutes(60u32)
             .strategy(
                 Strategy::default()
@@ -502,17 +500,17 @@ fn sim_backend_validation() -> NamedJob {
                 steps::enable_windows_long_paths()
                     .if_condition(Expression::new("matrix.platform == 'windows'")),
             )
-            .add_step(steps::checkout_repo())
+            .add_step(checkout_ci_source())
             .add_step(
-                steps::setup_cargo_config(Platform::Linux)
+                steps::setup_ephemeral_cargo_config(Platform::Linux)
                     .if_condition(Expression::new("matrix.platform == 'linux'")),
             )
             .add_step(
-                steps::setup_cargo_config(Platform::Mac)
+                steps::setup_ephemeral_cargo_config(Platform::Mac)
                     .if_condition(Expression::new("matrix.platform == 'macos'")),
             )
             .add_step(
-                steps::setup_cargo_config(Platform::Windows)
+                steps::setup_ephemeral_cargo_config(Platform::Windows)
                     .if_condition(Expression::new("matrix.platform == 'windows'")),
             )
             .add_step(
@@ -532,18 +530,6 @@ fn sim_backend_validation() -> NamedJob {
                     "cargo clippy --release --all-targets --all-features -p sim_backend_cuda -p sim_backend_directml -- --deny warnings",
                 )
                 .if_condition(Expression::new("matrix.platform == 'windows'")),
-            )
-            .add_step(
-                steps::cleanup_cargo_config(Platform::Linux)
-                    .if_condition(Expression::new("always() && matrix.platform == 'linux'")),
-            )
-            .add_step(
-                steps::cleanup_cargo_config(Platform::Mac)
-                    .if_condition(Expression::new("always() && matrix.platform == 'macos'")),
-            )
-            .add_step(
-                steps::cleanup_cargo_config(Platform::Windows)
-                    .if_condition(Expression::new("always() && matrix.platform == 'windows'")),
             ),
     )
 }
@@ -575,17 +561,17 @@ fn product_smoke(validation: &NamedJob) -> NamedJob {
     named::job(
         Job::default()
             .needs([validation.name.clone()])
-            .runs_on("ubuntu-22.04")
+            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_X64))
             .timeout_minutes(45u32)
             .strategy(Strategy::default().fail_fast(false).matrix(json!({ "include": include })))
             .map(use_clang)
             .add_env(("RELEASE_VERSION", "${{ matrix.version }}"))
             .add_env(("ZED_RELEASE_CHANNEL", "${{ matrix.channel }}"))
             .add_env(("ZED_PRODUCT_GROOVY_RELEASE_PACKAGE", "${{ matrix.product == 'jvm' && '1' || '0' }}"))
-            .add_step(steps::checkout_repo())
-            .add_step(steps::free_linux_disk_space())
-            .add_step(steps::setup_cargo_config(Platform::Linux))
-            .map(steps::install_linux_dependencies)
+            .add_step(checkout_ci_source())
+            .add_step(steps::report_linux_workspace_space())
+            .add_step(steps::setup_ephemeral_cargo_config(Platform::Linux))
+            .add_step(steps::download_wasi_sdk())
             .add_step(named::bash(
                 "cargo xtask bundle --product \"$PRODUCT_ID\" --platform linux --target x86_64-unknown-linux-gnu --channel \"$ZED_RELEASE_CHANNEL\" --signing \"$BUNDLE_SIGNING\" --dry-run",
             ).add_env(("PRODUCT_ID", "${{ matrix.product }}")).add_env(("BUNDLE_SIGNING", "${{ matrix.signing }}")))
@@ -594,8 +580,7 @@ fn product_smoke(validation: &NamedJob) -> NamedJob {
             ).add_env(("ZED_PRODUCT_ID", "${{ matrix.product }}")).add_env(("APPLICATION_FEATURES", "${{ matrix.application_features }}")))
             .add_step(named::bash(
                 "cargo check --release --package remote_server --no-default-features --features \"$REMOTE_FEATURES\"",
-            ).add_env(("ZED_PRODUCT_ID", "${{ matrix.product }}")).add_env(("REMOTE_FEATURES", "${{ matrix.remote_features }}")))
-            .add_step(steps::cleanup_cargo_config(Platform::Linux)),
+            ).add_env(("ZED_PRODUCT_ID", "${{ matrix.product }}")).add_env(("REMOTE_FEATURES", "${{ matrix.remote_features }}"))),
     )
 }
 
@@ -927,49 +912,36 @@ mod tests {
     }
 
     #[test]
-    fn full_linux_validation_prepares_disk_before_build_dependencies() -> anyhow::Result<()> {
+    fn linux_validation_uses_ephemeral_runner_images() -> anyhow::Result<()> {
         let workflow = run_tests()
             .to_string()
             .map_err(|error| anyhow::anyhow!("failed to serialize CI workflow: {error:?}"))?;
         let parsed: Value = serde_yaml::from_str(&workflow)?;
-        for (name, timeout) in [
-            ("shared_clippy", 60),
-            ("project_benchmarks", 75),
-            ("rust_tools_validation", 45),
-            ("copper_tests", 90),
-            ("graphics_feature_validation", 120),
-            ("multiplayer_tools_standard", 120),
+        for (name, timeout, label) in [
+            ("shared_clippy", 60, runners::MADE_CI_LINUX_ARM64),
+            ("project_benchmarks", 75, runners::MADE_CI_LINUX_ARM64),
+            ("rust_tools_validation", 45, runners::MADE_CI_LINUX_ARM64),
+            ("copper_tests", 90, runners::MADE_CI_LINUX_X64),
+            (
+                "graphics_feature_validation",
+                120,
+                runners::MADE_CI_LINUX_X64,
+            ),
+            (
+                "multiplayer_tools_standard",
+                120,
+                runners::MADE_CI_LINUX_ARM64,
+            ),
         ] {
-            let steps = job(&parsed, name)
-                .get("steps")
-                .and_then(Value::as_sequence)
-                .expect("Linux validation steps");
-            let cleanup = steps
+            let validation = job(&parsed, name);
+            let commands = run_commands(validation);
+            assert!(commands.contains(&"df -h ."), "{name}");
+            assert!(commands
                 .iter()
-                .position(|step| {
-                    step.get("name").and_then(Value::as_str) == Some("steps::free_linux_disk_space")
-                })
-                .expect("existing Linux disk preparation");
-            let setup = steps
-                .iter()
-                .position(|step| {
-                    step.get("name").and_then(Value::as_str) == Some("steps::setup_linux")
-                })
-                .expect("Linux dependency setup");
-            assert!(
-                cleanup < setup,
-                "{name} must prepare disk before installing build dependencies"
-            );
-            assert_eq!(
-                job(&parsed, name).get("runs-on").and_then(Value::as_str),
-                Some("ubuntu-22.04")
-            );
-            assert_eq!(
-                job(&parsed, name)
-                    .get("timeout-minutes")
-                    .and_then(Value::as_u64),
-                Some(timeout)
-            );
+                .all(|command| !command.contains("sudo") && !command.contains("./script/linux")), "{name}");
+            assert_eq!(validation["runs-on"][0], "self-hosted");
+            assert_eq!(validation["runs-on"][1], label);
+            assert_eq!(validation["timeout-minutes"].as_u64(), Some(timeout));
         }
         Ok(())
     }
@@ -1219,24 +1191,16 @@ mod tests {
         assert!(shared_clippy_commands.contains(&"cargo fmt --all -- --check"));
         assert!(shared_clippy_commands.contains(&"./script/clippy"));
         let copper_test_commands = run_commands(job(&parsed, "copper_tests"));
-        let copper_disk_cleanup = copper_test_commands
+        let copper_disk_report = copper_test_commands
             .iter()
-            .position(|command| {
-                command.contains("sudo swapoff -a")
-                    && command.contains("/opt/hostedtoolcache")
-                    && command.contains("/usr/local/share/boost")
-                    && command.contains("/usr/share/swift")
-                    && command.contains("/opt/az")
-                    && command.contains("/usr/share/miniconda")
-                    && command.contains("/mnt/swapfile")
-            })
-            .expect("Rust product tests should reclaim unused runner disk");
+            .position(|command| *command == "df -h .")
+            .expect("Rust product tests should report working filesystem space");
         let product_nextest_command = rust_product_nextest_command(false);
         let copper_nextest = copper_test_commands
             .iter()
             .position(|command| *command == product_nextest_command)
             .expect("Rust product nextest command");
-        assert!(copper_disk_cleanup < copper_nextest);
+        assert!(copper_disk_report < copper_nextest);
         assert_eq!(
             copper_test_commands
                 .iter()
@@ -1403,7 +1367,7 @@ mod tests {
 
         let release_validation_commands =
             run_commands(job(&parsed, "release_automation_validation"));
-        assert_eq!(release_validation_commands.len(), 3);
+        assert_eq!(release_validation_commands.len(), 2);
         assert!(
             !release_validation_commands
                 .iter()
@@ -1431,10 +1395,7 @@ mod tests {
 
         assert_eq!(workflow.matches("runs-on:").count(), 12);
         let updater = job(&parsed, "windows_updater_tests");
-        assert_eq!(
-            updater.get("runs-on").and_then(Value::as_str),
-            Some("windows-2022")
-        );
+        assert_eq!(updater["runs-on"][1], runners::MADE_CI_WINDOWS_X64);
         assert_eq!(
             updater.get("timeout-minutes").and_then(Value::as_u64),
             Some(45),
@@ -1450,10 +1411,7 @@ mod tests {
                 && command.contains("SetupIconFile")
         }));
         let windows_jvm = job(&parsed, "windows_jvm_validation");
-        assert_eq!(
-            windows_jvm.get("runs-on").and_then(Value::as_str),
-            Some("windows-2022")
-        );
+        assert_eq!(windows_jvm["runs-on"][1], runners::MADE_CI_WINDOWS_X64);
         assert!(run_commands(windows_jvm).iter().any(|command| {
             command.contains(
                 "cargo test --locked -p fs --features test-support --test integration real_fs_confined_file_rejects_replaced_paths",
@@ -1473,9 +1431,25 @@ mod tests {
         assert!(run_commands(windows_jvm).iter().any(|command| {
             command.contains("selected_java_windows_maven_case_uses_tests_panel_and_task_terminal")
         }));
-        assert!(workflow.contains("runs-on: ubuntu-22.04"));
-        assert!(workflow.contains("runner: macos-15"));
-        assert!(workflow.contains("runner: windows-2022"));
+        let sim = job(&parsed, "sim_backend_validation");
+        assert_eq!(
+            sim["name"],
+            "sim_backend_validation (${{ matrix.platform }}, ${{ matrix.check_runner }})"
+        );
+        assert_eq!(sim["runs-on"][1], "${{ matrix.runner }}");
+        let sim_matrix = sim["strategy"]["matrix"]["include"]
+            .as_sequence()
+            .context("Sim platform rows")?;
+        assert_eq!(sim_matrix.len(), 3);
+        for (row, (platform, label, context)) in sim_matrix.iter().zip([
+            ("linux", runners::MADE_CI_LINUX_X64, "ubuntu-22.04"),
+            ("macos", runners::MADE_CI_MACOS_ARM64, "macos-15"),
+            ("windows", runners::MADE_CI_WINDOWS_X64, "windows-2022"),
+        ]) {
+            assert_eq!(row["platform"], platform);
+            assert_eq!(row["runner"], label);
+            assert_eq!(row["check_runner"], context);
+        }
         assert!(workflow.contains("workflow_dispatch: {}"));
         assert!(workflow.contains("cargo fmt --all -- --check"));
         assert!(workflow.contains("./script/clippy"));
@@ -1490,7 +1464,8 @@ mod tests {
         assert_eq!(workflow.matches("cargo fmt --all -- --check").count(), 1);
         assert_eq!(workflow.matches("run: ./script/clippy").count(), 1);
         assert_eq!(workflow.matches(&product_nextest_command).count(), 1);
-        assert_eq!(workflow.matches("/opt/hostedtoolcache").count(), 7);
+        assert!(!workflow.contains("/opt/hostedtoolcache"));
+        assert!(!workflow.contains("rm -rf ./../.cargo"));
         assert_eq!(
             workflow
                 .matches("--bench cargo_workspace -- --noplot")
