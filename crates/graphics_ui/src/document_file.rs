@@ -1903,6 +1903,12 @@ impl SavedSceneCanvas {
             ToolType::Fill => self.fill_armed,
             ToolType::Eyedropper => self.eyedropper_armed,
             ToolType::Gradient => self.gradient_armed,
+            ToolType::Text => {
+                self.text_armed
+                    && self.text_press.is_none()
+                    && self.text_draft.is_none()
+                    && self.text_style_form.is_none()
+            }
             ToolType::Artboard => self.draw_armed,
             _ => false,
         };
@@ -50305,6 +50311,53 @@ pub(crate) mod tests {
             });
         };
         check(window, "Draw Artboard", MouseCursorIcon::Crosshair);
+        click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
+        window.simulate_keystrokes("t");
+        paint(window);
+        item.read_with(window, |item, _| {
+            assert!(item.scene_canvas.as_ref().expect("Canvas").text_armed);
+        });
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                .is_some(),
+            "The ready Text tool must display its pinned placement hints"
+        );
+        for hint in [
+            "Place Text",
+            "Place Text Box",
+            "Constrain Square",
+            "From Center",
+            "Edit Text",
+        ] {
+            check(window, hint, MouseCursorIcon::Text);
+        }
+        let text_position = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("Canvas for the Text tool")
+            .center();
+        window.simulate_mouse_move(text_position, None, Default::default());
+        window.simulate_mouse_down(text_position, gpui::MouseButton::Left, Default::default());
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                .is_none()
+        );
+        window.simulate_mouse_up(text_position, gpui::MouseButton::Left, Default::default());
+        paint(window);
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TEXT-CANCEL")
+                .is_some()
+        );
+        assert!(
+            window
+                .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                .is_none()
+        );
+        click(window, "GRAPHITE-GDD-CANVAS-TEXT-CANCEL");
+        check(window, "Place Text", MouseCursorIcon::Text);
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
         item.read_with(window, |item, _| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
