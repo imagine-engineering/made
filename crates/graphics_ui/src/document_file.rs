@@ -49,9 +49,9 @@ use graphics_core::formats::{
         GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
         GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
         StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
-        canvas_eyedropper_sampling_status, canvas_tool_ready_status, change_canvas_working_colors,
-        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
-        open_gdd_archive,
+        canvas_artboard_nudge_from_keys, canvas_eyedropper_sampling_status,
+        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
+        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -73,7 +73,9 @@ use graphite_editor::messages::tool::tool_messages::{
     path_tool::PathOverlayMode,
 };
 use graphite_editor::messages::{
-    frontend::utility_types::MouseCursorIcon, tool::utility_types::ToolType,
+    frontend::utility_types::MouseCursorIcon,
+    input_mapper::utility_types::keyboard::{Key, KeyStates},
+    tool::utility_types::ToolType,
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
@@ -1370,6 +1372,8 @@ struct SavedSceneCanvas {
     artboard_draw: Option<SavedSceneArtboardDraw>,
     artboard_drag: Option<SavedSceneArtboardDrag>,
     artboard_view: Option<SavedSceneArtboardView>,
+    artboard_arrows: KeyStates,
+    artboard_nudges: Option<SavedSceneArtboardNudges>,
     artboards: Vec<SavedSceneArtboard>,
     brush_targets: Vec<GddCanvasBrushTarget>,
     brush_armed: bool,
@@ -1380,6 +1384,24 @@ struct SavedSceneCanvas {
     brush_error: Option<SharedString>,
     can_draw_artboard: bool,
     frame: SavedSceneFrame,
+}
+
+enum CanvasNudgeRequest {
+    Path(Arc<()>),
+    Artboard(Arc<()>),
+}
+
+struct SavedSceneArtboardNudges {
+    request: Arc<()>,
+    revision: Arc<()>,
+    selected: StorageNodeId,
+    pending: VecDeque<(DVec2, GddCanvasArtworkNudge)>,
+}
+
+impl SavedSceneArtboardNudges {
+    fn matches(&self, selected: StorageNodeId, revision: &Arc<()>) -> bool {
+        self.selected == selected && Arc::ptr_eq(&self.revision, revision)
+    }
 }
 
 struct SavedScenePathNudges {
@@ -2083,6 +2105,8 @@ impl SavedSceneCanvas {
         self.clear_fill_hover(window, cx);
         self.path_tool = None;
         self.path_nudges = None;
+        self.artboard_arrows = KeyStates::default();
+        self.artboard_nudges = None;
         self.drawing_option_form = None;
         self.artwork_transform = None;
         self.artwork_nudge = None;
@@ -2206,6 +2230,16 @@ impl SavedSceneCanvas {
 enum SavedArtboardStackEdit {
     Remove,
     Wrap { place_at_origin: bool },
+}
+
+fn artboard_arrow_key(key: &str) -> Option<Key> {
+    match key {
+        "left" => Some(Key::ArrowLeft),
+        "right" => Some(Key::ArrowRight),
+        "up" => Some(Key::ArrowUp),
+        "down" => Some(Key::ArrowDown),
+        _ => None,
+    }
 }
 
 fn canvas_nudge_delta(key: &str, modifiers: gpui::Modifiers) -> Option<DVec2> {
@@ -3374,6 +3408,7 @@ impl GraphiteDocumentItem {
         .detach();
         cx.observe_window_activation(window, |item, window, cx| {
             if !window.is_window_active() {
+                item.clear_scene_artboard_arrows();
                 item.finish_scene_pan(true, window, cx);
                 item.cancel_scene_brush(window, cx);
                 item.cancel_scene_artboard_edit(window, cx);
@@ -3395,11 +3430,16 @@ impl GraphiteDocumentItem {
             }
         })
         .detach();
+        let focus_handle = cx.focus_handle();
+        cx.on_blur(&focus_handle, window, |item, _, _| {
+            item.clear_scene_artboard_arrows()
+        })
+        .detach();
         Self {
             model,
             _model_subscription: subscription,
             project,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             copy_task: None,
             copy_feedback: None,
             export_content: GddExportContent::default(),
@@ -3490,6 +3530,8 @@ impl GraphiteDocumentItem {
             artboard_draw: None,
             artboard_drag: None,
             artboard_view: None,
+            artboard_arrows: KeyStates::default(),
+            artboard_nudges: None,
             artboards: Vec::new(),
             brush_targets: Vec::new(),
             brush_armed: false,
@@ -3975,9 +4017,11 @@ impl GraphiteDocumentItem {
                             item.canvas_render_mode = mode;
                             canvas.accept_frame(frame, model.snapping_preferences.as_ref());
                             item.apply_next_scene_path_nudge(window, cx);
+                            item.apply_next_scene_artboard_nudge(window, cx);
                         }
                         Err(error) => {
                             canvas.path_nudges = None;
+                            canvas.artboard_nudges = None;
                             canvas.frame = SavedSceneFrame::Failed(error.into());
                         }
                     }
@@ -4870,6 +4914,7 @@ impl GraphiteDocumentItem {
             return;
         };
         canvas.selected_artboard = Some(pick.storage_id());
+        canvas.artboard_nudges = None;
         canvas.artboard_drag = Some(SavedSceneArtboardDrag {
             node: node.clone(),
             artboard_index,
@@ -5289,7 +5334,6 @@ impl GraphiteDocumentItem {
                 && canvas.artboard_view.is_none()
                 && canvas.graph_overlay.is_none()
                 && Arc::ptr_eq(&canvas.revision, &model.revision)
-                && matches!(canvas.frame, SavedSceneFrame::Ready(_))
         })?;
         let (_, selected) = self.scene_overlay_artboard(canvas)?;
         Some((canvas, model, selected))
@@ -5308,9 +5352,12 @@ impl GraphiteDocumentItem {
         {
             return false;
         }
-        let Some((_, model, selected)) = self.scene_keyboard_artboard(cx) else {
+        let Some((canvas, model, selected)) = self.scene_keyboard_artboard(cx) else {
             return false;
         };
+        if !matches!(canvas.frame, SavedSceneFrame::Ready(_)) {
+            return false;
+        }
         let Some((working, archive)) = model.working.as_ref().zip(model.gdd_contents()) else {
             return false;
         };
@@ -5333,76 +5380,209 @@ impl GraphiteDocumentItem {
         true
     }
 
+    fn clear_scene_artboard_arrows(&mut self) {
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.artboard_arrows = KeyStates::default();
+        }
+    }
+
     fn nudge_scene_artboard(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.focus_handle.is_focused(window) || self.copy_task.is_some() {
+        let Some(key) = artboard_arrow_key(&event.keystroke.key) else {
+            return false;
+        };
+        let modifiers = event.keystroke.modifiers;
+        if !self.focus_handle.is_focused(window)
+            || modifiers.platform
+            || modifiers.function
+            || (modifiers.control && !modifiers.alt)
+        {
             return false;
         }
-        let mut modifiers = event.keystroke.modifiers;
-        let mode = if modifiers.alt {
-            let opposite_edge = modifiers.control;
-            modifiers.alt = false;
-            modifiers.control = false;
-            GddCanvasArtworkNudge::Resize { opposite_edge }
+        let model = self.model.read(cx);
+        let revision = model.revision.clone();
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            (canvas.draw_armed || canvas.move_armed || canvas.resize_armed)
+                && canvas.pan.is_none()
+                && canvas.artboard_view.is_none()
+                && canvas.graph_overlay.is_none()
+        }) else {
+            return false;
+        };
+        let queued_selection = canvas.selected_artboard.filter(|selected| {
+            canvas
+                .artboard_nudges
+                .as_ref()
+                .is_some_and(|nudges| nudges.matches(*selected, &revision))
+        });
+        let selected = if let Some(selected) = queued_selection {
+            selected
         } else {
-            GddCanvasArtworkNudge::Translate
-        };
-        let Some(delta) = canvas_nudge_delta(&event.keystroke.key, modifiers) else {
-            return false;
-        };
-        let Some((canvas, model, pick)) = self.scene_keyboard_artboard(cx) else {
-            return false;
-        };
-        let Some((working, archive)) = model.working.as_ref().zip(model.gdd_contents()) else {
-            return false;
-        };
-        let Some((node, original)) = working.picked_artboard(pick) else {
-            return false;
-        };
-        let Some((target, navigation)) = canvas.target.zip(canvas.navigation) else {
-            return false;
-        };
-        let Some(document) = canvas.snapping_document.as_deref() else {
-            return false;
-        };
-        let Some(visibility) = canvas.overlay_visibility(model) else {
-            return false;
-        };
-        let result = source_overlay_context(target.logical_size(), target.scale, visibility)
-            .and_then(|context| {
-                archive
-                    .prepare_canvas_artboard_nudge(
-                        document,
-                        pick,
-                        context,
-                        delta,
-                        navigation.camera.tilt(),
-                        mode,
-                    )
-                    .map_err(Into::into)
-            });
-        match result {
-            Ok(Some(placement)) if placement != original => {
-                self.apply_graph_edit(
-                    GraphiteCopy::EditNode {
-                        node: Box::new(node.clone()),
-                        change: NodeCopyChange::ArtboardGeometry(placement),
-                    },
-                    window,
-                    cx,
-                );
+            if self.copy_task.is_some()
+                || !Arc::ptr_eq(&canvas.revision, &revision)
+                || !matches!(canvas.frame, SavedSceneFrame::Ready(_))
+            {
+                return false;
             }
-            Ok(_) => {}
+            let Some((_, pick)) = self.scene_overlay_artboard(canvas) else {
+                return false;
+            };
+            if model
+                .working
+                .as_ref()
+                .and_then(|working| working.picked_artboard(pick))
+                .is_none()
+            {
+                return false;
+            }
+            pick.storage_id()
+        };
+
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        canvas.artboard_arrows.set(key as usize);
+        let mut pressed = canvas.artboard_arrows;
+        for (modifier, down) in [
+            (Key::Shift, modifiers.shift),
+            (Key::Alt, modifiers.alt),
+            (Key::Control, modifiers.control),
+        ] {
+            if down {
+                pressed.set(modifier as usize);
+            }
+        }
+        match canvas_artboard_nudge_from_keys(key, &pressed) {
+            Ok(Some(nudge)) => {
+                if queued_selection.is_none() {
+                    canvas.selected_artboard = Some(selected);
+                    canvas.artboard_nudges = Some(SavedSceneArtboardNudges {
+                        request: Arc::new(()),
+                        revision,
+                        selected,
+                        pending: VecDeque::new(),
+                    });
+                }
+                if let Some(nudges) = &mut canvas.artboard_nudges {
+                    nudges.pending.push_back(nudge);
+                }
+                self.apply_next_scene_artboard_nudge(window, cx);
+            }
+            Ok(None) => return false,
             Err(error) => {
                 self.copy_feedback = Some((error.to_string().into(), Color::Error));
                 cx.notify();
             }
         }
         true
+    }
+
+    fn apply_next_scene_artboard_nudge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_task.is_some() {
+            return;
+        }
+        loop {
+            let Some((canvas, model, pick)) = self.scene_keyboard_artboard(cx) else {
+                return;
+            };
+            if !matches!(canvas.frame, SavedSceneFrame::Ready(_)) {
+                return;
+            }
+            let next = canvas
+                .artboard_nudges
+                .as_ref()
+                .filter(|nudges| nudges.matches(pick.storage_id(), &model.revision))
+                .and_then(|nudges| {
+                    nudges
+                        .pending
+                        .front()
+                        .copied()
+                        .map(|nudge| (nudge, nudges.request.clone()))
+                });
+            let Some(((delta, mode), request)) = next else {
+                if let Some(canvas) = &mut self.scene_canvas {
+                    canvas.artboard_nudges = None;
+                }
+                return;
+            };
+            let Some((working, archive)) = model.working.as_ref().zip(model.gdd_contents()) else {
+                return;
+            };
+            let Some((node, original)) = working.picked_artboard(pick) else {
+                return;
+            };
+            let Some((target, navigation)) = canvas.target.zip(canvas.navigation) else {
+                return;
+            };
+            let Some(document) = canvas.snapping_document.as_deref() else {
+                return;
+            };
+            let Some(visibility) = canvas.overlay_visibility(model) else {
+                return;
+            };
+            let result = source_overlay_context(target.logical_size(), target.scale, visibility)
+                .and_then(|context| {
+                    archive
+                        .prepare_canvas_artboard_nudge(
+                            document,
+                            pick,
+                            context,
+                            delta,
+                            navigation.camera.tilt(),
+                            mode,
+                        )
+                        .map_err(Into::into)
+                });
+            let archive = archive.clone();
+            let node = node.clone();
+            let revision = model.revision.clone();
+            if let Some(nudges) = self
+                .scene_canvas
+                .as_mut()
+                .and_then(|canvas| canvas.artboard_nudges.as_mut())
+            {
+                nudges.pending.pop_front();
+            }
+            match result {
+                Ok(Some(placement)) if placement != original => {
+                    let staged = cx.background_spawn(async move {
+                        let contents = archive
+                            .set_artboard_geometry_in_copy(&node, placement, ARCHIVE_BUDGET)
+                            .await?;
+                        let inspection = contents.graph_inspection().await?;
+                        anyhow::Ok(PreparedWorkingSnapshot {
+                            contents: Arc::new(contents),
+                            inspection,
+                            cut_clipboard: None,
+                            layer_selection: None,
+                            canvas_placement: None,
+                            path_selection: None,
+                        })
+                    });
+                    self.install_working_snapshot(
+                        revision,
+                        staged,
+                        Some(CanvasNudgeRequest::Artboard(request)),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if let Some(canvas) = &mut self.scene_canvas {
+                        canvas.artboard_nudges = None;
+                    }
+                    self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
     }
 
     fn cancel_scene_artboard_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -10798,7 +10978,13 @@ impl GraphiteDocumentItem {
                 path_selection: Some(path_selection),
             })
         });
-        self.install_working_snapshot(revision, staged, Some(request), window, cx);
+        self.install_working_snapshot(
+            revision,
+            staged,
+            Some(CanvasNudgeRequest::Path(request)),
+            window,
+            cx,
+        );
     }
 
     fn toggle_scene_path_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -18698,14 +18884,20 @@ canvas.resize_armed = !canvas.resize_armed;
         &mut self,
         expected: Arc<()>,
         staged: Task<anyhow::Result<PreparedWorkingSnapshot>>,
-        path_nudge_request: Option<Arc<()>>,
+        nudge_request: Option<CanvasNudgeRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if path_nudge_request.is_none()
-            && let Some(canvas) = &mut self.scene_canvas
-        {
-            canvas.path_nudges = None;
+        if let Some(canvas) = &mut self.scene_canvas {
+            if !matches!(nudge_request.as_ref(), Some(CanvasNudgeRequest::Path(_))) {
+                canvas.path_nudges = None;
+            }
+            if !matches!(
+                nudge_request.as_ref(),
+                Some(CanvasNudgeRequest::Artboard(_))
+            ) {
+                canvas.artboard_nudges = None;
+            }
         }
         self.copy_feedback = None;
         self.copy_task = Some(cx.spawn_in(window, async move |item, cx| {
@@ -18713,6 +18905,17 @@ canvas.resize_armed = !canvas.resize_armed;
             if let Err(error) = item.update_in(cx, |item, window, cx| {
                 item.copy_task = None;
                 let result = staged.and_then(|staged| {
+                    if let Some(CanvasNudgeRequest::Artboard(request)) = &nudge_request {
+                        ensure!(
+                            item.scene_keyboard_artboard(cx).is_some_and(|(canvas, _, selected)| {
+                                canvas.artboard_nudges.as_ref().is_some_and(|nudges| {
+                                    Arc::ptr_eq(request, &nudges.request)
+                                        && nudges.matches(selected.storage_id(), &expected)
+                                })
+                            }),
+                            "The selected Graphite Artboard changed before applying the keyboard edit."
+                        );
+                    }
                     if let Some(placement) = &staged.canvas_placement {
                         ensure!(
                             placement.matches(item.scene_canvas.as_ref()),
@@ -18788,15 +18991,26 @@ canvas.resize_armed = !canvas.resize_armed;
                     }
                     Ok((staged.cut_clipboard, staged.layer_selection))
                 });
-                if let Some(request) = path_nudge_request
+                if let Some(CanvasNudgeRequest::Path(request)) = &nudge_request
                     && let Some(canvas) = &mut item.scene_canvas
                     && let Some(nudges) = &mut canvas.path_nudges
-                    && Arc::ptr_eq(&request, &nudges.request)
+                    && Arc::ptr_eq(request, &nudges.request)
                 {
                     if result.is_ok() {
                         nudges.revision = item.model.read(cx).revision.clone();
                     } else {
                         canvas.path_nudges = None;
+                    }
+                }
+                if let Some(CanvasNudgeRequest::Artboard(request)) = &nudge_request
+                    && let Some(canvas) = &mut item.scene_canvas
+                    && let Some(nudges) = &mut canvas.artboard_nudges
+                    && Arc::ptr_eq(request, &nudges.request)
+                {
+                    if result.is_ok() {
+                        nudges.revision = item.model.read(cx).revision.clone();
+                    } else {
+                        canvas.artboard_nudges = None;
                     }
                 }
                 match result {
@@ -23943,6 +24157,11 @@ impl Render for GraphiteDocumentItem {
                 }
             }))
             .on_key_up(cx.listener(|item, event: &gpui::KeyUpEvent, window, cx| {
+                if let Some(key) = artboard_arrow_key(&event.keystroke.key)
+                    && let Some(canvas) = &mut item.scene_canvas
+                {
+                    canvas.artboard_arrows.unset(key as usize);
+                }
                 if item.update_scene_path_handle_key(&event.keystroke, false, window, cx) {
                     cx.stop_propagation();
                 }
@@ -61467,7 +61686,7 @@ pub(crate) mod tests {
     async fn at_gra_tool_008_2_workspace_deletes_only_the_selected_artboard(
         cx: &mut TestAppContext,
     ) {
-        check_saved_artboard_keyboard(cx, false).await;
+        check_saved_artboard_keyboard(cx, ArtboardKeyboardTest::Delete).await;
     }
 
     #[gpui::test]
@@ -61475,10 +61694,24 @@ pub(crate) mod tests {
     async fn at_gra_tool_008_2_workspace_nudges_and_resizes_the_selected_artboard(
         cx: &mut TestAppContext,
     ) {
-        check_saved_artboard_keyboard(cx, true).await;
+        check_saved_artboard_keyboard(cx, ArtboardKeyboardTest::Nudge).await;
     }
 
-    async fn check_saved_artboard_keyboard(cx: &mut TestAppContext, nudge: bool) {
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_008_2_workspace_applies_held_artboard_arrow_chords_in_order(
+        cx: &mut TestAppContext,
+    ) {
+        check_saved_artboard_keyboard(cx, ArtboardKeyboardTest::Chord).await;
+    }
+
+    enum ArtboardKeyboardTest {
+        Delete,
+        Nudge,
+        Chord,
+    }
+
+    async fn check_saved_artboard_keyboard(cx: &mut TestAppContext, edit: ArtboardKeyboardTest) {
         let other = GddArtboardGeometry {
             location: DVec2::new(460., 40.),
             dimensions: DVec2::new(160., 100.),
@@ -61588,41 +61821,98 @@ pub(crate) mod tests {
             );
         });
         assert_eq!(boards(window), before);
-        let (after, before_last_edit) = if nudge {
-            let mut expected = before.clone();
-            let mut geometry = *expected.get(&selected).expect("selected Artboard geometry");
-            let mut before_last_edit = expected.clone();
-            for (keys, translation, new_size) in [
-                ("right", DVec2::X, DVec2::ZERO),
-                ("shift-right", DVec2::X * 10., DVec2::ZERO),
-                ("alt-right", DVec2::ZERO, DVec2::X),
-                ("ctrl-alt-right", DVec2::X, -DVec2::X),
-            ] {
-                before_last_edit = expected.clone();
-                geometry.location += translation;
-                geometry.dimensions += new_size;
-                expected.insert(selected, geometry);
-                window.simulate_keystrokes(keys);
+        let (after, before_last_edit) = match edit {
+            ArtboardKeyboardTest::Nudge => {
+                let mut expected = before.clone();
+                let mut geometry = *expected.get(&selected).expect("selected Artboard geometry");
+                let mut before_last_edit = expected.clone();
+                for (keys, translation, new_size) in [
+                    ("right", DVec2::X, DVec2::ZERO),
+                    ("shift-right", DVec2::X * 10., DVec2::ZERO),
+                    ("alt-right", DVec2::ZERO, DVec2::X),
+                    ("ctrl-alt-right", DVec2::X, -DVec2::X),
+                ] {
+                    before_last_edit = expected.clone();
+                    geometry.location += translation;
+                    geometry.dimensions += new_size;
+                    expected.insert(selected, geometry);
+                    window.simulate_keystrokes(keys);
+                    window.run_until_parked();
+                    paint(window);
+                    assert_eq!(
+                        boards(window),
+                        expected,
+                        "The selected Artboard must follow {keys}"
+                    );
+                }
+                (expected, before_last_edit)
+            }
+            ArtboardKeyboardTest::Delete => {
+                window.simulate_keystrokes("backspace");
                 window.run_until_parked();
                 paint(window);
+                let after = BTreeMap::from([(retained, other)]);
                 assert_eq!(
                     boards(window),
-                    expected,
-                    "The selected Artboard must follow {keys}"
+                    after,
+                    "Backspace must remove the selected Artboard only"
                 );
+                (after, before.clone())
             }
-            (expected, before_last_edit)
-        } else {
-            window.simulate_keystrokes("backspace");
-            window.run_until_parked();
-            paint(window);
-            let after = BTreeMap::from([(retained, other)]);
-            assert_eq!(
-                boards(window),
-                after,
-                "Backspace must remove the selected Artboard only"
-            );
-            (after, before.clone())
+            ArtboardKeyboardTest::Chord => {
+                let history_len = |window: &gpui::VisualTestContext| {
+                    item.read_with(window, |item, cx| {
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("working GDD")
+                            .history_len()
+                    })
+                };
+                let history_before = history_len(window);
+                window.update(|window, cx| {
+                    for (key, down, held) in [
+                        ("right", true, false),
+                        ("up", true, false),
+                        ("up", true, true),
+                        ("up", false, false),
+                        ("right", false, false),
+                    ] {
+                        let keystroke = gpui::Keystroke::parse(key).expect("arrow key");
+                        let event = if down {
+                            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                                keystroke,
+                                is_held: held,
+                                prefer_character_input: false,
+                            })
+                        } else {
+                            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke })
+                        };
+                        window.dispatch_event(event, cx);
+                    }
+                });
+                window.run_until_parked();
+                paint(window);
+                let expected = |delta| {
+                    let mut expected = before.clone();
+                    let selected = expected.get_mut(&selected).expect("selected Artboard");
+                    selected.location += delta;
+                    expected
+                };
+                assert_eq!(
+                    boards(window),
+                    expected(DVec2::new(3., -2.)),
+                    "Held and repeated arrow chords must reach the selected Artboard in order"
+                );
+                assert_eq!(history_len(window), history_before + 3);
+                window.simulate_keystrokes("right");
+                window.run_until_parked();
+                paint(window);
+                let after = expected(DVec2::new(4., -2.));
+                assert_eq!(boards(window), after, "Releasing arrows must end the chord");
+                assert_eq!(history_len(window), history_before + 4);
+                (after, expected(DVec2::new(3., -2.)))
+            }
         };
         window.dispatch_action(editor::actions::Undo);
         window.run_until_parked();

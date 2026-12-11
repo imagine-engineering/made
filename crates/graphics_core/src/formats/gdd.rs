@@ -4645,6 +4645,41 @@ pub enum GddCanvasArtworkNudge {
     Resize { opposite_edge: bool },
 }
 
+pub fn canvas_artboard_nudge_from_keys(
+    key: Key,
+    pressed: &graphite_editor::messages::input_mapper::utility_types::keyboard::KeyStates,
+) -> Result<Option<(DVec2, GddCanvasArtworkNudge)>, GddArchiveError> {
+    use graphite_editor::messages::{
+        input_mapper::{InputMapperMessage, utility_types::misc::Mapping},
+        tool::tool_messages::artboard_tool::{ArtboardTool, ArtboardToolMessage},
+    };
+
+    thread_local! {
+        static MAPPING: Mapping = Mapping::default();
+    }
+    source_path_tool_executor()?;
+    let actions = ArtboardTool::default().actions();
+    let Some(Message::Tool(ToolMessage::Artboard(ArtboardToolMessage::NudgeSelected {
+        delta_x,
+        delta_y,
+        resize,
+        resize_opposite,
+    }))) = MAPPING.with(|mapping| {
+        mapping.match_input_message(InputMapperMessage::KeyDown(key), pressed, actions)
+    })
+    else {
+        return Ok(None);
+    };
+    let mode = if pressed.get(resize as usize) {
+        GddCanvasArtworkNudge::Resize {
+            opposite_edge: pressed.get(resize_opposite as usize),
+        }
+    } else {
+        GddCanvasArtworkNudge::Translate
+    };
+    Ok(Some((DVec2::new(delta_x, delta_y), mode)))
+}
+
 pub struct GddCanvasArtworkTransformEdit {
     snapshot: Arc<()>,
     nodes: Vec<GddGraphNode>,
