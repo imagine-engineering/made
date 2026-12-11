@@ -3953,6 +3953,30 @@ impl GddCanvasDrawingGesture {
         Ok(())
     }
 
+    pub fn can_finish_pen_with_abort(&self) -> bool {
+        matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
+            && self.source.is_none()
+            && !self.pen_pointer_held
+            && !self.aborted
+            && !self.inserted_segments.is_empty()
+    }
+
+    pub fn finish_pen_with_abort(
+        mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<Option<GddCanvasDrawingEdit>, GddArchiveError> {
+        if !self.can_finish_pen_with_abort() {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
+        self.dispatch(ToolMessage::Pen(PenToolMessage::Abort), pointer)?;
+        if !self.aborted {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
+        // Between anchors, the source has already committed each released segment.
+        self.aborted = false;
+        self.edit()
+    }
+
     pub fn can_swap_pen_handle(&self) -> bool {
         self.pen_pointer_held
     }

@@ -10378,6 +10378,18 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.finish_scene_path_modal_edit_with(GddCanvasDrawingGesture::finish, window, cx)
+    }
+
+    fn finish_scene_path_modal_edit_with(
+        &mut self,
+        finish_drawing: impl FnOnce(
+            GddCanvasDrawingGesture,
+            GddCanvasPathPointer,
+        ) -> Result<Option<GddCanvasDrawingEdit>, GddArchiveError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(canvas) = self.scene_canvas.as_mut().filter(|canvas| {
             canvas
                 .path_tool
@@ -10403,7 +10415,7 @@ impl GraphiteDocumentItem {
                     edit.map(|edit| GddCanvasDrawingEdit::ExistingPath(Box::new(edit)))
                 }),
                 CanvasPathTarget::Drawing(gesture) => {
-                    gesture.finish(drag.motion.pointer_at(drag.start))
+                    finish_drawing(*gesture, drag.motion.pointer_at(drag.start))
                 }
                 _ => return false,
             };
@@ -11490,6 +11502,29 @@ impl GraphiteDocumentItem {
             window,
             cx,
         )
+    }
+
+    fn end_scene_pen_path_between_anchors(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let can_end = self
+            .scene_canvas
+            .as_ref()
+            .filter(|canvas| canvas.graph_overlay.is_none())
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .and_then(|tool| tool.drag.as_ref())
+            .is_some_and(|drag| {
+                matches!(&drag.target, CanvasPathTarget::Drawing(gesture)
+                if gesture.can_finish_pen_with_abort())
+            });
+        can_end
+            && self.finish_scene_path_modal_edit_with(
+                GddCanvasDrawingGesture::finish_pen_with_abort,
+                window,
+                cx,
+            )
     }
 
     fn cancel_scene_path_anchor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -14796,6 +14831,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || item.cancel_scene_fill(cx)
                             || item.confirm_scene_spline(window, cx)
                             || item.cancel_scene_pen_segment(window, cx)
+                            || item.end_scene_pen_path_between_anchors(window, cx)
                             || item.cancel_scene_path_anchor(window, cx)
                             || item.cancel_scene_brush(window, cx)
                             || item.cancel_scene_artboard_edit(window, cx))
@@ -24718,6 +24754,7 @@ impl Render for GraphiteDocumentItem {
                     if item.close_scene_path_position(window, cx)
                         || item.confirm_scene_spline(window, cx)
                         || item.cancel_scene_pen_segment(window, cx)
+                        || item.end_scene_pen_path_between_anchors(window, cx)
                         || item.cancel_scene_path_anchor(window, cx)
                     {
                         cx.stop_propagation();
@@ -46246,7 +46283,7 @@ pub(crate) mod tests {
             cx,
             GddCanvasDrawingTool::Pen,
             None,
-            Some(PenDrawingDrag::MoveAnchor),
+            Some(PenDrawingInteraction::MoveAnchor),
         )
         .await;
     }
@@ -46260,7 +46297,7 @@ pub(crate) mod tests {
             cx,
             GddCanvasDrawingTool::Pen,
             None,
-            Some(PenDrawingDrag::BreakCollinearity),
+            Some(PenDrawingInteraction::BreakCollinearity),
         )
         .await;
     }
@@ -46272,7 +46309,7 @@ pub(crate) mod tests {
             cx,
             GddCanvasDrawingTool::Pen,
             None,
-            Some(PenDrawingDrag::SwapHandle),
+            Some(PenDrawingInteraction::SwapHandle),
         )
         .await;
     }
@@ -46286,9 +46323,28 @@ pub(crate) mod tests {
             cx,
             GddCanvasDrawingTool::Pen,
             None,
-            Some(PenDrawingDrag::CancelSegment),
+            Some(PenDrawingInteraction::CancelSegment),
         )
         .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_ends_a_new_pen_path_between_anchors(
+        cx: &mut TestAppContext,
+    ) {
+        for interaction in [
+            PenDrawingInteraction::EndWithEscape,
+            PenDrawingInteraction::EndWithRightClick,
+        ] {
+            check_workspace_draws_and_saves_a_new_path(
+                cx,
+                GddCanvasDrawingTool::Pen,
+                None,
+                Some(interaction),
+            )
+            .await;
+        }
     }
 
     #[gpui::test]
@@ -46348,18 +46404,20 @@ pub(crate) mod tests {
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum PenDrawingDrag {
+    enum PenDrawingInteraction {
         MoveAnchor,
         BreakCollinearity,
         SwapHandle,
         CancelSegment,
+        EndWithEscape,
+        EndWithRightClick,
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
         cx: &mut TestAppContext,
         drawing_tool: GddCanvasDrawingTool,
         weight: Option<f64>,
-        pen_drag: Option<PenDrawingDrag>,
+        pen_interaction: Option<PenDrawingInteraction>,
     ) {
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::{
@@ -46446,18 +46504,27 @@ pub(crate) mod tests {
         });
         let window_position =
             |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
-        let swap_pen_handle = pen_drag == Some(PenDrawingDrag::SwapHandle);
+        let swap_pen_handle = pen_interaction == Some(PenDrawingInteraction::SwapHandle);
         let break_collinearity =
-            pen_drag == Some(PenDrawingDrag::BreakCollinearity) || swap_pen_handle;
-        let move_pen_anchor = pen_drag == Some(PenDrawingDrag::MoveAnchor);
-        let cancel_pen_segment = pen_drag == Some(PenDrawingDrag::CancelSegment);
+            pen_interaction == Some(PenDrawingInteraction::BreakCollinearity) || swap_pen_handle;
+        let move_pen_anchor = pen_interaction == Some(PenDrawingInteraction::MoveAnchor);
+        let cancel_pen_segment = pen_interaction == Some(PenDrawingInteraction::CancelSegment);
         let samples = if move_pen_anchor || cancel_pen_segment {
             vec![first, second]
         } else {
             vec![first, middle, second]
         };
         let finish = |window: &mut gpui::VisualTestContext| {
-            if pen {
+            if pen_interaction == Some(PenDrawingInteraction::EndWithRightClick) {
+                click_graph_point(
+                    window,
+                    window_position(second),
+                    gpui::MouseButton::Right,
+                    Default::default(),
+                );
+            } else if pen_interaction == Some(PenDrawingInteraction::EndWithEscape) {
+                window.simulate_keystrokes("escape");
+            } else if pen {
                 window.simulate_keystrokes("enter");
             } else if spline {
                 window.simulate_keystrokes("escape");
@@ -46875,7 +46942,16 @@ pub(crate) mod tests {
                 assert!(status.hints.iter().any(|hint| hint.contains("Draw Spline")));
             });
         }
-        draw(window);
+        if pen {
+            click_graph_point(
+                window,
+                window_position(first),
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+        } else {
+            draw(window);
+        }
         if spline {
             window.simulate_keystrokes("v");
             paint(window);
@@ -46943,6 +47019,18 @@ pub(crate) mod tests {
         finish(window);
         window.run_until_parked();
         paint(window);
+        if matches!(
+            pen_interaction,
+            Some(PenDrawingInteraction::EndWithEscape | PenDrawingInteraction::EndWithRightClick)
+        ) {
+            item.read_with(window, |item, cx| {
+                assert!(
+                    !Arc::ptr_eq(&item.model.read(cx).revision, &revision),
+                    "Ending a Pen path between anchors must retain the released segments"
+                );
+                assert!(item.is_dirty(cx));
+            });
+        }
 
         let midpoint = if break_collinearity {
             middle
