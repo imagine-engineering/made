@@ -10832,7 +10832,7 @@ impl GraphiteDocumentItem {
         &mut self,
         instance: &Arc<()>,
         pane: gpui::Bounds<gpui::Pixels>,
-        position: gpui::Point<gpui::Pixels>,
+        (position, modifiers): (gpui::Point<gpui::Pixels>, gpui::Modifiers),
         image: Option<&Arc<RenderImage>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -10868,13 +10868,23 @@ impl GraphiteDocumentItem {
         if canvas.draw_armed || canvas.move_armed || canvas.resize_armed {
             return;
         }
-        let Some(hit) = self
-            .model
-            .read(cx)
+        let model = self.model.read(cx);
+        let Some((contents, document)) = model
             .gdd_contents()
             .zip(canvas.snapping_document.as_deref())
-            .and_then(|(contents, source)| contents.hit_test_canvas_artwork(source, point))
         else {
+            return;
+        };
+        let Some(hit) = contents.hit_test_canvas_artwork(document, point) else {
+            if model.working.is_some()
+                && canvas.select_tool_active()
+                && !modifiers.shift
+                && !modifiers.alt
+            {
+                canvas.artwork_hit = None;
+                self.select_layer_storage_ids(&[], window, cx);
+                cx.notify();
+            }
             return;
         };
         if let Some(tool) = &mut canvas.path_tool {
@@ -12437,6 +12447,7 @@ impl GraphiteDocumentItem {
     ) -> impl IntoElement {
         let item = cx.entity().downgrade();
         let artwork_menu = canvas.artwork_menu.clone();
+        let artwork_menu_open = artwork_menu.is_deployed();
         let open_artwork_menu = artwork_menu.clone();
         let artwork_menu_item = item.clone();
         let instance = canvas.instance.clone();
@@ -13150,13 +13161,13 @@ canvas.resize_armed = !canvas.resize_armed;
                             && canvas.artboard_drag.is_none(),
                         |pane| pane.cursor(gpui::CursorStyle::Crosshair),
                     )
-                    .when(!graph_overlay_open, |pane| pane.on_click(
+                    .when(!graph_overlay_open && !artwork_menu_open, |pane| pane.on_click(
                         cx.listener(move |item, event: &gpui::ClickEvent, window, cx| {
                             if let Some(pane) = pick_bounds.get() {
                                 item.pick_scene_node(
                                     &pick_instance,
                                     pane,
-                                    event.position(),
+                                    (event.position(), event.modifiers()),
                                     pick_image.as_ref(),
                                     window,
                                     cx,
@@ -56879,16 +56890,83 @@ pub(crate) mod tests {
         paint(window);
         let (pane, point) = pane_point(window, curve_point);
         item.update_in(window, |item, window, cx| {
-            item.pick_scene_node(&instance, pane, point, Some(&old_frame), window, cx);
+            item.pick_scene_node(
+                &instance,
+                pane,
+                (point, gpui::Modifiers::default()),
+                Some(&old_frame),
+                window,
+                cx,
+            );
         });
         assert_selected(window, rectangle.storage_id);
+        let blank = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let (archive, document) = item
+                .model
+                .read(cx)
+                .gdd_contents()
+                .zip(canvas.snapping_document.as_deref())
+                .expect("current source hit targets");
+            [
+                gpui::point(pane.size.width * 0.76, pane.size.height * 0.73),
+                gpui::point(pane.size.width * 0.24, pane.size.height * 0.73),
+                gpui::point(pane.size.width * 0.76, pane.size.height * 0.24),
+            ]
+            .into_iter()
+            .find(|&local| {
+                archive
+                    .hit_test_canvas_artwork(document, logical_vector(local))
+                    .is_none()
+            })
+            .map(|local| pane.origin + local)
+            .expect("blank region inside the rendered Canvas")
+        });
+        if activate_tool {
+            for modifiers in [
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                gpui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ] {
+                click_graph_point(window, blank, gpui::MouseButton::Left, modifiers);
+                assert_selected(window, rectangle.storage_id);
+            }
+        }
         click_graph_point(
             window,
-            pane.origin + gpui::point(px(1.), px(1.)),
+            blank,
             gpui::MouseButton::Left,
             gpui::Modifiers::default(),
         );
-        assert_selected(window, rectangle.storage_id);
+        if activate_tool {
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert!(canvas.select_tool_active());
+                assert!(
+                    canvas.artwork_hit.is_none(),
+                    "blank click must clear the Canvas selection"
+                );
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("working Layers inspection");
+                };
+                assert!(form.node_selection.is_empty());
+                assert!(form.selected_node().is_none());
+                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                assert!(!item.is_dirty(cx));
+            });
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-SELECTED-ARTWORK")
+                    .is_none()
+            );
+        } else {
+            assert_selected(window, rectangle.storage_id);
+        }
         click_point(window, curve_point);
         assert_selected(window, curve.storage_id);
 
