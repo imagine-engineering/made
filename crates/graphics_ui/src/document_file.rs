@@ -8814,9 +8814,9 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::MoveSegments {
                     gesture,
                     target,
+                    previous,
                     moved,
                     mut previous_points,
-                    ..
                 } => {
                     if moved || delta.length() > graphite_editor::consts::DRAG_THRESHOLD {
                         match gesture.finish_segment_move(motion.pointer_at(drag.start)) {
@@ -8843,6 +8843,8 @@ impl GraphiteDocumentItem {
                             }
                         }
                     } else if let Some(tool) = &mut canvas.path_tool {
+                        tool.selected = previous_points;
+                        tool.selected_segments = previous;
                         tool.select(target, event.modifiers.shift);
                         if matches!(target, CanvasPathSelectionTarget::Point(_)) {
                             tool.last_path_point_click = point_click;
@@ -9100,8 +9102,20 @@ impl GraphiteDocumentItem {
                 }
             }
             CanvasPathGestureUpdate::HandleKey { key, held } => {
-                let CanvasPathTarget::Handle { gesture, .. } = &mut drag.target else {
-                    return false;
+                let gesture = match &mut drag.target {
+                    CanvasPathTarget::Handle { gesture, .. } => gesture,
+                    CanvasPathTarget::MoveSegments {
+                        gesture,
+                        target: CanvasPathSelectionTarget::Point(point),
+                        ..
+                    } if matches!(key, GddCanvasPathHandleKey::Space)
+                        && point.as_handle().is_some()
+                        && (gesture.is_coupling_anchor()
+                            || gesture.selected_handle() == Some(*point)) =>
+                    {
+                        gesture
+                    }
+                    _ => return false,
                 };
                 match gesture.update_key(key, held) {
                     Ok(false) => return held || matches!(key, GddCanvasPathHandleKey::Space),
@@ -9128,13 +9142,17 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::MoveSegments {
                     gesture, target, ..
                 } => {
-                    tool.selected
-                        .retain(|point| gesture.selection().any(|selected| selected == *point));
-                    if let CanvasPathSelectionTarget::Point(point) = target
-                        && gesture.selection().any(|selected| selected == *point)
-                        && !tool.selected.contains(point)
-                    {
-                        tool.selected.push(*point);
+                    if gesture.is_coupling_anchor() {
+                        tool.selected = gesture.selection().collect();
+                    } else {
+                        tool.selected
+                            .retain(|point| gesture.selection().any(|selected| selected == *point));
+                        if let CanvasPathSelectionTarget::Point(point) = target
+                            && gesture.selection().any(|selected| selected == *point)
+                            && !tool.selected.contains(point)
+                        {
+                            tool.selected.push(*point);
+                        }
                     }
                     tool.selected_segments = gesture.segment_selection().collect();
                     tool.selected_segments.sort_unstable();
@@ -44654,6 +44672,34 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_releases_space_during_a_saved_handle_and_segment_drag(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::CoupleHandleAndSegments {
+                release_space: true,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_004_2_workspace_keeps_space_held_through_a_saved_handle_and_segment_drag(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::CoupleHandleAndSegments {
+                release_space: false,
+            },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_002_2_workspace_molds_a_saved_cubic_segment(cx: &mut TestAppContext) {
         check_native_path_topology_edit(
             cx,
@@ -50868,6 +50914,9 @@ pub(crate) mod tests {
         HandleOverlay,
         HandleFromAnchor,
         CoupleHandleAnchor,
+        CoupleHandleAndSegments {
+            release_space: bool,
+        },
         ToggleCollinearity,
         RestoreCollapsedHandle,
         FlipCorner(NativeCornerFixture),
@@ -53991,6 +54040,200 @@ pub(crate) mod tests {
             paint(window);
             assert_eq!(saved_vector(window), collinear);
             collinear
+        } else if let NativePathTopologyTest::CoupleHandleAndSegments { release_space } = edit {
+            use graphite_std::vector::misc::ManipulatorPointId;
+            use std::collections::HashSet;
+
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            let mode = window
+                .debug_bounds("GRAPHITE-GDD-PATH-MODE-SEGMENT")
+                .expect("segment editing mode");
+            window.simulate_modifiers_change(shift);
+            click_graph_point(window, mode.center(), gpui::MouseButton::Left, shift);
+            window.simulate_modifiers_change(Default::default());
+            let (segment, segment_position, endpoints) = first_segment(window);
+            pick(window, segment_position);
+            click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+            click(window, "MENU_ITEM-All Handles");
+            let (second_segment, _, _) = segment_at(window, 1);
+            let handle = ManipulatorPointId::EndHandle(second_segment);
+            let owner = handle
+                .get_anchor(&before)
+                .expect("independent handle owner");
+            assert!(!endpoints.contains(&owner));
+            let mut coupled_points = before
+                .all_connected(owner)
+                .map(|handle| handle.to_manipulator_point())
+                .collect::<HashSet<_>>();
+            coupled_points.insert(ManipulatorPointId::Anchor(owner));
+            let marker = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("saved Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("visible source controls")
+                        .into_iter()
+                        .find(|point| point.point == handle)
+                        .expect("independent saved handle")
+                        .position
+                })
+            };
+            let control = marker(window);
+            let in_window = |position: DVec2| {
+                pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+            };
+            let start = in_window(control);
+            let coupling = DVec2::new(17., 0.);
+            let next = DVec2::new(11., 0.);
+            let middle = in_window(control + coupling);
+            let end = in_window(control + coupling + next);
+            let snapping = item.read_with(window, |item, cx| {
+                let (_, document, _) = item.scene_path_context(cx).expect("editable Path");
+                document.snapping_state.snapping_enabled
+            });
+            if snapping {
+                click(window, "GRAPHITE-GDD-CANVAS-SNAPPING");
+            }
+            click_graph_point(window, start, gpui::MouseButton::Left, shift);
+            let space = || gpui::Keystroke::parse("space").expect("Space key");
+            let prior_points = HashSet::from([handle]);
+            let initial_anchors = before
+                .point_domain
+                .ids()
+                .iter()
+                .copied()
+                .map(|point| (point, anchor_position(window, point)))
+                .collect::<Vec<_>>();
+            let expected_anchors = |owner_delta, segment_delta| {
+                initial_anchors
+                    .iter()
+                    .map(|&(point, original)| {
+                        let delta = if point == owner {
+                            owner_delta
+                        } else if endpoints.contains(&point) {
+                            segment_delta
+                        } else {
+                            DVec2::ZERO
+                        };
+                        (point, original + delta)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let assert_selection = |window: &gpui::VisualTestContext, points: &HashSet<_>| {
+                item.read_with(window, |item, _| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let tool = canvas.path_tool.as_ref().expect("Path");
+                    assert_eq!(canvas.path_editing_mode, CanvasPathEditingMode::Both);
+                    assert_eq!(tool.selected_segments, [segment]);
+                    assert_eq!(
+                        tool.selected.iter().copied().collect::<HashSet<_>>(),
+                        *points
+                    );
+                });
+            };
+            let assert_preview =
+                |window: &gpui::VisualTestContext, owner_delta, segment_delta, coupled| {
+                    assert_selection(
+                        window,
+                        if coupled {
+                            &coupled_points
+                        } else {
+                            &prior_points
+                        },
+                    );
+                    item.read_with(window, |item, cx| {
+                        assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                        let tool = item
+                            .scene_canvas
+                            .as_ref()
+                            .expect("Canvas")
+                            .path_tool
+                            .as_ref()
+                            .expect("Path");
+                        let drag = tool.drag.as_ref().expect("active group movement");
+                        let preview = drag.preview.as_ref().unwrap_or_else(|| {
+                            panic!("coupled group private preview: {:?}", drag.preview_error)
+                        });
+                        assert!(preview.segments.is_some());
+                        let anchors = preview.anchors.as_ref().expect("draft anchors");
+                        assert!(expected_anchors(owner_delta, segment_delta).iter().all(
+                            |(id, expected)| {
+                                anchors.iter().any(|(point, position)| {
+                                    point == id && position.abs_diff_eq(*expected, 1e-3)
+                                })
+                            }
+                        ));
+                        let handles = preview.handles.as_ref().expect("draft handles");
+                        assert!(handles.iter().any(|marker| {
+                            marker.point == handle
+                                && marker.position.abs_diff_eq(control + segment_delta, 1e-3)
+                        }));
+                    });
+                };
+            let begin = |window: &mut gpui::VisualTestContext| {
+                assert_selection(window, &prior_points);
+                window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+                paint(window);
+                window.simulate_event(gpui::KeyDownEvent {
+                    keystroke: space(),
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                window.simulate_mouse_move(middle, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                assert_preview(window, coupling, coupling, true);
+                if release_space {
+                    window.simulate_event(gpui::KeyUpEvent { keystroke: space() });
+                }
+                window.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                assert_preview(
+                    window,
+                    if release_space {
+                        coupling
+                    } else {
+                        coupling + next
+                    },
+                    coupling + next,
+                    !release_space,
+                );
+            };
+            let release_mouse = |window: &mut gpui::VisualTestContext| {
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+                if !release_space {
+                    window.simulate_event(gpui::KeyUpEvent { keystroke: space() });
+                }
+                window.run_until_parked();
+                paint(window);
+            };
+            begin(window);
+            window.simulate_keystrokes("escape");
+            release_mouse(window);
+            assert_selection(window, &prior_points);
+            assert_eq!(saved_vector(window), before);
+            begin(window);
+            release_mouse(window);
+            assert_selection(window, &prior_points);
+            let moved = saved_vector(window);
+            assert_f_path_connectivity(&before, &moved);
+            for (id, expected) in expected_anchors(
+                if release_space {
+                    coupling
+                } else {
+                    coupling + next
+                },
+                coupling + next,
+            ) {
+                assert!(anchor_position(window, id).abs_diff_eq(expected, 1e-3));
+            }
+            assert!(marker(window).abs_diff_eq(control + coupling + next, 1e-3));
+            moved
         } else if matches!(edit, NativePathTopologyTest::CoupleHandleAnchor) {
             use graphite_std::vector::misc::ManipulatorPointId;
 

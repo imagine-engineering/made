@@ -1637,6 +1637,10 @@ impl GddCanvasPathDragGesture {
         self.shape.selected_points().copied()
     }
 
+    pub fn is_coupling_anchor(&self) -> bool {
+        self.couple_anchor
+    }
+
     pub fn update_key(
         &mut self,
         key: GddCanvasPathHandleKey,
@@ -1884,7 +1888,11 @@ impl GddCanvasPathDragGesture {
             storage_id: self.storage_id,
             source_vector: self.source_vector.clone(),
             change: CanvasPathChange::Transform {
-                anchors: self.anchor_group.clone(),
+                anchors: self
+                    .anchor_group
+                    .union(&self.moved_anchors)
+                    .copied()
+                    .collect(),
             },
             changes: CanvasPathChanges::Input(Box::new(input.clone())),
         }))
