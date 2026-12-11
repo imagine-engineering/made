@@ -32,6 +32,7 @@ targets = ["linux-x86_64", "macos-aarch64", "windows-x86_64"]
 [[products]]
 id = "jvm"
 release_tag_prefix = "groovy-v"
+macos_minimum_system_version = "13.3"
 required_ci_workflows = ["run_tests.yml"]
 status = "enabled"
 display_name = "Groovy"

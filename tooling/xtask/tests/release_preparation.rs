@@ -462,6 +462,9 @@ fn local_groovy_qualification_cannot_resolve_a_release_tag() -> Result<()> {
         assert_eq!(plan["update_namespace"], "jvm");
         assert_eq!(plan["artifact_name"], filename);
         assert_eq!(plan["signing"], signing);
+        if platform == "macos" {
+            assert_eq!(plan["macos_minimum_system_version"], "13.3");
+        }
     }
     let hosted = Command::new(xtask)
         .args([
