@@ -5069,13 +5069,20 @@ struct CanvasPathConnection {
 }
 
 enum CanvasPathInsertionSource<'a> {
-    Clipboard(Vec<ClipboardVectorEntry>),
-    Selection(&'a [ManipulatorPointId]),
+    Clipboard {
+        paths: Vec<ClipboardVectorEntry>,
+        selected_segments: &'a [SegmentId],
+    },
+    Selection {
+        points: &'a [ManipulatorPointId],
+        segments: &'a [SegmentId],
+    },
 }
 
 pub struct GddCanvasPathInsertion {
     pub edit: GddCanvasPathEdit,
     pub points: Vec<ManipulatorPointId>,
+    pub segments: Vec<SegmentId>,
 }
 
 pub const GDD_CANVAS_PATH_LASSO_LIMIT: usize = MAX_PREVIEW_VALUES;
@@ -12870,11 +12877,12 @@ impl InspectedGddV1 {
         })
     }
 
-    pub fn copy_canvas_path_points(
+    pub fn copy_canvas_path_selection(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
+        segments: &[SegmentId],
         budget: GddArchiveBudget,
     ) -> Result<String, GddArchiveError> {
         let (layer, _) = self
@@ -12884,7 +12892,10 @@ impl InspectedGddV1 {
             .network_interface
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathClipboard)?;
-        if !points.iter().any(|point| point.as_anchor().is_some())
+        if (!points.iter().any(|point| point.as_anchor().is_some()) && segments.is_empty())
+            || segments
+                .iter()
+                .any(|&segment| vector.segment_points_from_id(segment).is_none())
             || points
                 .iter()
                 .any(|point| point.get_position(&vector).is_none())
@@ -12896,6 +12907,13 @@ impl InspectedGddV1 {
         shape.set_selected_layers(vec![layer]);
         for &point in points {
             shape.select_point_by_layer_and_id(point, layer);
+        }
+        let selected = shape
+            .selected_shape_state
+            .get_mut(&layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathClipboard)?;
+        for &segment in segments {
+            selected.select_segment(segment);
         }
         let responses = dispatch_source_path_tool(
             &mut PathTool::default(),
@@ -12936,6 +12954,8 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         clipboard: &str,
+        selected_segments: &[SegmentId],
+        mode: GddCanvasPathSegmentMode,
         budget: GddArchiveBudget,
     ) -> Result<Option<GddCanvasPathInsertion>, GddArchiveError> {
         let Some(encoded) = clipboard.strip_prefix("graphite: ") else {
@@ -12952,7 +12972,11 @@ impl InspectedGddV1 {
         self.prepare_canvas_path_insertion(
             document,
             selection,
-            CanvasPathInsertionSource::Clipboard(paths),
+            CanvasPathInsertionSource::Clipboard {
+                paths,
+                selected_segments,
+            },
+            mode,
         )
         .map(Some)
     }
@@ -12962,11 +12986,14 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         points: &[ManipulatorPointId],
+        segments: &[SegmentId],
+        mode: GddCanvasPathSegmentMode,
     ) -> Result<GddCanvasPathInsertion, GddArchiveError> {
         self.prepare_canvas_path_insertion(
             document,
             selection,
-            CanvasPathInsertionSource::Selection(points),
+            CanvasPathInsertionSource::Selection { points, segments },
+            mode,
         )
     }
 
@@ -12975,8 +13002,9 @@ impl InspectedGddV1 {
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
         source: CanvasPathInsertionSource<'_>,
+        mode: GddCanvasPathSegmentMode,
     ) -> Result<GddCanvasPathInsertion, GddArchiveError> {
-        let paste = matches!(&source, CanvasPathInsertionSource::Clipboard(_));
+        let paste = matches!(&source, CanvasPathInsertionSource::Clipboard { .. });
         let invalid = || {
             if paste {
                 GddArchiveError::UnsupportedCanvasPathPaste
@@ -12993,38 +13021,73 @@ impl InspectedGddV1 {
             .ok_or_else(invalid)?;
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
+        let mut retained_segments = BTreeSet::new();
         let (message, expected_points, expected_segments) = match source {
-            CanvasPathInsertionSource::Clipboard(paths) => {
+            CanvasPathInsertionSource::Clipboard {
+                paths,
+                selected_segments,
+            } => {
                 let [(source_layer, fragment, transform)] = paths.as_slice() else {
                     return Err(invalid());
                 };
                 if *source_layer != layer || !valid_path_clipboard_fragment(fragment, *transform) {
                     return Err(invalid());
                 }
+                let selected = shape
+                    .selected_shape_state
+                    .get_mut(&layer)
+                    .ok_or_else(invalid)?;
+                for &segment in selected_segments {
+                    if current.segment_points_from_id(segment).is_none() {
+                        return Err(invalid());
+                    }
+                    selected.select_segment(segment);
+                    retained_segments.insert(segment);
+                }
                 let point_count = fragment.point_domain.ids().len();
                 let segment_count = fragment.segment_domain.ids().len();
                 (PathToolMessage::Paste { paths }, point_count, segment_count)
             }
-            CanvasPathInsertionSource::Selection(selected) => {
-                let anchors = selected
+            CanvasPathInsertionSource::Selection { points, segments } => {
+                let explicit_anchors = points
                     .iter()
                     .filter_map(|point| point.as_anchor())
                     .collect::<BTreeSet<_>>();
-                if anchors.is_empty()
-                    || selected
+                if (explicit_anchors.is_empty() && segments.is_empty())
+                    || points
                         .iter()
                         .any(|point| point.get_position(&current).is_none())
                 {
                     return Err(invalid());
                 }
-                for &point in selected {
+                for &point in points {
                     shape.select_point_by_layer_and_id(point, layer);
+                }
+                let selected = shape
+                    .selected_shape_state
+                    .get_mut(&layer)
+                    .ok_or_else(invalid)?;
+                let mut affected_anchors = explicit_anchors.clone();
+                let chosen_segments = segments.iter().copied().collect::<BTreeSet<_>>();
+                for &segment in &chosen_segments {
+                    let (start, end, _) = current
+                        .segment_points_from_id(segment)
+                        .ok_or_else(invalid)?;
+                    affected_anchors.extend([start, end]);
+                    selected.select_segment(segment);
                 }
                 let segment_count = current
                     .segment_iter()
-                    .filter(|(_, _, start, end)| anchors.contains(start) && anchors.contains(end))
+                    .filter(|(segment, _, start, end)| {
+                        chosen_segments.contains(segment)
+                            || (explicit_anchors.contains(start) && explicit_anchors.contains(end))
+                    })
                     .count();
-                (PathToolMessage::Duplicate, anchors.len(), segment_count)
+                (
+                    PathToolMessage::Duplicate,
+                    affected_anchors.len(),
+                    segment_count,
+                )
             }
         };
         let source_vector = document
@@ -13037,12 +13100,36 @@ impl InspectedGddV1 {
             .ok_or(GddArchiveError::StaleGraphNode)?;
 
         let mut detached = detached_canvas_document(document)?;
+        let mut tool = PathTool::default();
+        let input = InputPreprocessorMessageHandler::default();
+        let viewport = ViewportMessageHandler::default();
+        let (points_enabled, segments_enabled) = match mode {
+            GddCanvasPathSegmentMode::Point => (true, false),
+            GddCanvasPathSegmentMode::Segment { points_enabled } => (points_enabled, true),
+        };
+        if segments_enabled {
+            for options in [
+                PathOptionsUpdate::PointEditingMode {
+                    enabled: points_enabled,
+                },
+                PathOptionsUpdate::SegmentEditingMode { enabled: true },
+            ] {
+                dispatch_source_path_tool(
+                    &mut tool,
+                    &mut detached,
+                    &input,
+                    &mut shape,
+                    &viewport,
+                    PathToolMessage::UpdateOptions { options },
+                )?;
+            }
+        }
         let responses = dispatch_source_path_tool(
-            &mut PathTool::default(),
+            &mut tool,
             &mut detached,
-            &InputPreprocessorMessageHandler::default(),
+            &input,
             &mut shape,
-            &ViewportMessageHandler::default(),
+            &viewport,
             message,
         )?;
         let mut points = BTreeSet::new();
@@ -13095,7 +13182,12 @@ impl InspectedGddV1 {
             return Err(invalid());
         }
         let selection = shape.selected_points().copied().collect::<Vec<_>>();
-        if selection.len() != points.len()
+        let next_segments = shape.selected_segments().copied().collect::<BTreeSet<_>>();
+        if segments_enabled {
+            retained_segments.extend(&segments);
+        }
+        if next_segments != retained_segments
+            || selection.len() != if points_enabled { points.len() } else { 0 }
             || !selection.iter().all(|point| {
                 point
                     .as_anchor()
@@ -13113,6 +13205,7 @@ impl InspectedGddV1 {
                 changes: CanvasPathChanges::Operations(changes),
             },
             points: selection,
+            segments: next_segments.into_iter().collect(),
         })
     }
 
@@ -13982,7 +14075,7 @@ impl InspectedGddV1 {
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathDelete)?;
         if (points.is_empty() && segments.is_empty())
-            || (mode == GddCanvasPathDeleteMode::Break && (!segments.is_empty() || segments_only))
+            || (mode == GddCanvasPathDeleteMode::Break && segments_only)
             || segments
                 .iter()
                 .any(|&segment| current.segment_points_from_id(segment).is_none())
@@ -14023,7 +14116,10 @@ impl InspectedGddV1 {
                 }
             }
             GddCanvasPathDeleteMode::Break => {
-                if !shape.delete_point_and_break_path(document, &mut responses) {
+                let points_deleted = shape.delete_point_and_break_path(document, &mut responses);
+                let segments_deleted =
+                    shape.delete_selected_segments(document, &mut responses, !points_deleted);
+                if !points_deleted && !segments_deleted {
                     return Err(GddArchiveError::UnchangedGraphInput);
                 }
             }
@@ -14058,8 +14154,9 @@ impl InspectedGddV1 {
                     relative_position, ..
                 } if mode == GddCanvasPathDeleteMode::Repair
                     && relative_position == DVec2::ZERO => {}
-                VectorModificationType::SetG1Continuous { .. }
-                    if mode == GddCanvasPathDeleteMode::Repair => {}
+                VectorModificationType::SetG1Continuous { enabled, .. }
+                    if mode == GddCanvasPathDeleteMode::Repair
+                        || (!enabled && !segments.is_empty()) => {}
                 _ => return Err(GddArchiveError::UnsupportedCanvasPathDelete),
             }
             modifications.push(modification);

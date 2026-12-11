@@ -8,8 +8,8 @@ use graphics_core::formats::gdd::{
     GddCanvasDrawingGesture, GddCanvasDrawingTool, GddCanvasFillEdit, GddCanvasGridResizeGesture,
     GddCanvasPathAnchor, GddCanvasPathDragGesture, GddCanvasPathHandle, GddCanvasPathHandleEdit,
     GddCanvasPathHandleMarker, GddCanvasPathPointer, GddCanvasPathSegmentGesture,
-    GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture, GddCanvasShapeGizmoGesture,
-    StorageNodeId,
+    GddCanvasPathSegmentMode, GddCanvasPathTransformGesture, GddCanvasShapeEndpointGesture,
+    GddCanvasShapeGizmoGesture, StorageNodeId,
 };
 use graphite_core_types::Color;
 use graphite_editor::{
@@ -89,6 +89,16 @@ impl CanvasPathEditingMode {
 
     pub fn segments(self) -> bool {
         self != Self::Point
+    }
+
+    pub fn source_segment_mode(self) -> GddCanvasPathSegmentMode {
+        if self.segments() {
+            GddCanvasPathSegmentMode::Segment {
+                points_enabled: self.points(),
+            }
+        } else {
+            GddCanvasPathSegmentMode::Point
+        }
     }
 
     pub fn click(self, choice: CanvasPathEditingChoice, shift: bool) -> Self {

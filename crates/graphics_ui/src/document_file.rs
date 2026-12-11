@@ -36,9 +36,9 @@ use graphics_core::formats::{
         GddCanvasDrawnLayer, GddCanvasGridResizeEdit, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleKey,
         GddCanvasPathHandleModifiers, GddCanvasPathPointTarget, GddCanvasPathPointer,
-        GddCanvasPathSegmentClick, GddCanvasPathSegmentMode, GddCanvasPathTransformStart,
-        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
-        GddCanvasShapePaint, GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
+        GddCanvasPathSegmentClick, GddCanvasPathTransformStart, GddCanvasRenderTarget,
+        GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
+        GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
         GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
@@ -1588,6 +1588,7 @@ struct SavedSceneSegmentSelection {
 
 struct SavedScenePathSelection {
     instance: Arc<()>,
+    editing_mode: CanvasPathEditingMode,
     layer_path: Vec<StorageNodeId>,
     previous: Vec<graphite_std::vector::misc::ManipulatorPointId>,
     points: Vec<graphite_std::vector::misc::ManipulatorPointId>,
@@ -8335,13 +8336,7 @@ impl GraphiteDocumentItem {
                 }
             }
             (None, None, Some(segment)) => {
-                let mode = if path_mode.segments() {
-                    GddCanvasPathSegmentMode::Segment {
-                        points_enabled: path_mode.points(),
-                    }
-                } else {
-                    GddCanvasPathSegmentMode::Point
-                };
+                let mode = path_mode.source_segment_mode();
                 let gesture = source_overlay_context(
                     viewport.logical_size(),
                     viewport.scale,
@@ -9396,17 +9391,20 @@ impl GraphiteDocumentItem {
             return false;
         };
         let Some(tool) = canvas.path_tool.as_ref().filter(|tool| {
-            tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
+            tool.drag.is_none()
+                && tool.selection_press.is_none()
+                && (!tool.selected.is_empty() || !tool.selected_segments.is_empty())
         }) else {
             return false;
         };
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let clipboard = match archive.copy_canvas_path_points(
+        let clipboard = match archive.copy_canvas_path_selection(
             document,
             &artwork,
             &tool.selected,
+            &tool.selected_segments,
             ARCHIVE_BUDGET,
         ) {
             Ok(clipboard) => clipboard,
@@ -9426,14 +9424,14 @@ impl GraphiteDocumentItem {
             document,
             &artwork,
             &tool.selected,
-            &[],
+            &tool.selected_segments,
             false,
             GddCanvasPathDeleteMode::Break,
         );
         self.stage_scene_path_selection_edit(
             edit,
             Vec::new(),
-            None,
+            Some(Vec::new()),
             Some(CutClipboard::CanvasPath(clipboard)),
             window,
             cx,
@@ -9444,24 +9442,30 @@ impl GraphiteDocumentItem {
         if !self.focus_handle.is_focused(window) {
             return false;
         }
-        let Some(tool) = self
-            .scene_canvas
-            .as_ref()
-            .and_then(|canvas| canvas.path_tool.as_ref())
-            .filter(|tool| {
-                tool.drag.is_none() && tool.selection_press.is_none() && !tool.selected.is_empty()
-            })
-        else {
+        let Some(canvas) = self.scene_canvas.as_ref() else {
+            return false;
+        };
+        let Some(tool) = canvas.path_tool.as_ref().filter(|tool| {
+            tool.drag.is_none()
+                && tool.selection_press.is_none()
+                && (!tool.selected.is_empty() || !tool.selected_segments.is_empty())
+        }) else {
             return false;
         };
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        match archive.prepare_canvas_path_duplicate(document, &artwork, &tool.selected) {
+        match archive.prepare_canvas_path_duplicate(
+            document,
+            &artwork,
+            &tool.selected,
+            &tool.selected_segments,
+            canvas.path_editing_mode.source_segment_mode(),
+        ) {
             Ok(duplicate) => self.stage_scene_path_selection_edit(
                 Ok(duplicate.edit),
                 duplicate.points,
-                None,
+                Some(duplicate.segments),
                 None,
                 window,
                 cx,
@@ -9496,6 +9500,7 @@ impl GraphiteDocumentItem {
         let revision = model.revision.clone();
         let path_selection = SavedScenePathSelection {
             instance: canvas.instance.clone(),
+            editing_mode: canvas.path_editing_mode,
             layer_path: tool.layer_path.clone(),
             previous: tool.selected.clone(),
             points,
@@ -10398,6 +10403,7 @@ impl GraphiteDocumentItem {
         let request = nudges.request.clone();
         let path_selection = SavedScenePathSelection {
             instance: canvas.instance.clone(),
+            editing_mode: canvas.path_editing_mode,
             layer_path: nudges.layer_path.clone(),
             previous: nudges.points.clone(),
             points: nudges.points.clone(),
@@ -17227,28 +17233,43 @@ canvas.resize_armed = !canvas.resize_armed;
         if !self.focus_handle.is_focused(window) {
             return false;
         }
-        if self
-            .scene_canvas
-            .as_ref()
-            .and_then(|canvas| canvas.path_tool.as_ref())
-            .is_none_or(|tool| tool.drag.is_some() || tool.selection_press.is_some())
-        {
+        let Some(canvas) = self.scene_canvas.as_ref() else {
             return false;
-        }
+        };
+        let Some(tool) = canvas
+            .path_tool
+            .as_ref()
+            .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
+        else {
+            return false;
+        };
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let paste =
-            match archive.prepare_canvas_path_paste(document, &artwork, text, ARCHIVE_BUDGET) {
-                Ok(Some(paste)) => paste,
-                Ok(None) => return false,
-                Err(error) => {
-                    self.copy_feedback = Some((error.to_string().into(), Color::Error));
-                    cx.notify();
-                    return true;
-                }
-            };
-        self.stage_scene_path_selection_edit(Ok(paste.edit), paste.points, None, None, window, cx)
+        let paste = match archive.prepare_canvas_path_paste(
+            document,
+            &artwork,
+            text,
+            &tool.selected_segments,
+            canvas.path_editing_mode.source_segment_mode(),
+            ARCHIVE_BUDGET,
+        ) {
+            Ok(Some(paste)) => paste,
+            Ok(None) => return false,
+            Err(error) => {
+                self.copy_feedback = Some((error.to_string().into(), Color::Error));
+                cx.notify();
+                return true;
+            }
+        };
+        self.stage_scene_path_selection_edit(
+            Ok(paste.edit),
+            paste.points,
+            Some(paste.segments),
+            None,
+            window,
+            cx,
+        )
     }
 
     fn paste_scene_artwork(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -18225,6 +18246,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             item.scene_canvas.as_ref().is_some_and(|canvas|
                                 Arc::ptr_eq(&canvas.instance, &selection.instance)
                                     && Arc::ptr_eq(&canvas.revision, &expected)
+                                    && canvas.path_editing_mode == selection.editing_mode
                                     && canvas.path_tool.as_ref().is_some_and(|tool|
                                         tool.layer_path == selection.layer_path && tool.selected == selection.previous && tool.drag.is_none()
                                             && tool.selection_press.is_none()
@@ -45304,7 +45326,31 @@ pub(crate) mod tests {
     async fn at_gra_path_022_2_workspace_duplicates_selected_path_geometry(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Duplicate).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Duplicate { use_segment: false },
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_021_2_workspace_copies_cuts_and_pastes_a_selected_saved_segment(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::SegmentCutAndPaste).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_022_2_workspace_duplicates_a_selected_saved_segment(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Duplicate { use_segment: true },
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -51381,10 +51427,13 @@ pub(crate) mod tests {
         DissolveSegment {
             mode: CanvasPathEditingMode,
         },
-        Duplicate,
+        Duplicate {
+            use_segment: bool,
+        },
         Copy,
         Cut,
         CutAndPaste,
+        SegmentCutAndPaste,
         Paste,
         Slide {
             outgoing: bool,
@@ -52175,8 +52224,10 @@ pub(crate) mod tests {
             assert_eq!(saved_vector(window), before);
             return;
         }
-        let cut_and_paste = matches!(edit, NativePathTopologyTest::CutAndPaste);
-        if cut_and_paste {
+        let segment_clipboard = matches!(edit, NativePathTopologyTest::SegmentCutAndPaste);
+        let cut_and_paste =
+            segment_clipboard || matches!(edit, NativePathTopologyTest::CutAndPaste);
+        if matches!(edit, NativePathTopologyTest::CutAndPaste) {
             let position =
                 |point: DVec2| pane.origin + gpui::point(px(point.x as f32), px(point.y as f32));
             choose_point(window, *endpoint);
@@ -52321,6 +52372,7 @@ pub(crate) mod tests {
                 | NativePathTopologyTest::Paste
                 | NativePathTopologyTest::Cut
                 | NativePathTopologyTest::CutAndPaste
+                | NativePathTopologyTest::SegmentCutAndPaste
         ) {
             use graphite_editor::messages::clipboard::utility_types::ClipboardItem as SourceClipboardItem;
 
@@ -52344,17 +52396,21 @@ pub(crate) mod tests {
                     Some("existing clipboard")
                 );
             });
-            choose_point(window, *endpoint);
-            let second = anchor_position(window, *joining);
-            click_graph_point(
-                window,
-                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
-                gpui::MouseButton::Left,
-                gpui::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-            );
+            if segment_clipboard {
+                select_segment(window);
+            } else {
+                choose_point(window, *endpoint);
+                let second = anchor_position(window, *joining);
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+            }
             window.simulate_keystrokes(key);
             paint(window);
             item.read_with(window, |item, cx| {
@@ -52418,7 +52474,9 @@ pub(crate) mod tests {
         }
         let edit_count = match edit {
             NativePathTopologyTest::Transform { .. } => 3,
-            NativePathTopologyTest::Nudge { .. } | NativePathTopologyTest::CutAndPaste => 2,
+            NativePathTopologyTest::Nudge { .. }
+            | NativePathTopologyTest::CutAndPaste
+            | NativePathTopologyTest::SegmentCutAndPaste => 2,
             _ => 1,
         };
         let mut after_cut = None;
@@ -52513,7 +52571,7 @@ pub(crate) mod tests {
                 );
             }
             extended
-        } else if matches!(edit, NativePathTopologyTest::Duplicate) {
+        } else if let NativePathTopologyTest::Duplicate { use_segment } = edit {
             let key = if cfg!(target_os = "macos") {
                 "cmd-d"
             } else {
@@ -52529,17 +52587,21 @@ pub(crate) mod tests {
                 assert!(!item.is_dirty(cx));
             });
 
-            choose_point(window, *endpoint);
-            let second = anchor_position(window, *joining);
-            click_graph_point(
-                window,
-                pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
-                gpui::MouseButton::Left,
-                gpui::Modifiers {
-                    shift: true,
-                    ..Default::default()
-                },
-            );
+            if use_segment {
+                select_segment(window);
+            } else {
+                choose_point(window, *endpoint);
+                let second = anchor_position(window, *joining);
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(second.x as f32), px(second.y as f32)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+            }
             window.simulate_keystrokes(key);
             window.run_until_parked();
             paint(window);
@@ -52554,7 +52616,7 @@ pub(crate) mod tests {
             let [first, last] = inserted.as_slice() else {
                 panic!("exactly two new points");
             };
-            let (_, geometry, start, end) = {
+            let (duplicate, geometry, start, end) = {
                 let mut new_segments = duplicated
                     .segment_iter()
                     .filter(|(id, ..)| !before.segment_domain.ids().contains(id));
@@ -52579,12 +52641,17 @@ pub(crate) mod tests {
                     .as_ref()
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .expect("Path tool");
-                assert_eq!(tool.selected.len(), 2);
-                assert!(
-                    tool.selected
-                        .iter()
-                        .all(|point| point.as_anchor().is_some_and(|id| inserted.contains(&id)))
-                );
+                if use_segment {
+                    assert!(tool.selected.is_empty());
+                    assert_eq!(tool.selected_segments, [duplicate]);
+                } else {
+                    assert_eq!(tool.selected.len(), 2);
+                    assert!(
+                        tool.selected.iter().all(|point| point
+                            .as_anchor()
+                            .is_some_and(|id| inserted.contains(&id)))
+                    );
+                }
                 assert_eq!(
                     cx.read_from_clipboard()
                         .and_then(|item| item.text())
@@ -52594,6 +52661,7 @@ pub(crate) mod tests {
             });
             duplicated
         } else if cutting {
+            let (selected_segment, ..) = before.segment_iter().next().expect("source segment");
             let clipboard = item.read_with(window, |_, cx| {
                 cx.read_from_clipboard()
                     .and_then(|item| item.text())
@@ -52607,9 +52675,12 @@ pub(crate) mod tests {
             paint(window);
             let cut = saved_vector(window);
             assert!(!cut.point_domain.ids().contains(endpoint));
-            assert!(!cut.point_domain.ids().contains(joining));
+            assert_eq!(cut.point_domain.ids().contains(joining), segment_clipboard);
             for (id, segment, start, end) in before.segment_iter() {
-                if [start, end].contains(endpoint) || [start, end].contains(joining) {
+                if (segment_clipboard && id == selected_segment)
+                    || (!segment_clipboard
+                        && ([start, end].contains(endpoint) || [start, end].contains(joining)))
+                {
                     assert!(!cut.segment_domain.ids().contains(&id));
                 } else {
                     assert_eq!(cut.segment_points_from_id(id), Some((start, end, segment)));
@@ -52622,6 +52693,7 @@ pub(crate) mod tests {
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .expect("Path tool");
                 assert!(tool.selected.is_empty());
+                assert!(tool.selected_segments.is_empty());
                 assert_eq!(
                     cx.read_from_clipboard()
                         .and_then(|item| item.text())
@@ -52645,6 +52717,19 @@ pub(crate) mod tests {
                 } else {
                     "ctrl-v"
                 };
+                let retained = segment_clipboard.then(|| {
+                    let (segment, position, _) = first_segment(window);
+                    pick(window, position);
+                    item.read_with(window, |item, _| {
+                        let tool = item
+                            .scene_canvas
+                            .as_ref()
+                            .and_then(|canvas| canvas.path_tool.as_ref())
+                            .expect("Path tool before paste");
+                        assert_eq!(tool.selected_segments, [segment]);
+                    });
+                    segment
+                });
                 window.simulate_keystrokes(paste_key);
                 window.run_until_parked();
                 paint(window);
@@ -52657,7 +52742,7 @@ pub(crate) mod tests {
                     .segment_iter()
                     .filter(|(id, ..)| !cut.segment_domain.ids().contains(id))
                     .collect::<Vec<_>>();
-                let [(_, geometry, first, last)] = insertions.as_slice() else {
+                let [(new_segment, geometry, first, last)] = insertions.as_slice() else {
                     panic!("one pasted source segment");
                 };
                 assert_eq!(
@@ -52681,12 +52766,24 @@ pub(crate) mod tests {
                         .as_ref()
                         .and_then(|canvas| canvas.path_tool.as_ref())
                         .expect("Path tool after paste");
-                    assert_eq!(tool.selected.len(), 2);
-                    assert!(
-                        tool.selected
-                            .iter()
-                            .all(|point| [Some(*first), Some(*last)].contains(&point.as_anchor()))
-                    );
+                    if segment_clipboard {
+                        assert_ne!(*new_segment, selected_segment);
+                        assert!(tool.selected.is_empty());
+                        assert_eq!(tool.selected_segments.len(), 2);
+                        assert!(tool.selected_segments.contains(new_segment));
+                        assert!(
+                            tool.selected_segments
+                                .contains(&retained.expect("retained segment"))
+                        );
+                    } else {
+                        assert_eq!(tool.selected.len(), 2);
+                        assert!(
+                            tool.selected
+                                .iter()
+                                .all(|point| [Some(*first), Some(*last)]
+                                    .contains(&point.as_anchor()))
+                        );
+                    }
                     assert_eq!(
                         cx.read_from_clipboard()
                             .and_then(|item| item.text())
