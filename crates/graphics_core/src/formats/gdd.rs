@@ -82,7 +82,9 @@ use graphite_editor::{
             common_functionality::{
                 graph_modification_utils::get_fill_color,
                 pivot::PivotGizmo,
-                shape_editor::{ClosestSegment, SelectionChange, SelectionShape, ShapeState},
+                shape_editor::{
+                    ClosestSegment, SelectedShapeState, SelectionChange, SelectionShape, ShapeState,
+                },
                 shapes::shape_utility::ShapeType,
                 stroke_options::StrokeOptionsUpdate,
                 transformation_cage::BoundingBoxManager,
@@ -3890,6 +3892,13 @@ impl GddCanvasShapeEndpointGesture {
     }
 }
 
+struct PendingPenSegment {
+    document: Box<DocumentMessageHandler>,
+    selected_shape_state: SelectedShapeState,
+    inserted_points: BTreeSet<PointId>,
+    inserted_segments: BTreeSet<SegmentId>,
+}
+
 pub struct GddCanvasDrawingGesture {
     snapshot: Arc<()>,
     source: Option<DrawingSourcePath>,
@@ -3902,6 +3911,7 @@ pub struct GddCanvasDrawingGesture {
     document: Box<DocumentMessageHandler>,
     input: InputPreprocessorMessageHandler,
     pen_pointer_held: bool,
+    pending_pen_segment: Option<PendingPenSegment>,
     viewport: ViewportMessageHandler,
     tool: SourceCanvasDrawingTool,
     shape: ShapeState,
@@ -3913,6 +3923,34 @@ impl GddCanvasDrawingGesture {
         self.status.as_ref().filter(|status| {
             !status.hints.is_empty() || matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
         })
+    }
+
+    pub fn can_cancel_pen_segment(&self) -> bool {
+        self.pen_pointer_held && self.pending_pen_segment.is_some()
+    }
+
+    pub fn cancel_pen_segment(
+        &mut self,
+        pointer: GddCanvasPathPointer,
+    ) -> Result<(), GddArchiveError> {
+        let Some(segment) = self
+            .pending_pen_segment
+            .take()
+            .filter(|_| self.pen_pointer_held)
+        else {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        };
+        self.dispatch(ToolMessage::Pen(PenToolMessage::Abort), pointer)?;
+        if !self.aborted {
+            return Err(GddArchiveError::UnsupportedCanvasDrawingGesture);
+        }
+        self.document = segment.document;
+        self.shape.selected_shape_state = segment.selected_shape_state;
+        self.inserted_points = segment.inserted_points;
+        self.inserted_segments = segment.inserted_segments;
+        self.aborted = false;
+        self.pen_pointer_held = false;
+        Ok(())
     }
 
     pub fn can_swap_pen_handle(&self) -> bool {
@@ -4585,9 +4623,20 @@ impl GddCanvasDrawingGesture {
             }
             SourceCanvasDrawingTool::Shape(..) => ToolMessage::Shape(ShapeToolMessage::DragStart),
         };
-        self.dispatch(message, pointer)?;
-        self.pen_pointer_held =
+        let new_pen_path =
             matches!(self.tool, SourceCanvasDrawingTool::Pen(_)) && self.source.is_none();
+        self.pending_pen_segment = if new_pen_path && !self.inserted_segments.is_empty() {
+            Some(PendingPenSegment {
+                document: detached_canvas_document(&self.document)?,
+                selected_shape_state: self.shape.selected_shape_state.clone(),
+                inserted_points: self.inserted_points.clone(),
+                inserted_segments: self.inserted_segments.clone(),
+            })
+        } else {
+            None
+        };
+        self.dispatch(message, pointer)?;
+        self.pen_pointer_held = new_pen_path;
         Ok(())
     }
 
@@ -4651,6 +4700,7 @@ impl GddCanvasDrawingGesture {
             SourceCanvasDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStop),
             SourceCanvasDrawingTool::Shape(..) => ToolMessage::Shape(ShapeToolMessage::DragStop),
         };
+        self.pending_pen_segment = None;
         self.pen_pointer_held = false;
         self.dispatch(message, pointer)
     }
@@ -14173,6 +14223,7 @@ impl InspectedGddV1 {
             document,
             input: InputPreprocessorMessageHandler::default(),
             pen_pointer_held: false,
+            pending_pen_segment: None,
             viewport,
             status: track_status.then(GddCanvasToolStatus::default),
             tool,

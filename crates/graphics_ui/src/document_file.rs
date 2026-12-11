@@ -11473,6 +11473,24 @@ impl GraphiteDocumentItem {
         }));
     }
 
+    fn cancel_scene_pen_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(motion) = self.scene_canvas.as_ref()
+            .filter(|canvas| canvas.graph_overlay.is_none())
+            .and_then(|canvas| canvas.path_tool.as_ref())
+            .and_then(|tool| tool.drag.as_ref())
+            .filter(|drag| matches!(&drag.target, CanvasPathTarget::Drawing(gesture) if gesture.can_cancel_pen_segment()))
+            .map(|drag| drag.motion)
+        else {
+            return false;
+        };
+        self.step_scene_click_drawing(
+            motion,
+            GddCanvasDrawingGesture::cancel_pen_segment,
+            window,
+            cx,
+        )
+    }
+
     fn cancel_scene_path_anchor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(canvas) = &mut self.scene_canvas else {
             return false;
@@ -14776,6 +14794,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || item.cancel_scene_gradient(cx)
                             || item.cancel_scene_fill(cx)
                             || item.confirm_scene_spline(window, cx)
+                            || item.cancel_scene_pen_segment(window, cx)
                             || item.cancel_scene_path_anchor(window, cx)
                             || item.cancel_scene_brush(window, cx)
                             || item.cancel_scene_artboard_edit(window, cx))
@@ -24697,6 +24716,7 @@ impl Render for GraphiteDocumentItem {
                 cx.listener(|item, _: &CancelCanvasPathAnchorDrag, window, cx| {
                     if item.close_scene_path_position(window, cx)
                         || item.confirm_scene_spline(window, cx)
+                        || item.cancel_scene_pen_segment(window, cx)
                         || item.cancel_scene_path_anchor(window, cx)
                     {
                         cx.stop_propagation();
@@ -46258,6 +46278,20 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_002_2_workspace_cancels_only_the_held_pen_segment(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_draws_and_saves_a_new_path(
+            cx,
+            GddCanvasDrawingTool::Pen,
+            None,
+            Some(PenDrawingDrag::CancelSegment),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_draws_and_saves_a_freehand_path(cx: &mut TestAppContext) {
         check_workspace_draws_and_saves_a_new_path(cx, GddCanvasDrawingTool::Freehand, None, None)
             .await;
@@ -46317,6 +46351,7 @@ pub(crate) mod tests {
         MoveAnchor,
         BreakCollinearity,
         SwapHandle,
+        CancelSegment,
     }
 
     async fn check_workspace_draws_and_saves_a_new_path(
@@ -46414,7 +46449,8 @@ pub(crate) mod tests {
         let break_collinearity =
             pen_drag == Some(PenDrawingDrag::BreakCollinearity) || swap_pen_handle;
         let move_pen_anchor = pen_drag == Some(PenDrawingDrag::MoveAnchor);
-        let samples = if move_pen_anchor {
+        let cancel_pen_segment = pen_drag == Some(PenDrawingDrag::CancelSegment);
+        let samples = if move_pen_anchor || cancel_pen_segment {
             vec![first, second]
         } else {
             vec![first, middle, second]
@@ -46564,6 +46600,53 @@ pub(crate) mod tests {
                         click_graph_point(
                             window,
                             window_position(point),
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                        );
+                    }
+                }
+                if cancel_pen_segment {
+                    let draft_point = hover;
+                    let draft_handle = hover + (second - first).perp() / 4.;
+                    for keyboard in [true, false] {
+                        window.simulate_mouse_move(
+                            window_position(draft_point),
+                            None,
+                            Default::default(),
+                        );
+                        window.simulate_mouse_down(
+                            window_position(draft_point),
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                        );
+                        window.simulate_mouse_move(
+                            window_position(draft_handle),
+                            Some(gpui::MouseButton::Left),
+                            Default::default(),
+                        );
+                        if keyboard {
+                            window.simulate_keystrokes("escape");
+                        } else {
+                            click_graph_point(
+                                window,
+                                window_position(draft_handle),
+                                gpui::MouseButton::Right,
+                                Default::default(),
+                            );
+                        }
+                        window.run_until_parked();
+                        paint(window);
+                        item.read_with(window, |item, cx| {
+                            let draft = item.scene_canvas.as_ref()
+                                .and_then(|canvas| canvas.path_tool.as_ref())
+                                .and_then(|tool| tool.drag.as_ref());
+                            assert!(draft.is_some_and(|draft| draft.preview.is_some() && draft.preview_error.is_none()),
+                                "Cancelling a held Pen segment must preserve the previously drawn path");
+                            assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                            assert!(!item.is_dirty(cx));
+                        });
+                        window.simulate_mouse_up(
+                            window_position(draft_handle),
                             gpui::MouseButton::Left,
                             Default::default(),
                         );
