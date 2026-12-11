@@ -1550,6 +1550,8 @@ async fn run_initialized_worker_process(
                 pending_provider_v2_proposal = Some(pending);
                 if let Some(active) = &mut active_execution {
                     active.plugin_result = None;
+                    // The guest may close its capability sender before finalization arrives.
+                    active.plugin_capabilities = None;
                 }
             }
             NextWorkerInput::PluginTask(Err(error)) => {

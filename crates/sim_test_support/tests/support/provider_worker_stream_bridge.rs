@@ -953,6 +953,13 @@ pub(super) async fn drive_provider_v2_actuator(
             )
         })?;
     evidence.proposals += 1;
+    match route.receive_call(Duration::from_millis(50)).await {
+        Err(RuntimeSupervisorError::Timeout {
+            stage: "provider-v2 actuator call",
+        }) => {}
+        Err(error) => anyhow::bail!("provider bridge closed before finalization: {error}"),
+        Ok(call) => anyhow::bail!("unexpected pre-finalization stream call {}", call.call_id()),
+    }
     route.finalize_proposal(proposal, TypeRegistry::built_in()?)?;
     evidence.finalizations += 1;
     assert!(!cancellation.is_cancelled());
@@ -999,7 +1006,11 @@ pub(super) fn cancellation_between_response_chunks_revokes_without_publication_a
         );
 
         let retry = harness.run(0x11, ProviderBridgeRunMode::Complete).await?;
-        assert!(retry.execution.is_ok());
+        assert!(
+            retry.execution.is_ok(),
+            "provider retry failed after stream cancellation: {:?}",
+            retry.execution,
+        );
         assert_eq!(retry.evidence.call_ids, (1_u64..=10).collect::<Vec<_>>());
         assert_eq!(retry.evidence.terminal_receipts, 1);
         assert_eq!(retry.evidence.proposals, 1);
