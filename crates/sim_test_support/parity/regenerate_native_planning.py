@@ -23020,7 +23020,11 @@ def task_validation_commands(item: dict[str, object]) -> str:
             feature = {"sim_ui": "test-support", "zed": zed_feature}.get(package)
             features = f" --features {feature}" if feature else ""
             commands.append(f"cargo test{locked} -p {package}{features} --all-targets")
-        commands.append(f"./script/clippy -p {' -p '.join(packages)}")
+        lint_packages = packages
+        if identifier == "comfy-parity-native-video-codec-package-bootstrap-foundation":
+            # The workspace lint enables optional schema fields and their importer together.
+            lint_packages = [*packages, "settings"]
+        commands.append(f"./script/clippy -p {' -p '.join(lint_packages)}")
     else:
         commands = ["python3 crates/sim_test_support/parity/regenerate_all.py --check"]
     if identifier == "comfy-parity-native-family-denoiser-invocation-foundation":
@@ -23293,6 +23297,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
         ])
     if identifier == "comfy-parity-native-video-codec-package-bootstrap-foundation":
         commands.extend([
+            "python3 crates/sim_test_support/parity/validate_media.py",
             "cargo fmt --all -- --check",
             "cargo test --locked -p sim_test_support --test video_codec_package_bootstrap signed_general_video_package_certifies_and_relocates_stably -- --exact",
             "cargo test --locked -p sim_model artifact_root_cancellable_private_capture -- --nocapture",
@@ -23301,9 +23306,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_test_support --test video_codec_package_bootstrap -- --nocapture",
             "cargo test --locked -p sim_worker video_codec_package_bootstrap -- --nocapture",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_task562_video_codec_package_bootstrap_001 -- --exact --nocapture",
-            "PYTHONDONTWRITEBYTECODE=1 python3 crates/sim_test_support/parity/test_regenerate_native_planning.py",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
-            "python3 .agents/skills/feature-spec/scripts/validate_spec.py crates/sim_test_support/parity --require-complete",
+            "python3 script/check-repository-inputs",
             "git diff --check",
         ])
     if identifier == "comfy-parity-native-backend-dependency-ledger-current-lock-repair":
