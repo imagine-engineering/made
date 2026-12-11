@@ -19608,7 +19608,7 @@ def patch_remediation_tasks() -> list[dict[str, object]]:
                 "crates/sim_test_support/fixtures/samplers",
                 "crates/sim_test_support/fixtures/schedulers",
             ],
-            "Repository-wide digest searches find no stale pre-amendment backend-model catalog hash. The typed registry reports exactly Metal and CoreX as partial without claiming CoreX execution; the tokenizer closure binds the current audited runtime controller; numeric, every sampler, and every scheduler provenance fixture validates against the current catalog; complete model, sampler, and support suites plus ownership, formatting, warnings-denied clippy, spec validation, and twice-stable generation pass. No unavailable hardware or proprietary CoreX work is marked complete.",
+            "Repository-wide digest searches find no stale pre-amendment backend-model catalog hash. The typed registry preserves each backend's evidence-backed status. CPU source-model breadth remains partial and is qualified by the separate model and compute closure. Metal and CoreX retain their recorded partial statuses, with CoreX execution unverified. The tokenizer closure binds the current audited runtime controller; numeric, every sampler, and every scheduler provenance fixture validates against the current catalog; complete model, sampler, and support suites plus ownership, formatting, warnings-denied clippy, spec validation, and twice-stable generation pass. No unavailable hardware or proprietary CoreX work is marked complete.",
             [
                 "comfy-parity-certify-device-cpu-comfy-model-0016",
                 "comfy-parity-integrate-device-nvidia-cuda-comfy-model-0022",
@@ -21969,8 +21969,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --all-targets",
             "./script/clippy -p sim_model -p sim_sampler -p sim_test_support",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
-            "python3 .agents/skills/coding/scripts/validate_spec.py crates/sim_test_support/parity",
+            "python3 script/check-repository-inputs",
         ]
     elif identifier == "comfy-parity-native-model-family-acestep-comfy-model-0061":
         commands = [
