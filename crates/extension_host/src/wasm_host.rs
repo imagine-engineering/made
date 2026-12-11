@@ -33,13 +33,16 @@ use settings::Settings;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, OnceLock},
-    time::Duration,
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use task::{DebugScenario, SpawnInTerminal, TaskTemplate, ZedDebugConfig};
 use util::paths::SanitizedPath;
 use wasmtime::{
-    CacheStore, Engine, Store,
+    CacheStore, Engine, Store, Trap, UpdateDeadline,
     component::{Component, ResourceTable},
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -164,12 +167,13 @@ pub struct WasmHost {
 #[derive(Clone)]
 pub struct ComponentRuntime {
     engine: Engine,
+    explicit_interrupts: Arc<AtomicU64>,
 }
 
 impl ComponentRuntime {
     pub fn no_wasi() -> Result<Self> {
-        static NO_WASI_ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
-        let engine = NO_WASI_ENGINE.get_or_init(|| {
+        static NO_WASI_RUNTIME: OnceLock<Result<ComponentRuntime, String>> = OnceLock::new();
+        let runtime = NO_WASI_RUNTIME.get_or_init(|| {
             let mut config = wasmtime::Config::new();
             config.wasm_component_model(true);
             config.consume_fuel(true);
@@ -190,12 +194,13 @@ impl ComponentRuntime {
                 })
                 .map_err(|error| error.to_string())?;
             drop(epoch_driver);
-            Ok(engine)
+            Ok(Self {
+                engine,
+                explicit_interrupts: Arc::new(AtomicU64::new(0)),
+            })
         });
-        match engine {
-            Ok(engine) => Ok(Self {
-                engine: engine.clone(),
-            }),
+        match runtime {
+            Ok(runtime) => Ok(runtime.clone()),
             Err(error) => Err(anyhow!(
                 "failed to initialize no-WASI component runtime: {error}"
             )),
@@ -210,7 +215,27 @@ impl ComponentRuntime {
         Component::new(&self.engine, bytes)
     }
 
+    pub fn arm_epoch_deadline<T>(&self, store: &mut Store<T>, ticks: u64) {
+        let armed_at = Instant::now();
+        let budget_nanoseconds = COMPONENT_EPOCH_INTERVAL.as_nanos() * u128::from(ticks);
+        let interrupts = self.explicit_interrupts.clone();
+        let initial_interrupt_count = interrupts.load(Ordering::Relaxed);
+        // The shared timer can tick just after a store arms its deadline.
+        // A partial interval must not exhaust a full tick's budget.
+        store.epoch_deadline_callback(move |_| {
+            if interrupts.load(Ordering::Relaxed) != initial_interrupt_count
+                || armed_at.elapsed().as_nanos() >= budget_nanoseconds
+            {
+                Err(Trap::Interrupt.into())
+            } else {
+                Ok(UpdateDeadline::Continue(1))
+            }
+        });
+        store.set_epoch_deadline(ticks);
+    }
+
     pub fn increment_epoch(&self) {
+        self.explicit_interrupts.fetch_add(1, Ordering::Relaxed);
         self.engine.increment_epoch();
     }
 }
@@ -1190,6 +1215,48 @@ mod tests {
     use node_runtime::NodeRuntime;
     use serde_json::json;
     use settings::SettingsStore;
+
+    #[test]
+    fn no_wasi_epoch_deadlines_count_elapsed_intervals_and_explicit_interrupts() -> Result<()> {
+        const STEP_MODULE: &[u8] = &[
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 8, 1, 4, 115, 116, 101,
+            112, 0, 0, 10, 7, 1, 5, 0, 65, 1, 26, 11,
+        ];
+        let mut configuration = wasmtime::Config::new();
+        configuration.consume_fuel(true).epoch_interruption(true);
+        let runtime = ComponentRuntime {
+            engine: Engine::new(&configuration)?,
+            explicit_interrupts: Arc::new(AtomicU64::new(0)),
+        };
+        let module = wasmtime::Module::new(runtime.engine(), STEP_MODULE)?;
+        let mut store = Store::new(runtime.engine(), ());
+        store.set_fuel(20)?;
+        let tick_budget = 1_000;
+        runtime.arm_epoch_deadline(&mut store, tick_budget);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+        let step = instance.get_typed_func::<(), ()>(&mut store, "step")?;
+        for _ in 0..tick_budget {
+            runtime.engine().increment_epoch();
+        }
+        step.call(&mut store, ())?;
+        let remaining_fuel = store.get_fuel()?;
+        runtime.increment_epoch();
+        let interrupted = step
+            .call(&mut store, ())
+            .expect_err("the explicit interrupt must trap");
+        assert_eq!(interrupted.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+        assert_eq!(store.get_fuel()?, remaining_fuel);
+
+        runtime.arm_epoch_deadline(&mut store, 1);
+        assert_eq!(store.get_fuel()?, remaining_fuel);
+        std::thread::sleep(COMPONENT_EPOCH_INTERVAL);
+        runtime.engine().increment_epoch();
+        let expired = step
+            .call(&mut store, ())
+            .expect_err("the elapsed deadline must trap");
+        assert_eq!(expired.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+        Ok(())
+    }
 
     #[test]
     fn jdtls_workspace_defaults_use_the_provider_host_and_preserve_overrides() {

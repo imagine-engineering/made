@@ -2233,7 +2233,8 @@ impl PluginHost {
         })?;
         // Host-side instantiation must not exhaust the metadata call phase's
         // epoch budget. Instantiation retains its deadline and fuel stays shared.
-        store.set_epoch_deadline(self.limits.epoch_deadline_ticks);
+        self.runtime
+            .arm_epoch_deadline(&mut store, self.limits.epoch_deadline_ticks);
         let mut instance = WasmPluginInstance {
             store,
             bindings,
@@ -2341,7 +2342,8 @@ impl PluginHost {
         store
             .set_fuel(self.limits.maximum_fuel)
             .map_err(|error| PluginError::ComponentCompilation(error.to_string()))?;
-        store.set_epoch_deadline(self.limits.epoch_deadline_ticks);
+        self.runtime
+            .arm_epoch_deadline(&mut store, self.limits.epoch_deadline_ticks);
         Ok(store)
     }
 
