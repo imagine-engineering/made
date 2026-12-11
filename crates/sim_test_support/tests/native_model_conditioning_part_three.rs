@@ -1944,7 +1944,7 @@ fn original_capture() -> Result<serde_json::Value, Box<dyn Error>> {
     );
     assert_eq!(
         value.get("format").and_then(serde_json::Value::as_str),
-        Some("comfy.source.conditioning-part-three.original-cpu-f32.v1")
+        Some("sim.source.conditioning-part-three.original-cpu-f32.v1")
     );
     assert_eq!(
         value.get("case_count").and_then(serde_json::Value::as_u64),
