@@ -62,6 +62,10 @@ AUTHORIZED_INTEGRATION_WRITES = {
         "Cargo.lock",
         "crates/sim_nodes/Cargo.toml",
     },
+    "comfy-parity-provider-component-anthropic": {
+        "Cargo.lock",
+        "crates/sim_plugin_host/Cargo.toml",
+    },
     "comfy-parity-provider-hermetic-component-harness": {
         "Cargo.lock",
         "crates/sim_plugin_host/Cargo.toml",

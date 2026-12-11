@@ -11526,6 +11526,15 @@ def provider_vendor_component_task(
             "crates/sim_test_support/fixtures/providers/common/source_multipart.json",
             "crates/sim_test_support/fixtures/providers/common/source_multipart.md",
         ])
+    if vendor == "anthropic":
+        integration_writes.extend([
+            "Cargo.lock",
+            "crates/sim_plugin_host/Cargo.toml",
+            "crates/sim_plugin_host/tests/provider_component_conformance.rs",
+            "crates/sim_plugin_host/tests/support/anthropic_private_worker.rs",
+            "crates/sim_plugin_sdk/src/sim_plugin_sdk.rs",
+            "crates/sim_test_support/parity/README.md",
+        ])
     if vendor == "wan":
         integration_writes.append("crates/sim_test_support/parity/ownership-policy.json")
     if vendor == "veo2":
@@ -15187,7 +15196,7 @@ def native_backend_dependency_ledger_current_lock_repair_task(
             "crates/sim_test_support/parity/tasks.md",
             "crates/sim_test_support/tests/provider_component_conformance.rs",
         ],
-        "The ledger's full Cargo.lock SHA-256 equals the checked-in lockfile after the latest serialized upstream workspace dependency update. The canonical validator enforces exact approved manifest and lockfile Write sets, including the provider worker-stream protocol, the Zed and collaboration all-target baseline correction's collab_ui manifest, and the serial visual decode then image-output codec integration leaves. It rejects any unscoped later dependency writer. It verifies workspace libc and limits the runtime's cap-fs-ext and cap-std file identity declarations to Windows. Every canonical Sim backend adapter package, version, source, target, feature, rationale, and typed-unavailable disposition remains unchanged. The ledger refresh leaves the root Cargo.lock and all manifests untouched, and the exact native-foundation dependency and packaged native-boundary tests pass with locked resolution. The Beeble alpha-video conformance test validates recorded cases and pinned provenance without reading the source tree; source hash verification remains in the development oracle.",
+        "The ledger's full Cargo.lock SHA-256 equals the checked-in lockfile after the latest serialized upstream workspace dependency update. The canonical validator enforces exact approved manifest and lockfile Write sets, including the provider worker-stream protocol, the Zed and collaboration all-target baseline correction's collab_ui manifest, the serial visual decode then image-output codec integration leaves, and the Anthropic private worker test's clock dependency. It rejects any unscoped later dependency writer. It verifies workspace libc and limits the runtime's cap-fs-ext and cap-std file identity declarations to Windows. Every canonical Sim backend adapter package, version, source, target, feature, rationale, and typed-unavailable disposition remains unchanged. The ledger refresh leaves the root Cargo.lock and all manifests untouched, and the exact native-foundation dependency and packaged native-boundary tests pass with locked resolution. The Beeble alpha-video conformance test validates recorded cases and pinned provenance without reading the source tree; source hash verification remains in the development oracle.",
         dependency,
         locked=True,
         feature_scoped=True,
