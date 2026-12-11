@@ -3112,6 +3112,210 @@ fn native_depth_anything_3_reduced_resources_execute_and_publish_typed_geometry(
 }
 
 #[test]
+fn val_node_closure_001() -> anyhow::Result<()> {
+    use anyhow::{Context as _, ensure};
+    use sim_nodes::{
+        INACTIVE_NODE_CATALOG, NODE_CONTRACT_CATALOG, NodeRegistry, ObjectInfoRegistry,
+        REGISTERED_NODE_CATALOG,
+    };
+    use sim_runtime::{
+        NativeNodeBindingDisposition, PromptCompileError, PromptCompiler,
+        generated_native_frontend_contracts,
+    };
+    use sim_types::PromptSubmission;
+
+    let catalog = NodeRegistry::built_in()?;
+    let object_info = ObjectInfoRegistry::from_node_registry(&catalog)?;
+    let default_frontend = generated_native_frontend_contracts(None)?;
+    let observe_profile = |provider: Option<Arc<dyn NativeDiffusionProvider>>| -> anyhow::Result<BTreeMap<String, Value>> {
+        let frontend = provider.is_none().then_some(&default_frontend);
+        let registry = generated_native_node_registry_projection(provider)?;
+        registry.validate_comprehensive_bindings()?;
+        ensure!(
+            frontend.is_none_or(|frontend| frontend.len() == registry.descriptor_len()),
+            "native frontend and runtime registries differ in size"
+        );
+        let compiler = PromptCompiler::new(&registry);
+        let validate_rejection = |name: &str, expected: PromptCompileError| -> anyhow::Result<()> {
+            let prompt: PromptSubmission = serde_json::from_value(json!({
+                "prompt": {"1": {"class_type": name, "inputs": {}}}
+            }))?;
+            let actual = compiler.compile(prompt).err();
+            ensure!(
+                actual.as_ref() == Some(&expected),
+                "{name} admission differed: {actual:?}"
+            );
+            Ok(())
+        };
+        let mut observations = BTreeMap::new();
+        for (name, catalog_node) in catalog.registered().iter().chain(catalog.inactive()) {
+            let source = object_info
+                .nodes()
+                .get(name)
+                .with_context(|| format!("{name} has no source object-info projection"))?;
+            ensure!(
+                source.feature_id == catalog_node.feature_id
+                    && source.source_schema.as_ref() == catalog.source_schema(name),
+                "{name} source projection differs"
+            );
+            let runtime = registry.descriptor(name);
+            if let Some(frontend) = frontend {
+                let presentation = frontend.get(name);
+                ensure!(presentation.is_some() == runtime.is_some(), "{name} is present in only one native projection");
+                if let Some(presentation) = presentation {
+                    ensure!(
+                        Some(&presentation.runtime) == runtime
+                            && presentation.graph.type_name == *name
+                            && Some(presentation.disposition) == registry.binding_disposition(name)
+                            && presentation.unavailable_reason.as_deref() == registry.unavailable_reason(name),
+                        "{name} frontend and runtime projections differ"
+                    );
+                }
+            }
+            let Some(runtime) = runtime else {
+                validate_rejection(
+                    name,
+                    PromptCompileError::UnknownNodeType {
+                        node: NodeId::from("1"),
+                        class_type: name.clone(),
+                    },
+                )?;
+                let (admission, behavior) = if catalog_node.is_registered() {
+                    ("missing_descriptor", "runtime_descriptor_missing")
+                } else {
+                    ensure!(
+                        source.inactive_reason.as_ref().is_some_and(|reason| !reason.is_empty()),
+                        "{name} has no source reason for its descriptor-only state"
+                    );
+                    ("descriptor_only", "source_inactive_rejected")
+                };
+                observations.insert(
+                    name.clone(),
+                    json!({
+                        "runtime_admission": admission,
+                        "compiler_rejection": "unknown_node_type",
+                        "behavior": behavior,
+                    }),
+                );
+                continue;
+            };
+            runtime
+                .validate_exact_schema_v2()
+                .with_context(|| format!("{name} has no exact runtime schema"))?;
+            let disposition = registry
+                .binding_disposition(name)
+                .with_context(|| format!("{name} has no runtime binding"))?;
+            let is_bound = registry.descriptor_is_bound(name);
+            let admission = match disposition {
+                NativeNodeBindingDisposition::Executable => {
+                    ensure!(
+                        catalog_node.is_registered() && is_bound,
+                        "{name} has an invalid executable binding"
+                    );
+                    "executable"
+                }
+                NativeNodeBindingDisposition::ProviderRequired
+                | NativeNodeBindingDisposition::Unavailable => {
+                    ensure!(!is_bound, "{name} has an unavailable execution binding");
+                    let reason = registry
+                        .unavailable_reason(name)
+                        .with_context(|| format!("{name} has no unavailable reason"))?;
+                    validate_rejection(
+                        name,
+                        PromptCompileError::UnavailableNode {
+                            node: NodeId::from("1"),
+                            class_type: name.clone(),
+                            reason: reason.to_owned(),
+                        },
+                    )?;
+                    match disposition {
+                        NativeNodeBindingDisposition::ProviderRequired => "provider_required",
+                        _ => "unavailable",
+                    }
+                }
+            };
+            let behavior = if catalog_node.is_registered() {
+                "source_execution_comparison_pending"
+            } else {
+                ensure!(
+                    admission == "unavailable",
+                    "{name} must remain descriptor-only"
+                );
+                "source_inactive_rejected"
+            };
+            observations.insert(
+                name.clone(),
+                json!({
+                    "runtime_admission": admission,
+                    "unavailable_reason": registry.unavailable_reason(name),
+                    "implementation_namespace": registry.binding_implementation_namespace(name),
+                    "runtime_schema_sha256": format!("{:x}", Sha256::digest(serde_json::to_vec(runtime)?)),
+                    "behavior": behavior,
+                }),
+            );
+        }
+
+        Ok(observations)
+    };
+    let default = observe_profile(None)?;
+    let diffusion_fixture = observe_profile(Some(Arc::new(NativeDiffusionFixture::checked_in())))?;
+    let cases = catalog
+        .registered()
+        .iter()
+        .chain(catalog.inactive())
+        .map(|(name, descriptor)| {
+            let source = object_info
+                .nodes()
+                .get(name)
+                .with_context(|| format!("{name} is absent from source object-info"))?;
+            let default = default
+                .get(name)
+                .with_context(|| format!("{name} is absent from the default profile report"))?;
+            let diffusion_fixture = diffusion_fixture
+                .get(name)
+                .with_context(|| format!("{name} is absent from the diffusion profile report"))?;
+            Ok((
+                name,
+                json!({
+                    "feature_id": descriptor.feature_id,
+                    "registered": descriptor.is_registered(),
+                    "source_object_info_sha256": format!("{:x}", Sha256::digest(serde_json::to_vec(source)?)),
+                    "profiles": {"default": default, "diffusion_fixture": diffusion_fixture},
+                }),
+            ))
+        })
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+
+    if let Some(path) = std::env::var_os("SIM_NODE_CLOSURE_RECEIPT") {
+        let fixture_digests = [
+            ("backend-nodes.csv", REGISTERED_NODE_CATALOG.as_bytes()),
+            (
+                "backend-inactive-nodes.csv",
+                INACTIVE_NODE_CATALOG.as_bytes(),
+            ),
+            ("backend-node-contracts.json", NODE_CONTRACT_CATALOG),
+        ]
+        .into_iter()
+        .map(|(name, bytes)| (name, format!("{:x}", Sha256::digest(bytes))))
+        .collect::<BTreeMap<_, _>>();
+        let report = json!({
+            "validation_id": "VAL-NODE-CLOSURE-001",
+            "fixture_digests": fixture_digests,
+            "environment": {
+                "operating_system": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "backend_identity": "native-rust-cpu-registry-projection",
+                "frontend_projection": "default",
+                "diffusion_provider": "checked_in_test_fixture",
+            },
+            "cases": cases,
+        });
+        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn generated_registry_frontend_compiler_and_worker_dispatch_share_one_path()
 -> Result<(), Box<dyn Error>> {
     let registry = generated_native_node_registry_projection(None)?;

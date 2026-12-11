@@ -23,8 +23,15 @@ catalogs. Inventory counts, task IDs and parity completion states are retained;
 refreshing this table is not a new parity or live-service qualification.
 
 Run `python3 crates/sim_test_support/parity/validate_node_closure.py` for the final
-node closure gate. The runner requires a passing closure test and a fresh
-`val-node-closure-001.json` receipt with case results.
+node closure gate. The runner checks every catalog row against the default
+registry and the registry with the checked-in diffusion fixture. It checks
+the default frontend projection and exercises the production prompt compiler
+for absent and unavailable nodes.
+
+The fresh `comfy-parity/val-node-closure-001.json` receipt under the Cargo
+target directory records each profile's result and identifies missing
+descriptors and pending source-behavior comparisons. The command exits
+nonzero while either gap remains.
 
 Run `python3 crates/sim_test_support/parity/validate_media.py` from a checkout
 with the pinned source fixtures. The report under `target/comfy-parity/`
