@@ -1,7 +1,8 @@
 #[cfg(not(test))]
 use futures::AsyncReadExt as _;
 #[cfg(not(test))]
-use gpui::{App, BackgroundExecutor};
+use gpui::App;
+use gpui::BackgroundExecutor;
 #[cfg(not(test))]
 use http_client::{AsyncBody, HttpClient, Request, http};
 use sim_model::{ModelStore, ParserLimits};
@@ -17,7 +18,6 @@ use sim_runtime::{
     SharedAssetService, WorkerLaunchConfig,
 };
 use sim_tensor::{RngAlgorithm, RngProfileVersion};
-#[cfg(not(test))]
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -69,6 +69,7 @@ pub fn private_worker_services(
     cx: &mut App,
 ) -> Result<SimPluginServices, ComponentHostError> {
     let credentials = credential_bridge(cx);
+    let executor = cx.background_executor().clone();
     let clock: Arc<dyn clock::SystemClock> = Arc::new(clock::RealSystemClock);
     let cost_issuer = Arc::new(
         ProviderCostAcceptanceIssuer::generate(clock.utc_now())
@@ -87,9 +88,12 @@ pub fn private_worker_services(
             .map_err(component_boundary_error)?,
         Arc::new(SimProviderActuator {
             client: cx.http_client(),
-            executor: cx.background_executor().clone(),
+            executor: executor.clone(),
         }),
-        Arc::new(SimCredentialActuator { credentials }),
+        Arc::new(SimCredentialActuator {
+            credentials,
+            executor,
+        }),
         clock,
         PluginRngPolicy::new(
             RngProfileVersion::V2,
@@ -214,32 +218,47 @@ impl CredentialPresenceActuator for DenyOnlyCredentialActuator {
     }
 }
 
-#[cfg(not(test))]
 struct CredentialCommand {
     secret_id: String,
     response: async_channel::Sender<Result<Option<Vec<u8>>, String>>,
 }
 
-#[cfg(not(test))]
 #[derive(Clone)]
 struct CredentialBridge {
     commands: async_channel::Sender<CredentialCommand>,
 }
 
-#[cfg(not(test))]
 impl CredentialBridge {
-    fn read(&self, secret_id: &str) -> Result<Option<Vec<u8>>, PluginServiceActuatorError> {
-        let (response, result) = async_channel::bounded(1);
-        self.commands
-            .send_blocking(CredentialCommand {
-                secret_id: secret_id.to_owned(),
-                response,
-            })
-            .map_err(|_| PluginServiceActuatorError::new("credential bridge is unavailable"))?;
-        result
-            .recv_blocking()
-            .map_err(|_| PluginServiceActuatorError::new("credential response is unavailable"))?
-            .map_err(PluginServiceActuatorError::new)
+    async fn read(
+        &self,
+        secret_id: &str,
+        check_active: impl Fn() -> Result<(), PluginServiceActuatorError>,
+        executor: &BackgroundExecutor,
+    ) -> Result<Option<Vec<u8>>, PluginServiceActuatorError> {
+        run_plugin_operation(
+            async {
+                let (response, result) = async_channel::bounded(1);
+                self.commands
+                    .send(CredentialCommand {
+                        secret_id: secret_id.to_owned(),
+                        response,
+                    })
+                    .await
+                    .map_err(|_| {
+                        PluginServiceActuatorError::new("credential bridge is unavailable")
+                    })?;
+                result
+                    .recv()
+                    .await
+                    .map_err(|_| {
+                        PluginServiceActuatorError::new("credential response is unavailable")
+                    })?
+                    .map_err(PluginServiceActuatorError::new)
+            },
+            check_active,
+            executor,
+        )
+        .await
     }
 }
 
@@ -249,6 +268,10 @@ fn credential_bridge(cx: &mut App) -> CredentialBridge {
     let (commands, receiver) = async_channel::bounded::<CredentialCommand>(64);
     cx.spawn(async move |cx| {
         while let Ok(command) = receiver.recv().await {
+            if command.response.is_closed() {
+                continue;
+            }
+            // The platform lookup may outlive its caller, so keep lookups serialized.
             let result = credentials
                 .read_credentials(&command.secret_id, cx)
                 .await
@@ -266,6 +289,7 @@ fn credential_bridge(cx: &mut App) -> CredentialBridge {
 #[cfg(not(test))]
 struct SimCredentialActuator {
     credentials: CredentialBridge,
+    executor: BackgroundExecutor,
 }
 
 #[cfg(not(test))]
@@ -276,10 +300,12 @@ impl CredentialPresenceActuator for SimCredentialActuator {
         context: &PluginServiceOperationContext<'_>,
     ) -> Result<bool, PluginServiceActuatorError> {
         check_context(context)?;
-        let present = self
-            .credentials
-            .read(request.secret_id().as_str())?
-            .is_some();
+        let present = smol::block_on(self.credentials.read(
+            request.secret_id().as_str(),
+            || check_context(context),
+            &self.executor,
+        ))?
+        .is_some();
         check_context(context)?;
         Ok(present)
     }
@@ -290,10 +316,12 @@ impl CredentialPresenceActuator for SimCredentialActuator {
         context: &PluginServiceOperationContext<'_>,
     ) -> Result<Option<SecretValue>, PluginServiceActuatorError> {
         check_context(context)?;
-        let secret = self
-            .credentials
-            .read(request.secret_id().as_str())?
-            .map(SecretValue::new);
+        let secret = smol::block_on(self.credentials.read(
+            request.secret_id().as_str(),
+            || check_context(context),
+            &self.executor,
+        ))?
+        .map(SecretValue::new);
         check_context(context)?;
         Ok(secret)
     }
@@ -384,15 +412,34 @@ fn block_on_provider_operation<T, E>(
 where
     E: std::fmt::Display,
 {
-    smol::block_on(smol::future::race(
+    smol::block_on(run_plugin_operation(
+        operation,
+        || check_context(context),
+        executor,
+    ))
+}
+
+async fn run_plugin_operation<T, E>(
+    operation: impl Future<Output = Result<T, E>>,
+    check_active: impl Fn() -> Result<(), PluginServiceActuatorError>,
+    executor: &BackgroundExecutor,
+) -> Result<T, PluginServiceActuatorError>
+where
+    E: std::fmt::Display,
+{
+    check_active()?;
+    let result = smol::future::race(
         async { operation.await.map_err(component_actuator_error) },
         async {
             loop {
-                context.check_active().map_err(component_actuator_error)?;
+                check_active()?;
                 executor.timer(Duration::from_millis(5)).await;
             }
         },
-    ))
+    )
+    .await;
+    check_active()?;
+    result
 }
 
 #[cfg(not(test))]
@@ -408,7 +455,111 @@ fn component_boundary_error(error: impl std::fmt::Display) -> ComponentHostError
     ComponentHostError::ExecutionBoundary(error.to_string())
 }
 
-#[cfg(not(test))]
 fn component_actuator_error(error: impl std::fmt::Display) -> PluginServiceActuatorError {
     PluginServiceActuatorError::new(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CredentialBridge, CredentialCommand, PluginServiceActuatorError};
+    use gpui::TestAppContext;
+    use sim_types::CancellationToken;
+    use std::time::Duration;
+
+    #[gpui::test]
+    async fn native_sim_credential_request_cancellation_closes_reply(cx: &mut TestAppContext) {
+        let executor = &cx.background_executor;
+        let (commands, pending) = async_channel::bounded(1);
+        let bridge = CredentialBridge { commands };
+        let cancellation = CancellationToken::default();
+        let operation = bridge.read(
+            "fixture-credential",
+            || {
+                cancellation
+                    .check()
+                    .map_err(|error| PluginServiceActuatorError::new(error.to_string()))
+            },
+            executor,
+        );
+        let (result, command) = futures::join!(
+            smol::future::race(operation, async {
+                executor.timer(Duration::from_secs(1)).await;
+                Err(PluginServiceActuatorError::new(
+                    "credential fixture timed out",
+                ))
+            }),
+            async {
+                let command = pending.recv().await.expect("credential command");
+                assert!(cancellation.cancel());
+                command
+            },
+        );
+        assert_eq!(
+            result.expect_err("cancelled credential lookup").message(),
+            "operation was cancelled"
+        );
+        assert!(command.response.is_closed());
+
+        let (result, ()) = futures::join!(
+            bridge.read("fixture-credential", || Ok(()), executor),
+            async {
+                let command = pending.recv().await.expect("retry credential command");
+                assert_eq!(command.secret_id, "fixture-credential");
+                command
+                    .response
+                    .send(Ok(Some(vec![42])))
+                    .await
+                    .expect("credential response");
+            },
+        );
+        assert_eq!(result.expect("credential retry"), Some(vec![42]));
+    }
+
+    #[gpui::test]
+    async fn native_sim_credential_request_deadline_bounds_full_queue(cx: &mut TestAppContext) {
+        let executor = &cx.background_executor;
+        let (commands, pending) = async_channel::bounded(1);
+        let (response, _queued_reply) = async_channel::bounded(1);
+        assert!(
+            commands
+                .try_send(CredentialCommand {
+                    secret_id: "already-queued".to_owned(),
+                    response,
+                })
+                .is_ok()
+        );
+        let bridge = CredentialBridge { commands };
+        let deadline = executor.now() + Duration::from_millis(20);
+        let operation = bridge.read(
+            "fixture-credential",
+            || {
+                if executor.now() >= deadline {
+                    return Err(PluginServiceActuatorError::new(
+                        "credential fixture deadline exceeded",
+                    ));
+                }
+                Ok(())
+            },
+            executor,
+        );
+        let result = smol::future::race(operation, async {
+            executor.timer(Duration::from_secs(1)).await;
+            Err(PluginServiceActuatorError::new(
+                "credential fixture timed out",
+            ))
+        })
+        .await;
+        assert_eq!(
+            result.expect_err("expired credential lookup").message(),
+            "credential fixture deadline exceeded"
+        );
+        assert_eq!(
+            pending.try_recv().expect("original command").secret_id,
+            "already-queued"
+        );
+        assert!(matches!(
+            pending.try_recv(),
+            Err(async_channel::TryRecvError::Empty)
+        ));
+    }
 }

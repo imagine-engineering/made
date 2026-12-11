@@ -11652,7 +11652,19 @@ fn run_ownership_validation(
             "secret_id_delegates_to_the_existing_credentials_provider",
             zed_plugin_services.contains("zed_credentials_provider::global(cx)")
                 && zed_plugin_services.contains(".read_credentials(&command.secret_id, cx)")
-                && zed_plugin_services.contains(".read(request.secret_id().as_str())?")
+                && zed_plugin_services
+                    .matches(concat!(
+                        "smol::block_on(self.credentials.read(\n",
+                        "            request.secret_id().as_str(),\n",
+                        "            || check_context(context),\n",
+                        "            &self.executor,\n",
+                        "        ))?"
+                    ))
+                    .count()
+                    == 2
+                && zed_plugin_services.contains("if command.response.is_closed()")
+                && !zed_plugin_services.contains(".send_blocking(")
+                && !zed_plugin_services.contains(".recv_blocking(")
                 && zed_plugin_services
                     .contains("impl CredentialPresenceActuator for SimCredentialActuator")
                 && !zed_plugin_services.contains("fs::write")
