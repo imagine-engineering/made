@@ -4245,16 +4245,7 @@ impl NativeNodeContext {
         source_frame_count: u64,
         maximum_pixels: u64,
     ) -> Result<Vec<u8>, NativeNodeFailure> {
-        let failure = |message: String| NativeNodeFailure {
-            code: "provider_video_preparation_failed".to_owned(),
-            message,
-            kind: if self.cancellation.is_cancelled() {
-                NativeNodeFailureKind::Interrupted
-            } else {
-                NativeNodeFailureKind::Failure
-            },
-            retryable: false,
-        };
+        let failure = |message: String| self.provider_video_preparation_failure(message);
         self.cancellation
             .check()
             .map_err(|error| failure(error.to_string()))?;
@@ -4302,12 +4293,43 @@ impl NativeNodeContext {
             )
             .map_err(|error| failure(error.to_string()))?,
         );
-        let encoded_frame_rate = sim_media::source_rounded_rational_frame_rate(frame_rate)
+        self.encode_provider_component_video(video, service, &execution)
+            .await
+    }
+
+    pub async fn prepare_provider_source_video(
+        &self,
+        video: Arc<NativeVideoPayload>,
+    ) -> Result<Vec<u8>, NativeNodeFailure> {
+        self.cancellation
+            .check()
+            .map_err(|error| self.provider_video_preparation_failure(error))?;
+        let service = self
+            .component_h264_mp4_backing_service()
+            .map_err(|error| self.provider_video_preparation_failure(error))?;
+        let compute = self
+            .compute_session()
+            .map_err(|error| self.provider_video_preparation_failure(error))?;
+        let execution = compute
+            .execution_context(self)
+            .map_err(|error| self.provider_video_preparation_failure(error))?;
+        self.encode_provider_component_video(video, service, &execution)
+            .await
+    }
+
+    async fn encode_provider_component_video(
+        &self,
+        video: Arc<NativeVideoPayload>,
+        service: &dyn NativeComponentH264Mp4BackingService,
+        execution: &ExecutionContext<'_>,
+    ) -> Result<Vec<u8>, NativeNodeFailure> {
+        let failure = |message: String| self.provider_video_preparation_failure(message);
+        let encoded_frame_rate = sim_media::source_rounded_rational_frame_rate(video.frame_rate())
             .map_err(|error| failure(error.to_string()))?;
         let request = NativeComponentH264Mp4BackingRequest::checked(video.clone())
             .map_err(|error| failure(error.to_string()))?;
         let result = service
-            .encode_backing(request, &execution)
+            .encode_backing(request, execution)
             .await
             .map_err(|error| {
                 let mut failure = failure(error.to_string());
@@ -4327,11 +4349,11 @@ impl NativeNodeContext {
             .ok_or_else(|| failure("codec returned video components".to_owned()))?;
         if encoded.source_video_sha256() != video.semantic_digest_sha256()
             || encoded.dimensions() != video.dimensions()
-            || encoded.frame_count() != source_frame_count
+            || encoded.frame_count() != video.frame_count()
             || encoded.frame_rate() != encoded_frame_rate
-            || encoded.bit_depth() != NativeVideoBitDepth::Eight
+            || encoded.bit_depth() != video.bit_depth()
         {
-            return Err(failure("codec returned unrelated alpha video".to_owned()));
+            return Err(failure("codec returned unrelated video".to_owned()));
         }
         let bytes = encoded
             .bytes()
@@ -4342,6 +4364,19 @@ impl NativeNodeContext {
             .check()
             .map_err(|error| failure(error.to_string()))?;
         Ok(bytes)
+    }
+
+    fn provider_video_preparation_failure(&self, error: impl fmt::Display) -> NativeNodeFailure {
+        NativeNodeFailure {
+            code: "provider_video_preparation_failed".to_owned(),
+            message: error.to_string(),
+            kind: if self.cancellation.is_cancelled() {
+                NativeNodeFailureKind::Interrupted
+            } else {
+                NativeNodeFailureKind::Failure
+            },
+            retryable: false,
+        }
     }
 
     fn provider_image_preparation_failure(&self, error: impl fmt::Display) -> NativeNodeFailure {

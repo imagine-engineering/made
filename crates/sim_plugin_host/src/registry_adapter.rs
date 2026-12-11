@@ -1104,6 +1104,7 @@ async fn prepare_beeble_video_media(
     imported_handles: &ImportedHandles,
     context: &NativeNodeContext,
 ) -> Result<(), NativeNodeFailure> {
+    const MAXIMUM_PIXELS: u64 = 2_770_000;
     if node.id != "BeebleSwitchXVideoEdit" {
         return Ok(());
     }
@@ -1135,33 +1136,54 @@ async fn prepare_beeble_video_media(
     if video.frame_count() > 240 {
         return Err(invalid_value("video frame count exceeds 240"));
     }
-    let Some(Some(mask_values)) = inputs.values.get("alpha_mask") else {
-        return Ok(());
-    };
-    let [mask_value] = mask_values.as_slice() else {
-        return Err(invalid_value("alpha_mask"));
-    };
-    let mask = resolve(mask_value, "alpha_mask", NativeHandleKind::Mask, "MASK")?;
-    let NativeStoredPayload::Tensor(mask) = mask.as_ref() else {
-        return Err(invalid_value("alpha_mask"));
-    };
-    let bytes = context
-        .prepare_provider_mask_video(
-            mask.tensor(),
-            video.frame_rate(),
-            video.frame_count(),
-            2_770_000,
-        )
-        .await?;
-    let source_digest =
-        hex_digest(&Sha256::digest(mask_value.abi_bytes().map_err(plugin_failure)?).into());
+    let (width, height) = video.dimensions();
+    if width
+        .checked_mul(height)
+        .is_none_or(|pixels| pixels > MAXIMUM_PIXELS)
+    {
+        return Err(invalid_value(
+            "Beeble source video requires native downscaling",
+        ));
+    }
+    let source_value_digest =
+        hex_digest(&Sha256::digest(source_value.abi_bytes().map_err(plugin_failure)?).into());
+    if let Some(Some(mask_values)) = inputs.values.get("alpha_mask") {
+        let [mask_value] = mask_values.as_slice() else {
+            return Err(invalid_value("alpha_mask"));
+        };
+        let mask = resolve(mask_value, "alpha_mask", NativeHandleKind::Mask, "MASK")?;
+        let NativeStoredPayload::Tensor(mask) = mask.as_ref() else {
+            return Err(invalid_value("alpha_mask"));
+        };
+        let bytes = context
+            .prepare_provider_mask_video(
+                mask.tensor(),
+                video.frame_rate(),
+                video.frame_count(),
+                MAXIMUM_PIXELS,
+            )
+            .await?;
+        let source_digest =
+            hex_digest(&Sha256::digest(mask_value.abi_bytes().map_err(plugin_failure)?).into());
+        let content_digest = hex_digest(&Sha256::digest(&bytes).into());
+        inputs
+            .register_media_batch_item(
+                "alpha_mask",
+                0,
+                0,
+                InvocationMediaContent::new("video/mp4", source_digest, content_digest, bytes),
+            )
+            .map_err(plugin_failure)?;
+    }
+
+    let bytes = context.prepare_provider_source_video(video.clone()).await?;
     let content_digest = hex_digest(&Sha256::digest(&bytes).into());
     inputs
         .register_media_batch_item(
-            "alpha_mask",
+            "video",
             0,
             0,
-            InvocationMediaContent::new("video/mp4", source_digest, content_digest, bytes),
+            InvocationMediaContent::new("video/mp4", source_value_digest, content_digest, bytes),
         )
         .map_err(plugin_failure)
 }

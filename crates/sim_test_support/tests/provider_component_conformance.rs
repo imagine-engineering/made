@@ -93,14 +93,14 @@ mod beeble_alpha {
         })
     }
     #[derive(Debug)]
-    struct RecordingAlphaCodec {
+    struct RecordingVideoCodec {
         identity: sim_nodes::NativeComponentH264Mp4BackingServiceIdentity,
         backend: Arc<CpuBackend>,
         observed: std::sync::Mutex<Vec<Arc<sim_media::NativeVideoPayload>>>,
         outcome: std::sync::atomic::AtomicU8,
     }
 
-    impl sim_nodes::NativeComponentH264Mp4BackingService for RecordingAlphaCodec {
+    impl sim_nodes::NativeComponentH264Mp4BackingService for RecordingVideoCodec {
         fn identity(&self) -> &sim_nodes::NativeComponentH264Mp4BackingServiceIdentity {
             &self.identity
         }
@@ -151,7 +151,8 @@ mod beeble_alpha {
                     if self.outcome.load(std::sync::atomic::Ordering::SeqCst) == 3 {
                         (30, 1)
                     } else {
-                        (2_997, 100)
+                        sim_media::source_rounded_rational_frame_rate(video.frame_rate())
+                            .map_err(|_| Error::InvalidRequest)?
                     },
                     video.frame_count(),
                 )
@@ -164,6 +165,7 @@ mod beeble_alpha {
     #[test]
     fn beeble_video_frame_limit_applies_without_custom_alpha() -> Result<(), Box<dyn Error>> {
         use sim_media::{NativeVideoBitDepth, NativeVideoPayload};
+        use sim_nodes::{NativeNodeComputeSession, NativeNodeServiceIdentity, NativeNodeServices};
         use sim_runtime::NativeHandleStoreGeneration;
         use sim_tensor::ImageTensor;
 
@@ -187,12 +189,19 @@ mod beeble_alpha {
             .descriptor(&node.id)
             .ok_or("missing Beeble descriptor")?;
         let (backend, authority) = CpuWorkspaceAuthority::create_backend(16 * 1024)?;
+        let backend = Arc::new(backend);
         let cancellation = CancellationToken::default();
-        let execution = backend.execution_context(
-            StreamId::DEFAULT,
-            authority.authorize_workspace(8 * 1024)?,
-            &cancellation,
-        );
+        let scratch = authority.authorize_workspace(8 * 1024)?;
+        let execution =
+            backend.execution_context(StreamId::DEFAULT, scratch.clone(), &cancellation);
+        let codec = Arc::new(RecordingVideoCodec {
+            identity: sim_nodes::NativeComponentH264Mp4BackingServiceIdentity::checked(
+                "b".repeat(64),
+            )?,
+            backend: backend.clone(),
+            observed: Default::default(),
+            outcome: Default::default(),
+        });
         let generation = NativeHandleStoreGeneration::with_capacities(2, 16 * 1024)?;
         let attempt = AttemptId(Uuid::from_u128(0x43650));
         let store = generation.handle_store_for_attempt(attempt);
@@ -221,17 +230,27 @@ mod beeble_alpha {
                 store.publish(NativeStoredPayload::Video(Arc::new(video)), &cancellation)?,
             ));
         }
-        let context = NativeNodeContext::new(
+        let node_id = NodeId::from("beeble-video-frame-limit");
+        let compute = NativeNodeComputeSession::checked(
+            NativeNodeServiceIdentity::checked(Uuid::from_u128(0x43652), attempt, node_id.clone())?,
+            backend,
+            StreamId::DEFAULT,
+            &scratch,
+        )?;
+        let context = NativeNodeContext::new_with_services(
             PromptId(Uuid::from_u128(0x43651)),
             attempt,
-            NodeId::from("beeble-video-frame-limit"),
+            node_id,
             cancellation.clone(),
-            authority.authorize_workspace(0)?,
+            scratch.clone(),
             store,
+            NativeNodeServices::checked(None, None, Some(compute))?
+                .with_component_h264_mp4_backing(codec.clone())?,
         )?;
         let resident_bytes = generation.resident_bytes();
         for mode in ["auto", "fill"] {
             for (frame_count, video) in videos.iter().chain(videos.iter().take(1)) {
+                let before = codec.observed.lock().map_err(|_| "poisoned codec")?.len();
                 let result = smol::block_on(prepare_native_provider_invocation(
                     &node,
                     descriptor,
@@ -265,9 +284,22 @@ mod beeble_alpha {
                         .ok_or("oversized source passed without custom alpha")?;
                     assert_eq!(failure.kind, NativeNodeFailureKind::Failure);
                     assert!(failure.message.contains("240"));
+                    assert_eq!(
+                        codec.observed.lock().map_err(|_| "poisoned codec")?.len(),
+                        before
+                    );
                 } else {
-                    result?;
+                    let prepared = result?;
+                    let input_json = serde_json::to_value(&prepared.inputs)?;
+                    assert!(input_json.pointer("/media_batches/video/0/0").is_some());
+                    let observed = codec.observed.lock().map_err(|_| "poisoned codec")?;
+                    assert_eq!(observed.len(), before + 1);
+                    assert_eq!(
+                        observed.last().ok_or("missing source video")?.frame_count(),
+                        240
+                    );
                 }
+                assert_eq!(scratch.in_use_bytes(), 0);
                 assert_eq!(generation.len(), 2);
                 assert_eq!(generation.resident_bytes(), resident_bytes);
             }
@@ -338,7 +370,7 @@ mod beeble_alpha {
         );
         let (backend, authority) = CpuWorkspaceAuthority::create_backend(8 * 1024 * 1024)?;
         let backend = Arc::new(backend);
-        let codec = Arc::new(RecordingAlphaCodec {
+        let codec = Arc::new(RecordingVideoCodec {
             identity: sim_nodes::NativeComponentH264Mp4BackingServiceIdentity::checked(
                 "c".repeat(64),
             )?,
@@ -534,6 +566,40 @@ mod beeble_alpha {
                 .get("content_sha256")
                 .and_then(serde_json::Value::as_str),
             Some(hex_digest(&Sha256::digest(&bytes).into()).as_str())
+        );
+        let source_attachment = input_json
+            .pointer("/media_batches/video/0/0")
+            .ok_or("missing source MP4")?;
+        let source_value: PluginValue = serde_json::from_value(
+            input_json
+                .pointer("/values/video/0")
+                .ok_or("missing video identity")?
+                .clone(),
+        )?;
+        assert_eq!(
+            source_attachment
+                .get("media_type")
+                .and_then(serde_json::Value::as_str),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            source_attachment
+                .get("source_value_sha256")
+                .and_then(serde_json::Value::as_str),
+            Some(hex_digest(&Sha256::digest(source_value.abi_bytes()?).into()).as_str())
+        );
+        let source_bytes: Vec<u8> = serde_json::from_value(
+            source_attachment
+                .get("bytes")
+                .ok_or("missing source video bytes")?
+                .clone(),
+        )?;
+        assert_eq!(source_bytes, b"recording codec boundary");
+        assert_eq!(
+            source_attachment
+                .get("content_sha256")
+                .and_then(serde_json::Value::as_str),
+            Some(hex_digest(&Sha256::digest(&source_bytes).into()).as_str())
         );
         let (limited_backend, limited_authority) = CpuWorkspaceAuthority::create_backend(128)?;
         let limited_backend = Arc::new(limited_backend);
