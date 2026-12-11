@@ -22153,7 +22153,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_worker --all-targets",
             "CARGO_INCREMENTAL=0 cargo test --locked -p sim_test_support --all-targets",
             "./script/clippy -p sim_model -p sim_tensor -p sim_worker -p sim_test_support",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ]
     elif identifier in {
         "comfy-parity-weight-adapter-runtime-bypass",
