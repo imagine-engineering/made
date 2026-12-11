@@ -24884,6 +24884,8 @@ def validation_runner(identifier: str) -> str:
         return "cargo test -p sim_test_support val_ownership_001"
     if identifier == "VAL-LEGACY-ENGINE-001":
         return "cargo test --locked -p sim_test_support --test no_python_engine val_legacy_engine_001"
+    if identifier == "VAL-NODE-CLOSURE-001":
+        return "python3 crates/sim_test_support/parity/validate_node_closure.py"
     if identifier == "VAL-NODE-REGISTRY-001":
         return "cargo test -p sim_nodes val_node_registry_001"
     if identifier == "VAL-MODEL-REGISTRY-001":
