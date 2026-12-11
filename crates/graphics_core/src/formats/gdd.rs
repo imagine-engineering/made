@@ -1370,6 +1370,11 @@ impl GddCanvasPathHandle {
     }
 }
 
+pub enum GddCanvasPathPointTarget<'a> {
+    Anchor(&'a GddCanvasPathAnchor),
+    Handle(&'a GddCanvasPathHandle),
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct GddCanvasPathHandleModifiers {
     pub equidistant: bool,
@@ -1768,12 +1773,13 @@ impl GddCanvasPathDragGesture {
         if group.len() != points.len() {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
+        let has_segments = self.segment_selection().next().is_some();
         if extend {
             group.insert(point);
+        } else if has_segments && !group.contains(&point) {
+            group = HashSet::from([point]);
         }
-        if (!extend && group.len() < 2 && self.segment_selection().next().is_none())
-            || !group.contains(&point)
-        {
+        if (!extend && group.len() < 2 && !has_segments) || !group.contains(&point) {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
         let vector = self
@@ -1795,6 +1801,9 @@ impl GddCanvasPathDragGesture {
             }
         }
         for &point in points {
+            if point.get_position(&vector).is_none() {
+                return Err(GddArchiveError::InvalidPathAnchorGeometry);
+            }
             self.shape.select_point_by_layer_and_id(point, self.layer);
         }
         Ok(group)
@@ -12133,12 +12142,12 @@ impl InspectedGddV1 {
         Ok(gesture)
     }
 
-    pub fn start_canvas_path_anchor_segment_move(
+    pub fn start_canvas_path_point_segment_move(
         &self,
         document: &DocumentMessageHandler,
         artwork: &GddCanvasArtworkHit,
-        (anchor, selected_points, selected_segments): (
-            &GddCanvasPathAnchor,
+        (target, selected_points, selected_segments): (
+            GddCanvasPathPointTarget<'_>,
             &[ManipulatorPointId],
             &[SegmentId],
         ),
@@ -12146,13 +12155,23 @@ impl InspectedGddV1 {
         pointer: GddCanvasPathPointer,
         handle_overlay: PathOverlayMode,
     ) -> Result<GddCanvasPathDragGesture, GddArchiveError> {
-        if !Arc::ptr_eq(&anchor.snapshot, &self.snapshot) {
+        let (snapshot, storage_id, point) = match target {
+            GddCanvasPathPointTarget::Anchor(anchor) => (
+                &anchor.snapshot,
+                anchor.storage_id,
+                ManipulatorPointId::Anchor(anchor.point),
+            ),
+            GddCanvasPathPointTarget::Handle(handle) => {
+                (&handle.snapshot, handle.storage_id, handle.point)
+            }
+        };
+        if !Arc::ptr_eq(snapshot, &self.snapshot) {
             return Err(GddArchiveError::StaleGraphNode);
         }
         let mut gesture = self.prepare_canvas_path_drag(
             document,
             artwork,
-            anchor.storage_id,
+            storage_id,
             context.viewport.size().into_dvec2(),
             context.viewport.scale(),
             pointer,
@@ -12168,25 +12187,29 @@ impl InspectedGddV1 {
             return Err(GddArchiveError::UnsupportedCanvasPathTransform);
         }
         let layer = gesture.layer;
-        let state = gesture.shape.selected_shape_state.entry(layer).or_default();
-        for &segment in &segments {
-            state.select_segment(segment);
-        }
-        let points = gesture.seed_group(
-            ManipulatorPointId::Anchor(anchor.point),
-            selected_points,
-            pointer.shift,
-        )?;
         let vector = document
             .network_interface
             .compute_modified_vector(layer)
             .ok_or(GddArchiveError::UnsupportedCanvasPathTransform)?;
-        gesture.allow_segment_endpoint_moves(&vector, &segments, &points)?;
+        let state = gesture.shape.selected_shape_state.entry(layer).or_default();
+        for &segment in &segments {
+            if vector.segment_points_from_id(segment).is_none() {
+                return Err(GddArchiveError::StaleGraphNode);
+            }
+            state.select_segment(segment);
+        }
+        let points = gesture.seed_group(point, selected_points, pointer.shift)?;
+        let active_segments = if pointer.shift || selected_points.contains(&point) {
+            segments
+        } else {
+            BTreeSet::new()
+        };
+        gesture.allow_segment_endpoint_moves(&vector, &active_segments, &points)?;
         gesture.dispatch(source_canvas_path_pointer_move(), pointer)?;
         gesture.dispatch(PathToolMessage::Overlays { context }, pointer)?;
         gesture.dispatch(source_canvas_path_mouse_down(), pointer)?;
         if gesture.selection().collect::<HashSet<_>>() != points
-            || gesture.segment_selection().collect::<BTreeSet<_>>() != segments
+            || gesture.segment_selection().collect::<BTreeSet<_>>() != active_segments
         {
             return Err(GddArchiveError::UnsupportedCanvasPathTransform);
         }
