@@ -25,17 +25,17 @@ const ORACLE_FIXTURE: &[u8] = include_bytes!(
     "../../../crates/sim_test_support/parity/fixtures/quant-linear-source-oracle.json"
 );
 const ORACLE_FIXTURE_SHA256: &str =
-    "428ae962313cfd2444ff153efeedb4fbe6bfd3d527050ce68c4a80393aff014c";
+    "c5a52f4ed00d71319b4ca118a41584b48b15edbc31ccebd9fd009b7113947bb7";
 const ORACLE_GENERATOR: &[u8] = include_bytes!(
     "../../../crates/sim_test_support/parity/oracles/generate_quant_linear_oracle.py"
 );
 const ORACLE_GENERATOR_SHA256: &str =
-    "ef6d041fac852fef6de6052a816e5317e129d19d42737af9efb0aae05e19b387";
+    "48359a0478dd055a9607a066885039b6ca903f96d927534d9534fcb82bec0b1d";
 const ORACLE_MANIFEST: &[u8] = include_bytes!(
     "../../../crates/sim_test_support/parity/oracles/quant_linear_oracle_manifest.json"
 );
 const ORACLE_MANIFEST_SHA256: &str =
-    "0f1dc92eb5987737003e536f5a9841b8d0893e6ba3d028243fce39a5df5940dd";
+    "cf9f4b9e8107c05b262f44e8a408b573ebc957df0c78ae0b709c765ee3f90b66";
 
 #[derive(Debug, Deserialize)]
 struct OracleInputs {
@@ -412,24 +412,24 @@ fn source_oracle_fixture_is_pinned_and_declares_the_exact_callable_contract()
         "1b3ec473cbc22443afedce5567e5a1bdf9618944e3b0aec78b3061758848332b"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["torch"]["record_sha256"],
-        "afed3d2c56b90ca742f83433f791ff1f0e7433eb4faa1a25bc6695d3af51d40d"
+        fixture["oracle"]["dependencies"]["torch"]["wheel_archive_filename"],
+        "torch-2.10.0-2-cp312-none-macosx_11_0_arm64.whl"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["torch"]["record_entry_count"],
-        14541
+        fixture["oracle"]["dependencies"]["torch"]["wheel_archive_sha256"],
+        "13ec4add8c3faaed8d13e0574f5cd4a323c11655546f91fbe6afa77b57423574"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["torch"]["record_hashed_entry_count"],
-        12341
+        fixture["oracle"]["dependencies"]["torch"]["wheel_record_sha256"],
+        "820a61ad21a994e9edc66b9d970a95278ce6c5705ef47148313dd748eda7994f"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["torch"]["supplemental_bytecode_file_count"],
-        2199
+        fixture["oracle"]["dependencies"]["torch"]["wheel_record_entry_count"],
+        12338
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["torch"]["supplemental_bytecode_sha256"],
-        "2a2eec5dc29068a730fd34b549647f0acdbf62e6669073c8972b8faab0e4da79"
+        fixture["oracle"]["dependencies"]["torch"]["wheel_record_hashed_entry_count"],
+        12337
     );
     assert_eq!(
         fixture["oracle"]["dependencies"]["torch"]["wheel_sha256"],
@@ -452,24 +452,24 @@ fn source_oracle_fixture_is_pinned_and_declares_the_exact_callable_contract()
         "a19c43ef5e77a99e4a964c46cf9b19dc7ec809a97f9089aebce1550870603d66"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["comfy-kitchen"]["record_sha256"],
-        "139d248ca695d590822196738916ac1fd29e1c254bec81e9404a07d8ffa5a58e"
+        fixture["oracle"]["dependencies"]["comfy-kitchen"]["wheel_archive_filename"],
+        "comfy_kitchen-0.2.16-py3-none-any.whl"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["comfy-kitchen"]["record_entry_count"],
-        66
+        fixture["oracle"]["dependencies"]["comfy-kitchen"]["wheel_archive_sha256"],
+        "d924f61e1448c88a5d02e6cbc3c602cb86e5f5b4bb744a191a46b469e8fc932b"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["comfy-kitchen"]["record_hashed_entry_count"],
-        38
+        fixture["oracle"]["dependencies"]["comfy-kitchen"]["wheel_record_sha256"],
+        "b41f30959e2e635a2efad2b708297304c9b300915e2a50549e2638e1c83ae50c"
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["comfy-kitchen"]["supplemental_bytecode_file_count"],
-        27
+        fixture["oracle"]["dependencies"]["comfy-kitchen"]["wheel_record_entry_count"],
+        37
     );
     assert_eq!(
-        fixture["oracle"]["dependencies"]["comfy-kitchen"]["supplemental_bytecode_sha256"],
-        "2838d41338422e326773affb00e2e29dbf3d6896834d36e34e0cdf4cf999425c"
+        fixture["oracle"]["dependencies"]["comfy-kitchen"]["wheel_record_hashed_entry_count"],
+        36
     );
     assert_eq!(
         fixture["oracle"]["dependencies"]["comfy-kitchen"]["wheel_sha256"],

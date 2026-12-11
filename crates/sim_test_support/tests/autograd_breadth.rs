@@ -42,7 +42,7 @@ use std::{
 
 const BREADTH_FIXTURE: &[u8] = include_bytes!("../fixtures/autograd/breadth-v1.json");
 const BREADTH_FIXTURE_SHA256: &str =
-    "38efd4520c6756f38e1e2fa0411a25b62bf4b03d01761319da8cc0709b286ac9";
+    "9d4a41d707264f402d6313b492d0739e6e0d6e87c38e8a54eb473a413137b338";
 const AUTOGRAD_CATALOG_PATH: &str = "crates/sim_test_support/parity/catalogs/backend-autograd.csv";
 const AUTOGRAD_CATALOG: &[u8] =
     include_bytes!("../../../crates/sim_test_support/parity/catalogs/backend-autograd.csv");
@@ -54,7 +54,7 @@ const QUANT_LINEAR_FIXTURE: &[u8] = include_bytes!(
     "../../../crates/sim_test_support/parity/fixtures/quant-linear-source-oracle.json"
 );
 const QUANT_LINEAR_FIXTURE_SHA256: &str =
-    "428ae962313cfd2444ff153efeedb4fbe6bfd3d527050ce68c4a80393aff014c";
+    "c5a52f4ed00d71319b4ca118a41584b48b15edbc31ccebd9fd009b7113947bb7";
 const QUANT_LINEAR_CATALOG_ID: &str = "COMFY-AUTOGRAD-30043B9C2264";
 const QUANT_LINEAR_SYMBOL: &str = "QuantLinearFunc";
 const QUANT_LINEAR_EXECUTION_CASE: &str = "quant_linear_model_adapter";

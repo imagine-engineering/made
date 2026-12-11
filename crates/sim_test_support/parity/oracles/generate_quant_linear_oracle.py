@@ -16,9 +16,10 @@ import sys
 import sysconfig
 import types
 from pathlib import Path
+from zipfile import ZipFile
 
 
-EXPECTED_MANIFEST_SHA256 = "0f1dc92eb5987737003e536f5a9841b8d0893e6ba3d028243fce39a5df5940dd"
+EXPECTED_MANIFEST_SHA256 = "cf9f4b9e8107c05b262f44e8a408b573ebc957df0c78ae0b709c765ee3f90b66"
 EXPECTED_CASE_IDS = (
     "unquantized-f32-ordinary",
     "unquantized-f32-fp8-backward",
@@ -210,11 +211,11 @@ def validate_dependency(value: object, subject: str) -> dict:
             "python_source_file_count",
             "python_source_sha256",
             "metadata_sha256",
-            "record_sha256",
-            "record_entry_count",
-            "record_hashed_entry_count",
-            "supplemental_bytecode_file_count",
-            "supplemental_bytecode_sha256",
+            "wheel_archive_filename",
+            "wheel_archive_sha256",
+            "wheel_record_sha256",
+            "wheel_record_entry_count",
+            "wheel_record_hashed_entry_count",
             "wheel_sha256",
             "wheel_tags",
             "module_origins",
@@ -231,18 +232,20 @@ def validate_dependency(value: object, subject: str) -> dict:
         1,
     )
     for count_name in (
-        "record_entry_count",
-        "record_hashed_entry_count",
-        "supplemental_bytecode_file_count",
+        "wheel_record_entry_count",
+        "wheel_record_hashed_entry_count",
     ):
         require_integer(dependency[count_name], f"{subject}.{count_name}", 0)
-    if dependency["record_hashed_entry_count"] > dependency["record_entry_count"]:
-        raise RuntimeError(f"{subject}.record_hashed_entry_count exceeds the RECORD size")
+    if dependency["wheel_record_hashed_entry_count"] + 1 != dependency["wheel_record_entry_count"]:
+        raise RuntimeError(f"{subject} wheel RECORD must hash every payload except itself")
+    wheel_name = require_string(dependency["wheel_archive_filename"], f"{subject}.wheel_archive_filename")
+    if Path(wheel_name).name != wheel_name or not wheel_name.endswith(".whl"):
+        raise RuntimeError(f"{subject}.wheel_archive_filename must be a wheel basename")
     for digest_name in (
         "python_source_sha256",
         "metadata_sha256",
-        "record_sha256",
-        "supplemental_bytecode_sha256",
+        "wheel_archive_sha256",
+        "wheel_record_sha256",
         "wheel_sha256",
     ):
         digest = require_string(dependency[digest_name], f"{subject}.{digest_name}")
@@ -491,21 +494,6 @@ def extract_quant_linear_class(source: bytes, source_path: Path):
     return compile(module, str(source_path), "exec"), sha256_bytes(selected), contract
 
 
-def distribution_source_fingerprint(distribution, package_prefix: str) -> tuple[int, str]:
-    rows = []
-    for entry in distribution.files or ():
-        relative = str(entry).replace("\\", "/")
-        if not relative.startswith(package_prefix) or not relative.endswith((".py", ".pyi")):
-            continue
-        path = Path(distribution.locate_file(entry))
-        if not path.is_file() or path.is_symlink():
-            raise RuntimeError(f"dependency source is missing or symlinked: {relative}")
-        rows.append((relative, sha256_bytes(path.read_bytes())))
-    rows.sort(key=lambda row: row[0].encode("utf-8"))
-    stream = "".join(f"{digest}  ./{relative}\n" for relative, digest in rows)
-    return len(rows), sha256_bytes(stream.encode("utf-8"))
-
-
 def decode_record_digest(encoded: str, subject: str) -> bytes:
     try:
         algorithm, value = encoded.split("=", 1)
@@ -522,86 +510,104 @@ def decode_record_digest(encoded: str, subject: str) -> bytes:
     return decoded
 
 
-def verify_distribution_record(name: str, distribution, expected: dict) -> dict:
-    record = distribution.read_text("RECORD")
-    if record is None:
-        raise RuntimeError(f"{name} distribution has no RECORD")
-    record_sha256 = sha256_bytes(record.encode("utf-8"))
-    if record_sha256 != expected["record_sha256"]:
-        raise RuntimeError(
-            f"{name} RECORD changed: expected {expected['record_sha256']}, got {record_sha256}"
-        )
-    rows = list(csv.reader(io.StringIO(record)))
-    if len(rows) != expected["record_entry_count"]:
-        raise RuntimeError(
-            f"{name} RECORD entry count changed: expected {expected['record_entry_count']}, got {len(rows)}"
-        )
-    allowed_root = Path(sys.prefix).resolve()
+def verify_wheel_payload(name: str, distribution, expected: dict, wheel_directory: Path) -> dict:
+    filename = expected["wheel_archive_filename"]
+    wheel_path = wheel_directory / filename
+    if not wheel_path.is_file() or wheel_path.is_symlink():
+        raise RuntimeError(f"{name} pinned wheel is missing or symlinked: {filename}")
+    archive_sha256 = sha256_file(wheel_path)
+    if archive_sha256 != expected["wheel_archive_sha256"]:
+        raise RuntimeError(f"{name} wheel archive digest changed: {archive_sha256}")
+    with ZipFile(wheel_path) as wheel:
+        record_paths = [
+            member for member in wheel.namelist() if member.endswith(".dist-info/RECORD")
+        ]
+        if len(record_paths) != 1:
+            raise RuntimeError(f"{name} pinned wheel must contain one RECORD")
+        record_name = record_paths[0]
+        record = wheel.read(record_name)
+    record_sha256 = sha256_bytes(record)
+    if record_sha256 != expected["wheel_record_sha256"]:
+        raise RuntimeError(f"{name} wheel RECORD digest changed: {record_sha256}")
+
+    rows = list(csv.reader(io.StringIO(record.decode("utf-8"))))
+    if len(rows) != expected["wheel_record_entry_count"]:
+        raise RuntimeError(f"{name} wheel RECORD entry count changed: {len(rows)}")
+    site_root = Path(sysconfig.get_path("purelib")).resolve()
+    if not site_root.is_relative_to(Path(sys.prefix).resolve()):
+        raise RuntimeError("oracle site-packages escapes the selected Python environment")
+    if Path(distribution.locate_file("")).resolve() != site_root:
+        raise RuntimeError(f"{name} is installed outside the approved oracle environment")
     seen = set()
+    python_sources = []
     hashed_count = 0
-    bytecode = []
-    record_self_entries = []
     for index, row in enumerate(rows):
-        subject = f"{name} RECORD row {index + 1}"
+        subject = f"{name} wheel RECORD row {index + 1}"
         if len(row) != 3:
             raise RuntimeError(f"{subject} must have exactly three columns")
         relative, encoded_digest, encoded_size = row
-        if not relative or relative in seen:
-            raise RuntimeError(f"{subject} has an empty or duplicate path")
+        archive_path = Path(relative)
+        if (
+            not relative
+            or archive_path.is_absolute()
+            or ".." in archive_path.parts
+            or archive_path.as_posix() != relative
+            or relative in seen
+        ):
+            raise RuntimeError(f"{subject} has an unsafe or duplicate path")
         seen.add(relative)
-        unresolved = Path(distribution.locate_file(relative))
-        if unresolved.is_symlink():
-            raise RuntimeError(f"{subject} points to a symlinked payload")
-        path = unresolved.resolve()
-        try:
-            path.relative_to(allowed_root)
-        except ValueError as error:
-            raise RuntimeError(f"{subject} escapes the approved oracle environment") from error
-        if not path.is_file():
-            raise RuntimeError(f"{subject} payload is missing: {relative}")
-        actual_size = path.stat().st_size
-        if encoded_size:
-            expected_size = require_integer(int(encoded_size), f"{subject} size", 0)
-            if actual_size != expected_size:
-                raise RuntimeError(
-                    f"{subject} size changed: expected {expected_size}, got {actual_size}"
-                )
-        actual_digest = sha256_file(path)
-        if encoded_digest:
-            expected_digest = decode_record_digest(encoded_digest, subject)
-            if bytes.fromhex(actual_digest) != expected_digest:
-                raise RuntimeError(f"{subject} payload digest changed: {relative}")
-            hashed_count += 1
-        elif relative.endswith(".pyc"):
-            bytecode.append((relative, actual_digest))
-        elif relative.endswith(".dist-info/RECORD"):
-            record_self_entries.append(relative)
-        else:
-            raise RuntimeError(f"{subject} leaves an executable or module payload unhashed")
-    if hashed_count != expected["record_hashed_entry_count"]:
-        raise RuntimeError(
-            f"{name} RECORD hashed-entry count changed: expected {expected['record_hashed_entry_count']}, got {hashed_count}"
-        )
-    if len(record_self_entries) != 1:
-        raise RuntimeError(f"{name} RECORD must have exactly one self-unhashed entry")
-    bytecode.sort(key=lambda row: row[0].encode("utf-8"))
-    bytecode_stream = "".join(
-        f"{digest}  ./{relative}\n" for relative, digest in bytecode
-    ).encode("utf-8")
-    bytecode_sha256 = sha256_bytes(bytecode_stream)
+        if relative == record_name:
+            if encoded_digest or encoded_size:
+                raise RuntimeError(f"{subject} must be the wheel RECORD's unhashed entry")
+            continue
+        installed = site_root / archive_path
+        if not installed.is_file() or installed.resolve() != installed:
+            raise RuntimeError(f"{subject} payload is missing or symlinked: {relative}")
+        if not encoded_size or installed.stat().st_size != int(encoded_size):
+            raise RuntimeError(f"{subject} payload size changed: {relative}")
+        digest = sha256_file(installed)
+        if bytes.fromhex(digest) != decode_record_digest(encoded_digest, subject):
+            raise RuntimeError(f"{subject} payload digest changed: {relative}")
+        if relative.startswith(expected["package_prefix"]) and relative.endswith((".py", ".pyi")):
+            python_sources.append((relative, digest))
+        hashed_count += 1
+    if record_name not in seen or hashed_count != expected["wheel_record_hashed_entry_count"]:
+        raise RuntimeError(f"{name} wheel RECORD hashed-entry count changed: {hashed_count}")
+
+    python_sources.sort(key=lambda row: row[0].encode("utf-8"))
+    python_source_count = len(python_sources)
+    python_source_digest = sha256_bytes(
+        "".join(f"{digest}  ./{relative}\n" for relative, digest in python_sources).encode("utf-8")
+    )
     if (
-        len(bytecode) != expected["supplemental_bytecode_file_count"]
-        or bytecode_sha256 != expected["supplemental_bytecode_sha256"]
+        python_source_count != expected["python_source_file_count"]
+        or python_source_digest != expected["python_source_sha256"]
     ):
         raise RuntimeError(
-            f"{name} RECORD-unhashed bytecode closure changed: files={len(bytecode)}, sha256={bytecode_sha256}"
+            f"{name} Python source closure changed: files={python_source_count}, sha256={python_source_digest}"
         )
+
+    # Pip writes installer metadata and an environment-specific RECORD.
+    metadata_root = Path(record_name).parent
+    installer_metadata = {
+        (metadata_root / item).as_posix()
+        for item in ("INSTALLER", "REQUESTED", "direct_url.json")
+    }
+    for package in sorted({Path(relative).parts[0] for relative in seen}):
+        for installed in (site_root / package).rglob("*"):
+            relative = installed.relative_to(site_root).as_posix()
+            if installed.is_symlink() or (
+                not installed.is_dir() and relative not in seen and relative not in installer_metadata
+            ):
+                raise RuntimeError(f"{name} installed an unsealed package path: {relative}")
     return {
-        "record_sha256": record_sha256,
-        "record_entry_count": len(rows),
-        "record_hashed_entry_count": hashed_count,
-        "supplemental_bytecode_file_count": len(bytecode),
-        "supplemental_bytecode_sha256": bytecode_sha256,
+        "python_source_file_count": python_source_count,
+        "python_source_sha256": python_source_digest,
+        "wheel_archive_filename": filename,
+        "wheel_archive_sha256": archive_sha256,
+        "wheel_record_sha256": record_sha256,
+        "wheel_record_entry_count": len(rows),
+        "wheel_record_hashed_entry_count": hashed_count,
     }
 
 
@@ -622,18 +628,11 @@ def verify_distribution_wheel(name: str, distribution, expected: dict) -> dict:
     return {"wheel_sha256": wheel_sha256, "wheel_tags": wheel_tags}
 
 
-def verify_dependency(name: str, expected: dict) -> dict:
+def verify_dependency(name: str, expected: dict, wheel_directory: Path) -> dict:
     distribution = importlib.metadata.distribution(name)
     if distribution.version != expected["version"]:
         raise RuntimeError(
             f"expected {name} {expected['version']}, got {distribution.version}"
-        )
-    count, fingerprint = distribution_source_fingerprint(
-        distribution, expected["package_prefix"]
-    )
-    if count != expected["python_source_file_count"] or fingerprint != expected["python_source_sha256"]:
-        raise RuntimeError(
-            f"{name} Python source closure changed: files={count}, sha256={fingerprint}"
         )
     metadata = distribution.read_text("METADATA")
     if metadata is None:
@@ -647,13 +646,11 @@ def verify_dependency(name: str, expected: dict) -> dict:
         path = Path(distribution.locate_file(origin)).resolve()
         if not path.is_file() or path.is_symlink():
             raise RuntimeError(f"{name} module origin is missing or symlinked: {origin}")
-    record = verify_distribution_record(name, distribution, expected)
+    record = verify_wheel_payload(name, distribution, expected, wheel_directory)
     wheel = verify_distribution_wheel(name, distribution, expected)
     return {
         "version": distribution.version,
         "package_prefix": expected["package_prefix"],
-        "python_source_file_count": count,
-        "python_source_sha256": fingerprint,
         "metadata_sha256": metadata_sha256,
         **record,
         **wheel,
@@ -925,7 +922,9 @@ def coverage(execution_cases: list[dict]) -> dict:
     }
 
 
-def generate(root: Path, manifest_path: Path) -> bytes:
+def generate(root: Path, manifest_path: Path, wheel_directory: Path) -> bytes:
+    if not sys.flags.isolated or not sys.dont_write_bytecode:
+        raise RuntimeError("run the oracle with Python -I -B against a bytecode-free wheel installation")
     manifest, manifest_raw = load_json_strict(manifest_path)
     if sha256_bytes(manifest_raw) != EXPECTED_MANIFEST_SHA256:
         raise RuntimeError(
@@ -987,7 +986,7 @@ def generate(root: Path, manifest_path: Path) -> bytes:
         raise RuntimeError("QuantLinearFunc callable contract differs from the strict manifest")
 
     dependency_observations = {
-        name: verify_dependency(name, expected)
+        name: verify_dependency(name, expected, wheel_directory)
         for name, expected in boundary["dependencies"].items()
     }
     torch = __import__("torch")
@@ -1087,12 +1086,13 @@ def generate(root: Path, manifest_path: Path) -> bytes:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--wheel-dir", required=True, type=Path)
     parser.add_argument("--write", action="store_true")
     arguments = parser.parse_args()
     root = Path(__file__).resolve().parents[4]
     manifest_path = Path(__file__).with_name("quant_linear_oracle_manifest.json")
     fixture_path = root / "crates/sim_test_support/parity/fixtures/quant-linear-source-oracle.json"
-    generated = generate(root, manifest_path)
+    generated = generate(root, manifest_path, arguments.wheel_dir)
     if arguments.write:
         fixture_path.write_bytes(generated)
         print(f"wrote {fixture_path}")

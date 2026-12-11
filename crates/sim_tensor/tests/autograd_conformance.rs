@@ -193,7 +193,7 @@ fn strict_fixture_registry_has_exact_unique_coverage_and_canonical_owners() {
                 vec![serde_json::json!({
                     "case": "delegated_fixture",
                     "expected": "crates/sim_test_support/parity/fixtures/quant-linear-source-oracle.json",
-                    "sha256": "428ae962313cfd2444ff153efeedb4fbe6bfd3d527050ce68c4a80393aff014c",
+                    "sha256": "c5a52f4ed00d71319b4ca118a41584b48b15edbc31ccebd9fd009b7113947bb7",
                 })]
             );
         } else {

@@ -81,6 +81,25 @@ raw header digests and the reviewed declarations. Run
 and kernel digest checks. Device readiness requires a supported GPU and the
 release-qualified package.
 
+## Quantized autograd source oracle
+
+Use an isolated CPython 3.12 environment on macOS arm64 and the pinned
+ComfyUI source tree. Install the exact PyTorch 2.10.0 build 2 for
+`cp312-none-macosx_11_0_arm64` and comfy-kitchen 0.2.16 wheels with
+`pip install --no-compile`. Install their runtime dependencies and
+`packaging==25.0`. Keep the two original wheels in a local directory. The
+oracle verifies their archive hashes and the installed wheel payloads,
+including Python source and native libraries.
+
+```sh
+"$COMFY_ORACLE_PYTHON" -I -B \
+  crates/sim_test_support/parity/oracles/generate_quant_linear_oracle.py \
+  --wheel-dir "$SIM_QUANT_ORACLE_WHEELS"
+```
+
+Run the oracle with network access denied. The check compares the entire
+generated fixture, including all 22 original-source numerical cases.
+
 ## Sampler and native boundary validation
 
 The sampler all-target suite checks the native compute closure against two

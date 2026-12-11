@@ -25,11 +25,6 @@
         "python_source_file_count": 2156,
         "python_source_sha256": "1b3ec473cbc22443afedce5567e5a1bdf9618944e3b0aec78b3061758848332b",
         "metadata_sha256": "4b0f1217de69037355b4e582905cdb303a56a488ac6fd172f148d88fed634f54",
-        "record_sha256": "afed3d2c56b90ca742f83433f791ff1f0e7433eb4faa1a25bc6695d3af51d40d",
-        "record_entry_count": 14541,
-        "record_hashed_entry_count": 12341,
-        "supplemental_bytecode_file_count": 2199,
-        "supplemental_bytecode_sha256": "2a2eec5dc29068a730fd34b549647f0acdbf62e6669073c8972b8faab0e4da79",
         "wheel_sha256": "29d9da686c1260684d7454c4edac4e2dc5a14da0b7ab0fbf1767f6b5a0022e41",
         "wheel_tags": [
           "cp312-none-macosx_11_0_arm64"
@@ -38,7 +33,12 @@
           "torch/__init__.py",
           "torch/autograd/function.py",
           "torch/nn/functional.py"
-        ]
+        ],
+        "wheel_archive_filename": "torch-2.10.0-2-cp312-none-macosx_11_0_arm64.whl",
+        "wheel_archive_sha256": "13ec4add8c3faaed8d13e0574f5cd4a323c11655546f91fbe6afa77b57423574",
+        "wheel_record_sha256": "820a61ad21a994e9edc66b9d970a95278ce6c5705ef47148313dd748eda7994f",
+        "wheel_record_entry_count": 12338,
+        "wheel_record_hashed_entry_count": 12337
       },
       "comfy-kitchen": {
         "version": "0.2.16",
@@ -46,11 +46,6 @@
         "python_source_file_count": 27,
         "python_source_sha256": "a19c43ef5e77a99e4a964c46cf9b19dc7ec809a97f9089aebce1550870603d66",
         "metadata_sha256": "960ae131f195916695e0d51e8df9bb2135d1819fd3a1768bdab98f0409ac2c37",
-        "record_sha256": "139d248ca695d590822196738916ac1fd29e1c254bec81e9404a07d8ffa5a58e",
-        "record_entry_count": 66,
-        "record_hashed_entry_count": 38,
-        "supplemental_bytecode_file_count": 27,
-        "supplemental_bytecode_sha256": "2838d41338422e326773affb00e2e29dbf3d6896834d36e34e0cdf4cf999425c",
         "wheel_sha256": "69e6228a0d35958183cc1812f07c565ce837b95eb51bd8a33acba9fa4f68d6c9",
         "wheel_tags": [
           "py3-none-any"
@@ -59,7 +54,12 @@
           "comfy_kitchen/__init__.py",
           "comfy_kitchen/tensor/__init__.py",
           "comfy_kitchen/tensor/base.py"
-        ]
+        ],
+        "wheel_archive_filename": "comfy_kitchen-0.2.16-py3-none-any.whl",
+        "wheel_archive_sha256": "d924f61e1448c88a5d02e6cbc3c602cb86e5f5b4bb744a191a46b469e8fc932b",
+        "wheel_record_sha256": "b41f30959e2e635a2efad2b708297304c9b300915e2a50549e2638e1c83ae50c",
+        "wheel_record_entry_count": 37,
+        "wheel_record_hashed_entry_count": 36
       }
     }
   },
