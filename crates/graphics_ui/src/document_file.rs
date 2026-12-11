@@ -50,8 +50,9 @@ use graphics_core::formats::{
         GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
         StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
         canvas_artboard_nudge_from_keys, canvas_eyedropper_sampling_status,
-        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        canvas_shape_ready_status, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1916,7 +1917,7 @@ impl SavedSceneCanvas {
                     && self.text_style_form.is_none()
             }
             ToolType::Artboard => self.draw_armed,
-            ToolType::Pen | ToolType::Freehand | ToolType::Spline => {
+            ToolType::Pen | ToolType::Freehand | ToolType::Spline | ToolType::Shape => {
                 self.ready_drawing_tool() == Some(*tool)
             }
             _ => false,
@@ -1939,7 +1940,7 @@ impl SavedSceneCanvas {
             GddCanvasDrawingTool::Pen => ToolType::Pen,
             GddCanvasDrawingTool::Freehand => ToolType::Freehand,
             GddCanvasDrawingTool::Spline => ToolType::Spline,
-            GddCanvasDrawingTool::Shape(_) => return None,
+            GddCanvasDrawingTool::Shape(_) => ToolType::Shape,
         })
     }
 
@@ -6308,7 +6309,16 @@ impl GraphiteDocumentItem {
     }
 
     fn set_scene_ready_tool_status(&mut self, tool: ToolType) {
-        let status = match canvas_tool_ready_status(tool) {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return;
+        };
+        let source_status = match canvas.path_tool.as_ref().and_then(|path| path.drawing_tool) {
+            Some(GddCanvasDrawingTool::Shape(shape)) if tool == ToolType::Shape => {
+                canvas_shape_ready_status(shape)
+            }
+            _ => canvas_tool_ready_status(tool),
+        };
+        let status = match source_status {
             Ok(mut status) => {
                 if tool == ToolType::Artboard {
                     status.hints.retain(|hint| hint.ends_with("Draw Artboard"));
@@ -6320,9 +6330,7 @@ impl GraphiteDocumentItem {
                 None
             }
         };
-        if let Some(canvas) = &mut self.scene_canvas {
-            canvas.ready_tool_status = status.map(|status| (tool, status));
-        }
+        canvas.ready_tool_status = status.map(|status| (tool, status));
     }
 
     fn activate_scene_fill_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -46404,6 +46412,28 @@ pub(crate) mod tests {
                     );
                 });
             }
+            if spline {
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                        .is_some(),
+                    "The active Spline tool must display its pinned drawing hints"
+                );
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let current = Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                    let status = canvas.tool_status(current).expect("active Spline status");
+                    assert_eq!(status.cursor, MouseCursorIcon::Default);
+                    assert_eq!(
+                        status.hints,
+                        [
+                            "Right click / Esc Cancel",
+                            "Left click Extend Spline",
+                            "Enter End Spline"
+                        ]
+                    );
+                });
+            }
             if pen || freehand {
                 window.simulate_keystrokes(if pen { "p" } else { "n" });
                 paint(window);
@@ -46478,6 +46508,13 @@ pub(crate) mod tests {
                     .and_then(|canvas| canvas.path_tool.as_ref())
                     .expect("Spline tool");
                 assert!(tool.drag.is_none());
+                let status = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.tool_status(true))
+                    .expect("ready Spline status after the incomplete gesture");
+                assert_eq!(status.cursor, MouseCursorIcon::Default);
+                assert!(status.hints.iter().any(|hint| hint.contains("Draw Spline")));
             });
         }
         draw(window);
@@ -50450,6 +50487,81 @@ pub(crate) mod tests {
             );
             check(window, hint, MouseCursorIcon::Default);
             check(window, "Append to Selected Layer", MouseCursorIcon::Default);
+        }
+        for (shape, selector, hint) in [
+            (
+                GddCanvasShape::Line,
+                "GRAPHITE-GDD-CANVAS-LINE-TOOL",
+                "Draw Line",
+            ),
+            (
+                GddCanvasShape::Rectangle,
+                "GRAPHITE-GDD-CANVAS-RECTANGLE-TOOL",
+                "Draw Rectangle",
+            ),
+            (
+                GddCanvasShape::Ellipse,
+                "GRAPHITE-GDD-CANVAS-ELLIPSE-TOOL",
+                "Draw Ellipse",
+            ),
+            (GddCanvasShape::Polygon, "MENU_ITEM-Polygon", "Draw Polygon"),
+            (GddCanvasShape::Star, "MENU_ITEM-Star", "Draw Polygon"),
+            (GddCanvasShape::Circle, "MENU_ITEM-Circle", "Draw Circle"),
+            (GddCanvasShape::Arc, "MENU_ITEM-Arc", "Draw Arc"),
+            (GddCanvasShape::Spiral, "MENU_ITEM-Spiral", "Draw Spiral"),
+            (GddCanvasShape::Grid, "MENU_ITEM-Grid", "Draw Grid"),
+            (GddCanvasShape::Arrow, "MENU_ITEM-Arrow", "Draw Arrow"),
+        ] {
+            if selector.starts_with("MENU_ITEM-") {
+                click(window, "GRAPHITE-GDD-CANVAS-SHAPE-MODE");
+            }
+            click(window, selector);
+            item.read_with(window, |item, _| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(
+                    canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool),
+                    Some(GddCanvasDrawingTool::Shape(shape))
+                );
+            });
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                    .is_some(),
+                "The ready Shape tool must display its pinned hints"
+            );
+            check(window, hint, MouseCursorIcon::Crosshair);
+            if shape == GddCanvasShape::Polygon {
+                click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-DRAWING-SIDES-INPUT")
+                        .is_some()
+                );
+                assert!(
+                    window
+                        .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                        .is_none()
+                );
+                click(window, "GRAPHITE-GDD-CANVAS-DRAWING-SIDES");
+                check(window, hint, MouseCursorIcon::Crosshair);
+            }
+            match shape {
+                GddCanvasShape::Polygon | GddCanvasShape::Star => {
+                    check(
+                        window,
+                        "Decrease/Increase Sides",
+                        MouseCursorIcon::Crosshair,
+                    );
+                }
+                GddCanvasShape::Spiral => {
+                    check(
+                        window,
+                        "Decrease/Increase Turns",
+                        MouseCursorIcon::Crosshair,
+                    );
+                }
+                _ => {}
+            }
         }
         click(window, "GRAPHITE-GDD-CANVAS-SELECT-TOOL");
         item.read_with(window, |item, _| {

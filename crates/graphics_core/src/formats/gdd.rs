@@ -967,6 +967,20 @@ pub fn canvas_tool_ready_status(
     )
 }
 
+pub fn canvas_shape_ready_status(
+    shape: GddCanvasShape,
+) -> Result<GddCanvasToolStatus, GddArchiveError> {
+    canvas_tool_status(
+        ToolType::Shape,
+        [
+            ToolMessage::Shape(ShapeToolMessage::SetShape {
+                shape: shape.source_type(),
+            }),
+            ToolMessage::UpdateCursor,
+        ],
+    )
+}
+
 pub fn canvas_eyedropper_sampling_status(
     secondary: bool,
 ) -> Result<GddCanvasToolStatus, GddArchiveError> {
@@ -14086,8 +14100,11 @@ impl InspectedGddV1 {
             document,
             input: InputPreprocessorMessageHandler::default(),
             viewport,
-            status: matches!(&tool, SourceCanvasDrawingTool::Freehand(_))
-                .then(GddCanvasToolStatus::default),
+            status: matches!(
+                &tool,
+                SourceCanvasDrawingTool::Freehand(_) | SourceCanvasDrawingTool::Spline(_)
+            )
+            .then(GddCanvasToolStatus::default),
             tool,
             shape: ShapeState::default(),
         };
