@@ -5313,7 +5313,7 @@ impl GraphiteDocumentItem {
         document: &DocumentMessageHandler,
     ) -> Option<GddCanvasArtworkHit> {
         if let Some(layer) = canvas.text_bounds_layer {
-            return contents.canvas_text_bounds_selection(document, layer);
+            return contents.canvas_artwork_selection(document, layer);
         }
         if let Some(hit) = &canvas.artwork_hit {
             return Some(hit.clone());
@@ -5322,7 +5322,7 @@ impl GraphiteDocumentItem {
         let [layer] = selection.as_slice() else {
             return None;
         };
-        contents.canvas_text_bounds_selection(document, layer.storage_id())
+        contents.canvas_artwork_selection(document, layer.storage_id())
     }
 
     fn scene_text_bounds_handles(
@@ -7772,7 +7772,20 @@ impl GraphiteDocumentItem {
         let Some((archive, document)) = self.scene_vector_document(cx) else {
             return false;
         };
-        let artwork = self.scene_path_context(cx).map(|(_, _, artwork)| artwork);
+        let artwork = self
+            .scene_path_context(cx)
+            .map(|(_, _, artwork)| artwork)
+            .or_else(|| {
+                if drawing_tool != GddCanvasDrawingTool::Freehand {
+                    return None;
+                }
+                let canvas = self.scene_canvas.as_ref()?;
+                let layers = self.scene_layer_selection(&canvas.revision);
+                let [layer] = layers.as_slice() else {
+                    return None;
+                };
+                archive.canvas_artwork_selection(document, layer.storage_id())
+            });
         let pointer = CanvasPathMotion {
             offset: DVec2::ZERO,
             modifiers: event.modifiers,
@@ -45471,6 +45484,14 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_003_2_workspace_extends_and_appends_to_a_selected_layer_with_freehand(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::FreehandOnSavedLayer).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_tool_003_2_workspace_uses_the_selected_freehand_weight(
         cx: &mut TestAppContext,
     ) {
@@ -51490,6 +51511,7 @@ pub(crate) mod tests {
     }
 
     enum NativePathTopologyTest {
+        FreehandOnSavedLayer,
         Pen,
         PenClose,
         ConnectedContour,
@@ -51565,6 +51587,7 @@ pub(crate) mod tests {
         let full_path = !matches!(
             edit,
             NativePathTopologyTest::Pen
+                | NativePathTopologyTest::FreehandOnSavedLayer
                 | NativePathTopologyTest::PenClose
                 | NativePathTopologyTest::Close(NativePathCloseSelection::Handles)
                 | NativePathTopologyTest::Connect {
@@ -51705,6 +51728,249 @@ pub(crate) mod tests {
                 Default::default(),
             );
         };
+        if matches!(edit, NativePathTopologyTest::FreehandOnSavedLayer) {
+            use graphite_document_graph_storage::NodeMetadataSource;
+            use graphite_editor::messages::{
+                portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView,
+                tool::common_functionality::graph_modification_utils::{
+                    get_stroke_color, get_stroke_width,
+                },
+            };
+
+            let (layer_path, target, camera, mode, original_revision) =
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let model = item.model.read(cx);
+                    let archive = model.gdd_contents().expect("GDD");
+                    let document = canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("evaluated Canvas");
+                    let hit = archive
+                        .hit_test_canvas_artwork(document, pane_point)
+                        .expect("saved source Path");
+                    (
+                        hit.layer_path().to_vec(),
+                        canvas.target.expect("viewport"),
+                        canvas.navigation.expect("Canvas camera").camera,
+                        item.canvas_render_mode.clone(),
+                        model.revision.clone(),
+                    )
+                });
+            let layer_id = *layer_path.last().expect("saved Path layer ID");
+            let inspect = |archive: &InspectedGddV1, document: &DocumentMessageHandler| {
+                let artwork = archive
+                    .restore_canvas_artwork_selection(document, &layer_path)
+                    .expect("original editable layer");
+                let interface = &document.network_interface;
+                let storage = StorageMetadataView::new(interface);
+                let layer = document
+                    .metadata()
+                    .all_layers()
+                    .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(layer_id))
+                    .expect("source Path layer");
+                (
+                    selected_f_path_vector(document, &artwork),
+                    document.metadata().all_layers().count(),
+                    get_stroke_color(layer, interface),
+                    get_stroke_width(layer, interface),
+                )
+            };
+            let current = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, cx| {
+                    let archive = item.model.read(cx).gdd_contents().expect("current GDD");
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let document = canvas
+                        .snapping_document
+                        .as_deref()
+                        .expect("evaluated Canvas");
+                    inspect(archive, document)
+                })
+            };
+            let before = current(window);
+
+            let activate = |window: &mut gpui::VisualTestContext| {
+                click(window, "GRAPHITE-GDD-CANVAS-BACK");
+                if !item.read_with(window, |item, _| {
+                    matches!(&item.node_copy, NodeCopyPanel::Ready(_))
+                }) {
+                    choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+                }
+                if window.debug_bounds("GRAPHITE-GDD-SAVED-GRAPH").is_none() {
+                    click(window, "GRAPHITE-GDD-TOGGLE-SAVED-GRAPH");
+                }
+                let selector = item.read_with(window, |item, _| {
+                    let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                        panic!("Layers inspector");
+                    };
+                    let index = form
+                        .saved_layer_rows()
+                        .expect("root Layers")
+                        .into_iter()
+                        .find(|(_, layer)| layer.storage_id == layer_id)
+                        .expect("editable source row")
+                        .0;
+                    format!("GRAPHITE-GDD-SAVED-LAYER-{index}")
+                });
+                let row = window
+                    .debug_bounds(selector.leak())
+                    .expect("visible source row")
+                    .center();
+                click_graph_point(window, row, gpui::MouseButton::Left, Default::default());
+                click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+                click(window, "GRAPHITE-GDD-CANVAS-FREEHAND-TOOL");
+                item.read_with(window, |item, _| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    assert!(canvas.artwork_hit.is_none());
+                    let layers = item.scene_layer_selection(&canvas.revision);
+                    let [selected] = layers.as_slice() else {
+                        panic!("one explicit Layers selection");
+                    };
+                    assert_eq!(selected.storage_id(), layer_id);
+                });
+            };
+            let window_position = |window: &gpui::VisualTestContext, point| {
+                item.read_with(window, |item, _| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let document_point = origin + curve_to_artboard.transform_point2(point);
+                    let position = canvas
+                        .navigation
+                        .expect("camera")
+                        .document_to_pane(canvas.target.expect("viewport").logical_size())
+                        .transform_point2(document_point);
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32))
+                })
+            };
+            let draw = |window: &mut gpui::VisualTestContext,
+                        positions: &[DVec2],
+                        modifiers,
+                        cancel| {
+                let [first, rest @ ..] = positions else {
+                    panic!("Freehand samples");
+                };
+                let mut position = window_position(window, *first);
+                window.simulate_mouse_down(position, gpui::MouseButton::Left, modifiers);
+                for &sample in rest {
+                    position = window_position(window, sample);
+                    window.simulate_mouse_move(position, Some(gpui::MouseButton::Left), modifiers);
+                }
+                if cancel {
+                    window.simulate_keystrokes("escape");
+                }
+                window.simulate_mouse_up(position, gpui::MouseButton::Left, modifiers);
+                window.run_until_parked();
+                paint(window);
+            };
+            let [first, last] = before.0.point_domain.ids() else {
+                panic!("source cubic endpoints");
+            };
+            let start = before
+                .0
+                .point_domain
+                .position_from_id(*last)
+                .expect("last anchor");
+            let extension = [start, DVec2::new(90., 47.), DVec2::new(114., 56.)];
+            activate(window);
+            draw(window, &[start], Default::default(), false);
+            draw(window, &extension, Default::default(), true);
+            assert_eq!(current(window), before);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(
+                    &item.model.read(cx).revision,
+                    &original_revision
+                ));
+                assert!(!item.is_dirty(cx));
+            });
+            draw(window, &extension, Default::default(), false);
+            let continued = current(window);
+            assert_eq!(
+                continued.1, before.1,
+                "Freehand must extend the Layers-selected Path"
+            );
+            assert_eq!(
+                continued.0.point_domain.ids().len(),
+                before.0.point_domain.ids().len() + 2
+            );
+            assert_eq!(
+                continued.0.segment_domain.ids().len(),
+                before.0.segment_domain.ids().len() + 2
+            );
+            assert_eq!(continued.0.anchor_endpoints().count(), 2);
+            assert!(continued.0.anchor_endpoints().any(|id| id == *first));
+            assert!(!continued.0.anchor_endpoints().any(|id| id == *last));
+
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(current(window), before);
+            activate(window);
+            let separate = [
+                DVec2::new(80., 50.),
+                DVec2::new(94., 63.),
+                DVec2::new(112., 72.),
+            ];
+            draw(
+                window,
+                &separate,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                false,
+            );
+            window.simulate_modifiers_change(Default::default());
+            let appended = current(window);
+            assert_eq!(appended.1, before.1);
+            assert_eq!((appended.2, appended.3), (before.2, before.3));
+            assert_eq!(
+                appended.0.point_domain.ids().len(),
+                before.0.point_domain.ids().len() + 3
+            );
+            assert_eq!(
+                appended.0.segment_domain.ids().len(),
+                before.0.segment_domain.ids().len() + 2
+            );
+            assert_eq!(appended.0.stroke_manipulator_groups().count(), 2);
+            for (id, curve, first, last) in before.0.segment_iter() {
+                assert_eq!(
+                    appended.0.segment_points_from_id(id),
+                    Some((first, last, curve))
+                );
+            }
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(current(window), before);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(current(window), appended);
+
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+            let destination = PathBuf::from("/project/freehand-layer-append.gdd");
+            window.simulate_new_path_selection(|_| Some(destination.clone()));
+            window.run_until_parked();
+            let saved = read_graphite_folder(filesystem.as_ref(), &destination)
+                .await
+                .expect("saved Path");
+            let rendered = saved
+                .render_document_canvas(mode.target(target), Some(camera))
+                .await
+                .expect("render appended contours");
+            assert_eq!(
+                inspect(
+                    &saved,
+                    rendered.snapping_document.as_deref().expect("saved Canvas")
+                ),
+                appended
+            );
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("source ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
         pick(window, pane_point);
         click(window, "GRAPHITE-GDD-CANVAS-PATH-POINTS");
         let saved_vector = |window: &gpui::VisualTestContext| {

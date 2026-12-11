@@ -15573,7 +15573,7 @@ impl InspectedGddV1 {
         }))
     }
 
-    pub fn canvas_text_bounds_selection(
+    pub fn canvas_artwork_selection(
         &self,
         document: &DocumentMessageHandler,
         layer_id: StorageNodeId,
