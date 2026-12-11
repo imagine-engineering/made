@@ -546,7 +546,11 @@ fn write_artifact(
     fixture_root: &Path,
     output: &[u8],
 ) -> Result<(), Box<dyn Error>> {
-    let directory = workspace_root()?.join("target/comfy-parity");
+    let target_directory = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(directory) => PathBuf::from(directory),
+        None => workspace_root()?.join("target"),
+    };
+    let directory = target_directory.join("comfy-parity");
     fs::create_dir_all(&directory)?;
     let artifact = json!({
         "validation_id": "VAL-NATIVE-E2E-002",

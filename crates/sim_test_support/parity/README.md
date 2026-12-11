@@ -98,8 +98,10 @@ The fixture worker waits at the completed model or sampler boundary until the
 test observes the corresponding progress over IPC. GPUI projects the real
 worker interruption and issues an explicit retry. Each retry must commit the
 same PNG bytes as the pinned worker run. The evidence directory retains the
-model and sampler receipts and their PNGs. Packaged desktop fault trials and
-signed accelerator replacement have separate acceptance criteria.
+model and sampler receipts and their PNGs. The SD15 end-to-end test writes
+`comfy-parity/val-native-e2e-002.json` under `CARGO_TARGET_DIR`, using the
+workspace's `target` directory when that variable is unset. Packaged desktop
+fault trials and signed accelerator replacement have separate acceptance criteria.
 
 ## CUDA SDK header verification
 
