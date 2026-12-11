@@ -14149,25 +14149,34 @@ impl InspectedGddV1 {
         })
     }
 
-    pub fn alternate_canvas_path_handle(
+    pub fn alternate_canvas_path_handles(
         &self,
         document: &DocumentMessageHandler,
         selection: &GddCanvasArtworkHit,
-        point: ManipulatorPointId,
-    ) -> Option<ManipulatorPointId> {
+        points: &[ManipulatorPointId],
+    ) -> Option<Vec<ManipulatorPointId>> {
+        if points.iter().any(|point| point.as_handle().is_none()) {
+            return None;
+        }
         let (layer, _) = self.canvas_path_layer(document, selection)?;
         let interface = &document.network_interface;
         let mut shape = ShapeState::default();
         shape.set_selected_layers(vec![layer]);
-        shape.select_point_by_layer_and_id(point, layer);
+        let previous = points.iter().copied().collect::<HashSet<_>>();
+        for &point in &previous {
+            shape.select_point_by_layer_and_id(point, layer);
+        }
         if !shape.handle_with_pair_selected(interface) {
             return None;
         }
         shape.alternate_selected_handles(interface);
-        shape
-            .selected_points()
-            .copied()
-            .find(|candidate| *candidate != point)
+        let selected = shape.selected_points().copied().collect::<HashSet<_>>();
+        if selected == previous {
+            return None;
+        }
+        let mut selected = selected.into_iter().collect::<Vec<_>>();
+        selected.sort_unstable_by_key(|point| point.as_handle());
+        Some(selected)
     }
 
     pub fn canvas_path_handles_collinear(

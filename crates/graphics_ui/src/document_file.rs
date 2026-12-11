@@ -9232,20 +9232,21 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn swap_scene_path_handle(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(point) = self
+    fn swap_scene_path_handles(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(tool) = self
             .scene_canvas
             .as_ref()
             .and_then(|canvas| canvas.path_tool.as_ref())
             .filter(|tool| tool.drag.is_none() && tool.selection_press.is_none())
-            .and_then(|tool| tool.selected_point())
         else {
             return false;
         };
         let Some((archive, document, artwork)) = self.scene_path_context(cx) else {
             return false;
         };
-        let Some(next) = archive.alternate_canvas_path_handle(document, &artwork, point) else {
+        let Some(selected) =
+            archive.alternate_canvas_path_handles(document, &artwork, &tool.selected)
+        else {
             return false;
         };
         let Some(tool) = self
@@ -9255,8 +9256,7 @@ impl GraphiteDocumentItem {
         else {
             return false;
         };
-        tool.selected.clear();
-        tool.selected.push(next);
+        tool.selected = selected;
         cx.notify();
         true
     }
@@ -23629,7 +23629,7 @@ impl Render for GraphiteDocumentItem {
                 }),
             )
             .on_action(cx.listener(|item, _: &SwapCanvasPathHandle, _, cx| {
-                if item.swap_scene_path_handle(cx) {
+                if item.swap_scene_path_handles(cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -44832,6 +44832,14 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_009_2_workspace_swaps_selected_handles_with_a_segment_selected(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::SwapHandleGroup).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_012_2_native_workspace_connects_selected_points_by_position(
         cx: &mut TestAppContext,
     ) {
@@ -51017,6 +51025,7 @@ pub(crate) mod tests {
             release_space: bool,
         },
         HandleConstraint(NativePathHandleConstraintTest),
+        SwapHandleGroup,
         RestoreCollapsedHandle,
         FlipCorner(NativeCornerFixture),
         MoveSegments {
@@ -51085,6 +51094,16 @@ pub(crate) mod tests {
             NativePathTopologyTest::FlipCorner(NativeCornerFixture::MixedSharp)
         ) {
             saved_vector_fixture_with_path(None, None, SavedVectorFixturePath::MixedCorner).await
+        } else if matches!(edit, NativePathTopologyTest::SwapHandleGroup) {
+            saved_vector_fixture_with_path(
+                None,
+                None,
+                SavedVectorFixturePath::FullWithThirdCurve {
+                    collinear: false,
+                    short_handle: false,
+                },
+            )
+            .await
         } else if let NativePathTopologyTest::HandleConstraint(ref constraint) = edit
             && !matches!(
                 constraint,
@@ -51247,6 +51266,109 @@ pub(crate) mod tests {
             });
             (id, endpoints)
         };
+        if matches!(edit, NativePathTopologyTest::SwapHandleGroup) {
+            use graphite_std::vector::misc::ManipulatorPointId;
+            use std::collections::HashSet;
+
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            let mode = window
+                .debug_bounds("GRAPHITE-GDD-PATH-MODE-SEGMENT")
+                .expect("segment editing mode");
+            window.simulate_modifiers_change(shift);
+            click_graph_point(window, mode.center(), gpui::MouseButton::Left, shift);
+            window.simulate_modifiers_change(Default::default());
+            let (first, position, _) = first_segment(window);
+            pick(window, position);
+            click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+            click(window, "MENU_ITEM-All Handles");
+
+            let (second, _, _) = segment_at(window, 1);
+            let (third, _, _) = segment_at(window, 2);
+            let selected = [
+                ManipulatorPointId::EndHandle(first),
+                ManipulatorPointId::EndHandle(second),
+            ];
+            let opposites = [
+                ManipulatorPointId::PrimaryHandle(second),
+                ManipulatorPointId::PrimaryHandle(third),
+            ];
+            let select_handle = |window: &mut gpui::VisualTestContext, point| {
+                let position = item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("saved Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("source controls")
+                        .into_iter()
+                        .find(|handle| handle.point == point)
+                        .expect("visible source control")
+                        .position
+                });
+                click_graph_point(
+                    window,
+                    pane.origin + gpui::point(px(position.x as f32), px(position.y as f32)),
+                    gpui::MouseButton::Left,
+                    shift,
+                );
+            };
+            for point in selected {
+                select_handle(window, point);
+            }
+            let (revision, history) = item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                let history = model.gdd_contents().expect("working archive").history_len();
+                (model.revision.clone(), history)
+            });
+            let assert_selection = |window: &gpui::VisualTestContext, expected: &[_]| {
+                item.read_with(window, |item, cx| {
+                    let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                    let tool = canvas.path_tool.as_ref().expect("Path tool");
+                    assert_eq!(canvas.path_editing_mode, CanvasPathEditingMode::Both);
+                    assert_eq!(tool.selected_segments, [first]);
+                    assert_eq!(
+                        tool.selected.iter().copied().collect::<HashSet<_>>(),
+                        expected.iter().copied().collect::<HashSet<_>>()
+                    );
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
+                    assert_eq!(
+                        item.model
+                            .read(cx)
+                            .gdd_contents()
+                            .expect("working archive")
+                            .history_len(),
+                        history
+                    );
+                    assert!(!item.is_dirty(cx));
+                });
+                assert_eq!(saved_vector(window), before);
+            };
+
+            let swap = |window: &mut gpui::VisualTestContext| {
+                window.simulate_keystrokes("tab");
+                window.run_until_parked();
+                paint(window);
+            };
+            assert_selection(window, &selected);
+            swap(window);
+            assert_selection(window, &opposites);
+            swap(window);
+            assert_selection(window, &selected);
+
+            select_handle(window, opposites[0]);
+            assert_selection(window, &[selected[0], opposites[0], selected[1]]);
+            swap(window);
+            assert_selection(window, &[selected[0], opposites[0], opposites[1]]);
+            swap(window);
+            assert_selection(window, &[selected[0], opposites[0], selected[1]]);
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
+            return;
+        }
         let start_segment_gesture =
             |window: &mut gpui::VisualTestContext, mode: CanvasPathEditingMode| {
                 if mode.segments() {
