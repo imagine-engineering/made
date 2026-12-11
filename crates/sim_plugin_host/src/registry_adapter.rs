@@ -820,7 +820,7 @@ fn invocation_inputs(
         let mut provider_images = Vec::new();
         let mut beeble_images = Vec::new();
         let mut hitpaw_images = Vec::new();
-        let mut bfl_ultra_images = Vec::new();
+        let mut bounded_png_inputs = Vec::new();
         for port in node
             .ports
             .iter()
@@ -879,7 +879,7 @@ fn invocation_inputs(
                 return Err(invalid_value("images"));
             }
             let mut plugin_values = Vec::with_capacity(values.len());
-            for value in values {
+            for (value_index, value) in values.into_iter().enumerate() {
                 let (plugin_value, imported_handle) =
                     plugin_value(port, value, registry, profile_id, context)?;
                 if prepare_claude_images && port.id == "images" {
@@ -907,11 +907,19 @@ fn invocation_inputs(
                         .ok_or_else(|| invalid_value(&port.id))?;
                     hitpaw_images.push((plugin_value.clone(), handle.clone()));
                 }
-                if provider_descriptor.is_some() && bfl_ultra_uses_first_image(&node.id, &port.id) {
+                if let Some(kind) = provider_descriptor
+                    .and_then(|_| BoundedProviderPngInput::for_port(&node.id, &port.id))
+                {
                     let (_, handle) = imported_handle
                         .as_ref()
                         .ok_or_else(|| invalid_value(&port.id))?;
-                    bfl_ultra_images.push((plugin_value.clone(), handle.clone()));
+                    bounded_png_inputs.push((
+                        port.id.as_str(),
+                        value_index,
+                        kind,
+                        plugin_value.clone(),
+                        handle.clone(),
+                    ));
                 }
                 if let Some((key, handle)) = imported_handle {
                     remember_imported_handle(&mut imported_handles, key, handle);
@@ -928,7 +936,7 @@ fn invocation_inputs(
         }
         prepare_beeble_input_media(&mut inputs, &beeble_images, context)?;
         prepare_hitpaw_input_media(&mut inputs, &hitpaw_images, context)?;
-        prepare_bfl_ultra_input_media(&mut inputs, &bfl_ultra_images, context)?;
+        prepare_bounded_provider_png_inputs(&mut inputs, &bounded_png_inputs, context)?;
         Ok((inputs, imported_handles))
     })();
     if context.cancellation.is_cancelled() {
@@ -978,35 +986,78 @@ pub(crate) fn bfl_ultra_uses_first_image(node_id: &str, port_id: &str) -> bool {
     node_id == "FluxProUltraImageNode" && port_id == "image_prompt"
 }
 
-fn prepare_bfl_ultra_input_media(
+pub(crate) fn bria_first_image_feature(node_id: &str, port_id: &str) -> Option<&'static str> {
+    match (node_id, port_id) {
+        ("BriaImageEditNode", "image") => Some("COMFY-NODE-0024"),
+        ("BriaRemoveImageBackground", "image") => Some("COMFY-NODE-0025"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BoundedProviderPngInput {
+    Image,
+    Mask,
+}
+
+impl BoundedProviderPngInput {
+    fn for_port(node_id: &str, port_id: &str) -> Option<Self> {
+        if bfl_ultra_uses_first_image(node_id, port_id)
+            || bria_first_image_feature(node_id, port_id).is_some()
+        {
+            Some(Self::Image)
+        } else if (node_id, port_id) == ("BriaImageEditNode", "mask") {
+            Some(Self::Mask)
+        } else {
+            None
+        }
+    }
+}
+
+fn prepare_bounded_provider_png_inputs(
     inputs: &mut InvocationInputs,
-    values: &[(PluginValue, NativeOpaqueHandle)],
+    values: &[(
+        &str,
+        usize,
+        BoundedProviderPngInput,
+        PluginValue,
+        NativeOpaqueHandle,
+    )],
     context: &NativeNodeContext,
 ) -> Result<(), NativeNodeFailure> {
-    let expected =
-        NativeHandleType::new(NativeHandleKind::Image, "IMAGE").map_err(plugin_failure)?;
-    for (value_index, (value, handle)) in values.iter().enumerate() {
+    const MAXIMUM_PIXELS: u64 = 2048 * 2048;
+    for (port_id, value_index, kind, value, handle) in values {
+        let expected = match kind {
+            BoundedProviderPngInput::Image => {
+                NativeHandleType::new(NativeHandleKind::Image, "IMAGE")
+            }
+            BoundedProviderPngInput::Mask => NativeHandleType::new(NativeHandleKind::Mask, "MASK"),
+        }
+        .map_err(plugin_failure)?;
         let payload = context
             .handle_store()
             .resolve(handle, &expected, &context.cancellation)
             .map_err(plugin_failure)?;
         let NativeStoredPayload::Tensor(tensor) = payload.as_ref() else {
-            return Err(invalid_value("image_prompt"));
+            return Err(invalid_value(port_id));
         };
-        let bytes = context.prepare_provider_image_png(
-            tensor
-                .image()
-                .ok_or_else(|| invalid_value("image_prompt"))?,
-            0,
-            Some(2048 * 2048),
-        )?;
+        let bytes = match kind {
+            BoundedProviderPngInput::Image => context.prepare_provider_image_png(
+                tensor.image().ok_or_else(|| invalid_value(port_id))?,
+                0,
+                Some(MAXIMUM_PIXELS),
+            )?,
+            BoundedProviderPngInput::Mask => {
+                context.prepare_provider_mask_png(tensor.tensor(), MAXIMUM_PIXELS)?
+            }
+        };
         let source_digest =
             hex_digest(&Sha256::digest(value.abi_bytes().map_err(plugin_failure)?).into());
         let content_digest = hex_digest(&Sha256::digest(&bytes).into());
         inputs
             .register_media_batch_item(
-                "image_prompt",
-                u32::try_from(value_index).map_err(plugin_failure)?,
+                *port_id,
+                u32::try_from(*value_index).map_err(plugin_failure)?,
                 0,
                 InvocationMediaContent::new("image/png", source_digest, content_digest, bytes),
             )
@@ -1698,7 +1749,7 @@ fn provider_transport_request(
                 || (node.id == "ClaudeNode" && port_id == "images")
                 || BeeblePngInput::for_port(&node.id, port_id).is_some()
                 || hitpaw_uses_first_image(&node.id, port_id)
-                || bfl_ultra_uses_first_image(&node.id, port_id)
+                || BoundedProviderPngInput::for_port(&node.id, port_id).is_some()
                 || (node.id == "BeebleSwitchXVideoEdit" && port_id == "alpha_mask")
             {
                 // Encoded provider inputs consume admitted PNG attachments; the request
@@ -2723,6 +2774,210 @@ mod tests {
         }
         assert_eq!(generation.len(), 1);
         assert_eq!(generation.resident_bytes(), resident);
+        Ok(())
+    }
+
+    #[test]
+    fn bria_image_edit_attachments_match_source_pixels_and_keep_tensor_identity()
+    -> Result<(), Box<dyn Error>> {
+        use sim_nodes::{NativeNodeComputeSession, NativeNodeServiceIdentity, NativeNodeServices};
+        use sim_tensor::{ImageTensor, NativeTensorPayload, NativeTensorRole};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../sim_test_support/fixtures/providers/bria/image-preparation.json"
+        ))?;
+        let node_id = "BriaImageEditNode";
+        let registry = sim_runtime::generated_native_node_registry_projection(None)?;
+        let descriptor = registry
+            .descriptor(node_id)
+            .ok_or("missing Bria descriptor")?;
+        let types = TypeRegistry::built_in()?;
+        let mut image_port = input_port(&types, "IMAGE", PortSerialization::Handle)?;
+        image_port.id = "image".to_owned();
+        image_port.name = image_port.id.clone();
+        let mut mask_port = input_port(&types, "MASK", PortSerialization::Handle)?;
+        mask_port.id = "mask".to_owned();
+        mask_port.name = mask_port.id.clone();
+        mask_port.presence = PortPresence::Optional;
+        let node = PluginNode {
+            id: node_id.to_owned(),
+            version: ApiVersion::new(1, 0, 0),
+            display_name: "Bria FIBO Image Edit".to_owned(),
+            category: "test/provider".to_owned(),
+            ports: vec![image_port, mask_port],
+            determinism: DeterminismPolicy::External,
+            cache: CachePolicy::Never,
+            effects: EffectPolicy::Provider,
+        };
+        let (backend, authority) = CpuWorkspaceAuthority::create_backend(256 * 1024 * 1024)?;
+        let backend = Arc::new(backend);
+        let scratch = authority.authorize_workspace(128 * 1024 * 1024)?;
+        let attempt_id = AttemptId(Uuid::from_u128(0x43800));
+        let graph_node_id = NodeId::from("bria-image-edit");
+        let generation = NativeHandleStoreGeneration::with_capacities(3, 128 * 1024 * 1024)?;
+        let store = generation.handle_store_for_attempt(attempt_id);
+        let compute = NativeNodeComputeSession::checked(
+            NativeNodeServiceIdentity::checked(
+                Uuid::from_u128(0x43801),
+                attempt_id,
+                graph_node_id.clone(),
+            )?,
+            backend.clone(),
+            StreamId::DEFAULT,
+            &scratch,
+        )?;
+        let cancellation = CancellationToken::default();
+        let context = NativeNodeContext::new_with_services(
+            PromptId(Uuid::from_u128(0x43802)),
+            attempt_id,
+            graph_node_id,
+            cancellation.clone(),
+            scratch,
+            store.clone(),
+            NativeNodeServices::checked(None, None, Some(compute))?,
+        )?;
+        let execution = context.compute_session()?.execution_context(&context)?;
+        let mut image_pixels =
+            serde_json::from_value::<Vec<f32>>(fixture["inputs"]["rgba_first"].clone())?;
+        let second_channel =
+            serde_json::from_value::<f32>(fixture["inputs"]["rgba_second_value"].clone())?;
+        image_pixels.extend([second_channel; 16]);
+        let image = ImageTensor::from_f32(&backend, &execution, 2, 2, 2, 4, &image_pixels)?;
+        let image = store.publish(
+            NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                NativeTensorRole::Image,
+                image,
+            )?)),
+            &cancellation,
+        )?;
+        let mask_pixels = serde_json::from_value::<Vec<f32>>(fixture["inputs"]["mask"].clone())?;
+        let mask = backend
+            .upload_f32(
+                TensorDescriptor::contiguous(
+                    vec![2, 2, 2],
+                    DType::F32,
+                    DeviceId::CPU,
+                    StreamId::DEFAULT,
+                )?,
+                &mask_pixels,
+                &execution,
+            )?
+            .0;
+        let mask = store.publish(
+            NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_tensor(
+                NativeTensorRole::Mask,
+                mask,
+            )?)),
+            &cancellation,
+        )?;
+        let [batch, height, width, channels] =
+            serde_json::from_value::<[u64; 4]>(fixture["inputs"]["oversized_shape"].clone())?;
+        let pixel = serde_json::from_value::<f32>(fixture["inputs"]["oversized_value"].clone())?;
+        let oversized = ImageTensor::from_f32(
+            &backend,
+            &execution,
+            batch,
+            height,
+            width,
+            channels,
+            &vec![pixel; usize::try_from(batch * height * width * channels)?],
+        )?;
+        let oversized = store.publish(
+            NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                NativeTensorRole::Image,
+                oversized,
+            )?)),
+            &cancellation,
+        )?;
+        let resident = generation.resident_bytes();
+        let prepare = |image, mask| {
+            let mut values =
+                BTreeMap::from([("image".to_owned(), NativeValue::Handle { value: image })]);
+            if let Some(mask) = mask {
+                values.insert("mask".to_owned(), NativeValue::Handle { value: mask });
+            }
+            smol::block_on(prepare_native_provider_invocation(
+                &node,
+                descriptor,
+                values,
+                "profile-a",
+                &context,
+            ))
+        };
+        let small = prepare(image.clone(), Some(mask))?;
+        let large = prepare(oversized, None)?;
+        for (prepared, port_id, expected) in [
+            (&small, "image", &fixture["image"]),
+            (&small, "mask", &fixture["mask"]),
+            (&large, "image", &fixture["oversized_image"]),
+        ] {
+            let frames = prepared
+                .inputs
+                .media_batches
+                .get(port_id)
+                .and_then(|values| values.get(&0))
+                .ok_or_else(|| format!("missing Bria {port_id} attachment"))?;
+            assert_eq!(frames.len(), 1);
+            let media = frames.get(&0).ok_or("missing first Bria frame")?;
+            assert_eq!(media.media_type, "image/png");
+            let transport = prepared
+                .request
+                .ports()
+                .iter()
+                .find(|port| port.port_id() == port_id)
+                .and_then(|port| port.values().first())
+                .ok_or("missing Bria compact tensor identity")?;
+            assert_eq!(transport.encoding(), ProviderTransportEncoding::PluginValue);
+            assert_eq!(
+                media.source_value_sha256,
+                hex_digest(&Sha256::digest(transport.abi_bytes()).into())
+            );
+            assert_eq!(
+                media.content_sha256,
+                hex_digest(&Sha256::digest(&media.bytes).into())
+            );
+            let decoded = sim_media::decode_downloaded_image_rgba(
+                &media.bytes,
+                sim_media::PngLimits::default(),
+                &context.cancellation,
+            )?;
+            assert_eq!(
+                u64::from(decoded.width),
+                expected["width"].as_u64().ok_or("missing source width")?
+            );
+            assert_eq!(
+                u64::from(decoded.height),
+                expected["height"].as_u64().ok_or("missing source height")?
+            );
+            let channels = if expected["mode"] == "RGBA" { 4 } else { 3 };
+            assert_eq!(
+                media.bytes.get(25),
+                Some(&(if channels == 4 { 6 } else { 2 }))
+            );
+            let pixels = decoded
+                .pixels_bhwc
+                .chunks_exact(4)
+                .flat_map(|pixel| pixel.iter().take(channels))
+                .map(|value| (value * 255.0).round() as u8)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                expected["pixel_sha256"],
+                hex_digest(&Sha256::digest(pixels).into())
+            );
+        }
+        assert_eq!(large.inputs.values.get("mask"), Some(&None));
+        assert!(!large.inputs.media_batches.contains_key("mask"));
+        assert!(large.request.to_bytes()?.len() < 4096);
+        assert_eq!(generation.len(), 3);
+        assert_eq!(generation.resident_bytes(), resident);
+        cancellation.cancel();
+        assert_eq!(
+            prepare(image, None)
+                .err()
+                .ok_or("cancelled Bria prepare succeeded")?
+                .kind,
+            NativeNodeFailureKind::Interrupted
+        );
         Ok(())
     }
 

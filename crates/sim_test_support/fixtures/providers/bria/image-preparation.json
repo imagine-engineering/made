@@ -1,0 +1,108 @@
+{
+  "source_sha256": {
+    "comfy_api_nodes/nodes_bria.py": "267c7bf3cde3d9e57242de1782ee4fcb3394b9c845d79d0f1170379545d67c4b",
+    "comfy_api_nodes/util/conversions.py": "632476df7c448efcc80acc045b45a3f1c6cf44540c7883bb380615040cc9d7a2",
+    "comfy_api_nodes/util/upload_helpers.py": "aa761b97035139e84250579e58b85497fb64f6f40137ab8089757fbe2dde2c39",
+    "comfy_api_nodes/util/_helpers.py": "e4dc3b437efb91819a43047476abf62d1661ca88b77bde41b5ac23ed7aee050b",
+    "comfy/utils.py": "8b8805ca837e20c922a846854156d10e214654f69df96be90969522f9def2bdb"
+  },
+  "environment": {
+    "torch": "2.8.0+cpu",
+    "numpy": "1.26.4",
+    "pillow": "12.3.0"
+  },
+  "inputs": {
+    "rgba_first": [
+      0.0,
+      0.5,
+      1.0,
+      0.125,
+      1.0,
+      0.5,
+      0.0,
+      0.25,
+      0.75,
+      0.25,
+      0.0,
+      0.5,
+      0.25,
+      0.75,
+      0.0,
+      1.0
+    ],
+    "rgba_second_value": 0.875,
+    "mask": [
+      0.0,
+      0.25,
+      0.5,
+      1.0,
+      1.0,
+      0.5,
+      0.25,
+      0.0
+    ],
+    "oversized_shape": [
+      1,
+      2048,
+      2050,
+      3
+    ],
+    "oversized_value": 0.25
+  },
+  "mask": {
+    "mode": "RGB",
+    "width": 2,
+    "height": 2,
+    "content_type": null,
+    "label": "Uploading mask",
+    "pixel_sha256": "e7502729ba396dc2453a59e5472d4ba17b88702579f478a241a816cea585fe0a",
+    "pixels": [
+      0,
+      0,
+      0,
+      63,
+      63,
+      63,
+      127,
+      127,
+      127,
+      255,
+      255,
+      255
+    ]
+  },
+  "image": {
+    "mode": "RGBA",
+    "width": 2,
+    "height": 2,
+    "content_type": null,
+    "label": "Uploading image",
+    "pixel_sha256": "527f05ac32d885933f2b34d1e6f5746a2822863b6d48e0a2221eb6699a0d4dd5",
+    "pixels": [
+      0,
+      127,
+      255,
+      31,
+      255,
+      127,
+      0,
+      63,
+      191,
+      63,
+      0,
+      127,
+      63,
+      191,
+      0,
+      255
+    ]
+  },
+  "oversized_image": {
+    "mode": "RGB",
+    "width": 2048,
+    "height": 2046,
+    "content_type": null,
+    "label": "Uploading image",
+    "pixel_sha256": "f61294a5c91683db901b152b1793023bb5c85cb3b925f91e25a597753c0e2422"
+  }
+}

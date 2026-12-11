@@ -16,13 +16,21 @@ with zero uploads and requests. Storage/media encoding and codecs are explicit
 probe boundaries. Run generate_source_contract.py --check, optionally with
 --source-root pointing to the pinned development source tree.
 
+`image-preparation.json` records the pinned source image preparation for the
+first image frame, RGB mask conversion, and the 2048 × 2048 pixel budget. The
+reference executes the original `upload_image_to_comfyapi`, `tensor_to_bytesio`,
+mask conversion, and Lanczos helpers with the recorded PyTorch, NumPy, and
+Pillow versions. A local upload witness captured decoded pixels before storage.
+The runtime fixture compares dimensions, channels and the decoded pixel digest.
+
 BriaTransport delegates prepared uploads, clocks, retry handles, interruption
 and delays to the canonical host. Image uploads preserve MIME=None: storage
 creation omits content_type and presigned PUT suppresses automatic Content-Type.
 Video upload requests require canonical MP4/H264 bytes with video/mp4 MIME.
-The canonical preparer must select the first image batch member, convert masks,
-respect the source 2048*2048 image pixel bound and project background images to
-RGB. The bounded adapter additionally rejects nonfinite/nonpositive durations
+The native preparer selects the first image batch member for the two exact
+Bria image nodes and converts the optional first edit mask to an RGB PNG. It
+preserves the original tensor identity and applies the source 2048 × 2048
+pixel bound. RGB projection of video background images remains outstanding. The bounded adapter additionally rejects nonfinite/nonpositive durations
 and limits aggregate prepared/download bytes to 16 MiB; these are host bounds.
 Generation, polling and download retries preserve separate source policies.
 Queued status polls do not consume the 480 non-queued poll budget; a separate
@@ -42,7 +50,7 @@ no output; successful native media allocation is not claimed.
 
 The real PNG download fixture is reused by reference from BFL. No PNG bytes are
 passed off as an encoded video. Existing structural demux fixtures are not
-certified video files and are not used as valid Bria media. Actual input
+certified video files and are not used as valid Bria media. Video input
 preparation, storage/WASM guest bridging, native media/alpha materialization,
 signing payload and real worker restart still require coordinator integration.
 There are no live paid calls, credentials or production signatures here.

@@ -2620,7 +2620,18 @@ impl InvocationHost {
                                             && claim.feature_id == "COMFY-NODE-0188"
                                     })
                             })
-                            && registry_adapter::bfl_ultra_uses_first_image(&node.id, &port.id);
+                            && registry_adapter::bfl_ultra_uses_first_image(&node.id, &port.id)
+                        || manifest.identifier == "zed.sim.provider.bria"
+                            && registry_adapter::bria_first_image_feature(&node.id, &port.id)
+                                .is_some_and(|feature_id| {
+                                    manifest.provider_binding.as_ref().is_some_and(|binding| {
+                                        binding.implementation_namespace == manifest.identifier
+                                            && binding.bindings.iter().any(|claim| {
+                                                claim.node_id == node.id
+                                                    && claim.feature_id == feature_id
+                                            })
+                                    })
+                                });
                     let mut media = Vec::with_capacity(values.len());
                     for (index, value) in values.iter().enumerate() {
                         let index = u32::try_from(index)
@@ -5465,6 +5476,53 @@ mod tests {
     #[test]
     fn bfl_ultra_first_image_admission_is_bound_to_signed_namespace_node_port_and_feature()
     -> Result<(), Box<dyn Error>> {
+        check_signed_first_provider_image(
+            "zed.sim.provider.bfl",
+            "FluxProUltraImageNode",
+            "image_prompt",
+            "COMFY-NODE-0188",
+            "Flux2ImageNode",
+            "COMFY-NODE-0174",
+        )
+    }
+
+    #[test]
+    fn bria_first_image_admission_is_bound_to_signed_namespace_node_port_and_feature()
+    -> Result<(), Box<dyn Error>> {
+        for (node_id, feature_id, other_node_id, other_feature_id) in [
+            (
+                "BriaImageEditNode",
+                "COMFY-NODE-0024",
+                "BriaRemoveVideoBackground",
+                "COMFY-NODE-0025",
+            ),
+            (
+                "BriaRemoveImageBackground",
+                "COMFY-NODE-0025",
+                "BriaRemoveVideoBackground",
+                "COMFY-NODE-0024",
+            ),
+        ] {
+            check_signed_first_provider_image(
+                "zed.sim.provider.bria",
+                node_id,
+                "image",
+                feature_id,
+                other_node_id,
+                other_feature_id,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_signed_first_provider_image(
+        expected_namespace: &str,
+        expected_node: &str,
+        expected_port: &str,
+        expected_feature: &str,
+        other_node: &str,
+        other_feature: &str,
+    ) -> Result<(), Box<dyn Error>> {
         use sim_plugin_sdk::{
             ApiRequirement, ApiVersion, CachePolicy, DType, DeterminismPolicy, DeviceId,
             EffectPolicy, ManifestProvenance, ManifestSignature, PLUGIN_SIGNATURE_ALGORITHM,
@@ -5480,14 +5538,17 @@ mod tests {
         let native = sim_runtime::generated_native_node_registry_projection(None)?;
         let contract = native
             .provider_binding_contract_sha256(
-                "FluxProUltraImageNode",
+                expected_node,
                 "zed:sim-provider-transport@1",
                 "zed:sim-provider-materializer@1",
             )?
-            .ok_or("missing canonical BFL contract")?;
-        let key = PluginSigningKey::new("test.bfl.ultra", b"0123456789abcdef0123456789abcdef")?;
+            .ok_or("missing canonical provider contract")?;
+        let key = PluginSigningKey::new(
+            "test.first-provider-image",
+            b"0123456789abcdef0123456789abcdef",
+        )?;
         let trust = PluginTrustPolicy::new([PluginVerificationKey::new(
-            "test.bfl.ultra",
+            "test.first-provider-image",
             key.verification_key_bytes()?,
         )?])?;
         let host = PluginHost::with_configuration(
@@ -5497,15 +5558,15 @@ mod tests {
                 .map(|feature| (*feature).to_owned()),
         )?;
         for (node_id, port_id) in [
-            ("FluxProUltraImageNode", "image_prompt"),
-            ("Flux2ImageNode", "image_prompt"),
-            ("FluxProUltraImageNode", "reference_image"),
+            (expected_node, expected_port),
+            (other_node, expected_port),
+            (expected_node, "reference_image"),
         ] {
             for (namespace, bound, feature_id) in [
-                ("zed.sim.provider.bfl", true, "COMFY-NODE-0188"),
-                ("zed.sim.provider.bfl", false, "COMFY-NODE-0188"),
-                ("test.other", true, "COMFY-NODE-0188"),
-                ("zed.sim.provider.bfl", true, "COMFY-NODE-0174"),
+                (expected_namespace, true, expected_feature),
+                (expected_namespace, false, expected_feature),
+                ("test.other", true, expected_feature),
+                (expected_namespace, true, other_feature),
             ] {
                 let mut binding = ProviderBindingSet {
                     schema_version: 1,
@@ -5533,11 +5594,11 @@ mod tests {
                     digest_sha256: "0".repeat(64),
                     signature: ManifestSignature {
                         algorithm: PLUGIN_SIGNATURE_ALGORITHM.to_owned(),
-                        key_id: "test.bfl.ultra".to_owned(),
+                        key_id: "test.first-provider-image".to_owned(),
                         value: "0".repeat(128),
                     },
                     provenance: ManifestProvenance {
-                        source: "fixture://bfl-ultra".to_owned(),
+                        source: "fixture://first-provider-image".to_owned(),
                         publisher: "Test".to_owned(),
                         registry: None,
                     },
@@ -5545,7 +5606,7 @@ mod tests {
                     nodes: vec![PluginNode {
                         id: node_id.to_owned(),
                         version: ApiVersion::new(1, 0, 0),
-                        display_name: "BFL Ultra".to_owned(),
+                        display_name: expected_node.to_owned(),
                         category: "test".to_owned(),
                         ports: vec![PluginPort {
                             id: port_id.to_owned(),
@@ -5623,10 +5684,10 @@ mod tests {
                     };
                     let result = begin(inputs.clone());
                     if !bound
-                        || namespace != "zed.sim.provider.bfl"
-                        || node_id != "FluxProUltraImageNode"
-                        || port_id != "image_prompt"
-                        || feature_id != "COMFY-NODE-0188"
+                        || namespace != expected_namespace
+                        || node_id != expected_node
+                        || port_id != expected_port
+                        || feature_id != expected_feature
                     {
                         assert!(result.is_err());
                         continue;
