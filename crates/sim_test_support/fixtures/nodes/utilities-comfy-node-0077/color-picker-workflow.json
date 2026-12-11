@@ -1,0 +1,280 @@
+{
+  "version": 0.4,
+  "last_node_id": 6,
+  "last_link_id": 5,
+  "nodes": [
+    {
+      "id": "1",
+      "type": "LoadImage",
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        240,
+        100
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "image"
+        ]
+      },
+      "widgets_values": [
+        "fixture.png"
+      ]
+    },
+    {
+      "id": "2",
+      "type": "ImageScale",
+      "pos": [
+        280,
+        0
+      ],
+      "size": [
+        240,
+        160
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "upscale_method",
+          "width",
+          "height",
+          "crop"
+        ]
+      },
+      "widgets_values": [
+        "nearest-exact",
+        4,
+        0,
+        "disabled"
+      ]
+    },
+    {
+      "id": "3",
+      "type": "ImageInvert",
+      "pos": [
+        560,
+        0
+      ],
+      "size": [
+        200,
+        80
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            3,
+            4
+          ]
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    },
+    {
+      "id": "4",
+      "type": "PreviewImage",
+      "pos": [
+        800,
+        -100
+      ],
+      "size": [
+        220,
+        120
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    },
+    {
+      "id": "5",
+      "type": "SaveImage",
+      "pos": [
+        800,
+        100
+      ],
+      "size": [
+        220,
+        140
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "filename_prefix"
+        ]
+      },
+      "widgets_values": [
+        "task679-color-picker"
+      ]
+    },
+    {
+      "id": "6",
+      "type": "ColorToRGBInt",
+      "pos": [
+        20,
+        -165
+      ],
+      "size": [
+        230,
+        110
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "rgb_int",
+          "type": "INT",
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "hex",
+          "type": "COLOR",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "color"
+        ]
+      },
+      "widgets_values": [
+        "#000020"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      "1",
+      0,
+      "2",
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      "2",
+      0,
+      "3",
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      "3",
+      0,
+      "4",
+      0,
+      "IMAGE"
+    ],
+    [
+      4,
+      "3",
+      0,
+      "5",
+      0,
+      "IMAGE"
+    ],
+    [
+      5,
+      "6",
+      0,
+      "2",
+      1,
+      "INT"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {}
+}

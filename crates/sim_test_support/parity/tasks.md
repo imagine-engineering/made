@@ -13418,7 +13418,7 @@ Evidence retained beneath an unchecked task is historical pre-reopen evidence on
 
   - _Evidence: 2026-12-11 closure audit. The earlier selector ran no tests. The repaired VAL-NODE-CLOSURE-001 runner executed the two-profile runtime inventory and wrote a partial receipt for all 801 catalog rows. The existing scoped family evidence is retained. Exact implemented/provider/placeholder and per-node closure evidence remains pending.
 
-- [ ] 679. Implement native node family: utilities part 1
+- [~] 679. Implement native node family: utilities part 1
   - _id: comfy-parity-native-nodes-utilities-comfy-node-0077
   - Outcome: The 10 rows assigned to this disjoint `utilities` leaf receive exact native descriptors, implementations or native provider implementations, and per-node fixtures; early-slice nodes are reconciled rather than duplicated.
   - Wave: 421
@@ -13435,6 +13435,8 @@ Evidence retained beneath an unchecked task is historical pre-reopen evidence on
   - Validation: VAL-NODE-001, VAL-NODE-002, VAL-NODE-CLOSURE-001; commands: cargo check -p comfy_nodes -p comfy_test_support; cargo test -p comfy_nodes --all-targets; cargo test -p comfy_test_support --all-targets; ./script/clippy -p comfy_nodes -p comfy_test_support
   - _Validation: VAL-NODE-001, VAL-NODE-002, VAL-NODE-CLOSURE-001; commands: cargo check -p comfy_nodes -p comfy_test_support; cargo test -p comfy_nodes --all-targets; cargo test -p comfy_test_support --all-targets; ./script/clippy -p comfy_nodes -p comfy_test_support
   - Done when: Every exactly assigned feature row (COMFY-NODE-0077, COMFY-NODE-0083, COMFY-NODE-0085, COMFY-NODE-0114, COMFY-NODE-0123, COMFY-NODE-0127, COMFY-NODE-0128, COMFY-NODE-0253, COMFY-NODE-0489, COMFY-NODE-0545) passes exact schema, success, boundary, list/lazy, validation, cache/change, effect, failure, cancellation, persistence, and recovery checks; no unassigned row is claimed. CreateBoundingBoxes delegates scalable default-font measurement, wrapping, glyph rasterization, and RGBA composition to the canonical media text-rendering owner; no leaf-local bitmap font or text approximation is permitted.
+
+  - _Evidence: 2026-12-11 COMFY-NODE-0077 Color Picker checkpoint. The compiled runtime now registers the pinned COLOR input and exact integer and COLOR outputs. All 34 independently captured source cases match, including raw color retention, boundaries and errors. Native direct cancellation and the linked image workflow passed. Cache replay and a fresh executor produced identical PNGs. The fixed desktop app executed the linked resize in Restricted Mode and published a 32 by 16 PNG whose 512 RGB pixels match. The app still preserves the color widget as a read-only literal. The other nine rows and interactive widget acceptance remain open.
 
 - [~] 680. Implement native node family: utilities part 2
   - _id: comfy-parity-native-nodes-utilities-comfy-node-0610

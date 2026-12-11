@@ -1,0 +1,206 @@
+{
+  "format": "sim.source.color-picker.v1",
+  "source_sha256": {
+    "comfy_extras/nodes_color.py": "61e37fc0e1c8481993315fa69bcff427f6542265fdab4c15f6fd525dca47d8de",
+    "comfy_extras/color_util.py": "37d0395fad834def499b97e17ced4301ba21c6c7bed7192210d088634ecc4109"
+  },
+  "python_version": "3.12.13",
+  "cases": [
+    {
+      "input": "#000000",
+      "outputs": [
+        0,
+        "#000000"
+      ]
+    },
+    {
+      "input": "#ffffff",
+      "outputs": [
+        16777215,
+        "#ffffff"
+      ]
+    },
+    {
+      "input": "#FFFFFF",
+      "outputs": [
+        16777215,
+        "#FFFFFF"
+      ]
+    },
+    {
+      "input": "#01aBcF",
+      "outputs": [
+        109519,
+        "#01aBcF"
+      ]
+    },
+    {
+      "input": "#8000FF",
+      "outputs": [
+        8388863,
+        "#8000FF"
+      ]
+    },
+    {
+      "input": "#123456",
+      "outputs": [
+        1193046,
+        "#123456"
+      ]
+    },
+    {
+      "input": "#0a1B2c",
+      "outputs": [
+        662316,
+        "#0a1B2c"
+      ]
+    },
+    {
+      "input": "#12345",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#1234567",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": " 123456",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "1234567",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "##23456",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#gg2233",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#1234g0",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#-12345",
+      "outputs": [
+        -56507,
+        "#-12345"
+      ]
+    },
+    {
+      "input": "#+A2345",
+      "outputs": [
+        664389,
+        "#+A2345"
+      ]
+    },
+    {
+      "input": "#0x1234",
+      "outputs": [
+        16777215,
+        "#0x1234"
+      ]
+    },
+    {
+      "input": "#0X_1eF",
+      "outputs": [
+        16777215,
+        "#0X_1eF"
+      ]
+    },
+    {
+      "input": "#1_2345",
+      "outputs": [
+        16777215,
+        "#1_2345"
+      ]
+    },
+    {
+      "input": "#_12345",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#1__234",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#12345_",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "# 12345",
+      "outputs": [
+        74565,
+        "# 12345"
+      ]
+    },
+    {
+      "input": "#12345 ",
+      "outputs": [
+        1192965,
+        "#12345 "
+      ]
+    },
+    {
+      "input": "#\t12345",
+      "outputs": [
+        74565,
+        "#\t12345"
+      ]
+    },
+    {
+      "input": "#\u000b12345",
+      "outputs": [
+        74565,
+        "#\u000b12345"
+      ]
+    },
+    {
+      "input": "#\u001c12345",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#\u00a012345",
+      "outputs": [
+        74565,
+        "#\u00a012345"
+      ]
+    },
+    {
+      "input": "#\uff11\uff12\uff21b\uff13\uff14",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#\uff11\uff12Ab\uff13\uff14",
+      "outputs": [
+        1223476,
+        "#\uff11\uff12Ab\uff13\uff14"
+      ]
+    },
+    {
+      "input": "#\u0661\u0662Ab\u0663\u0664",
+      "outputs": [
+        1223476,
+        "#\u0661\u0662Ab\u0663\u0664"
+      ]
+    },
+    {
+      "input": "#\ud835\udfce\ud835\udfcf2345",
+      "outputs": [
+        74565,
+        "#\ud835\udfce\ud835\udfcf2345"
+      ]
+    },
+    {
+      "input": "#\u00b923456",
+      "error": "Color must be in format #RRGGBB"
+    },
+    {
+      "input": "#\u000012345",
+      "error": "Color must be in format #RRGGBB"
+    }
+  ]
+}

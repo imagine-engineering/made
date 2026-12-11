@@ -365,7 +365,7 @@ fn python_decimal_field_index(
     Ok(Some(index))
 }
 
-fn python_unicode_15_decimal_digit(character: char) -> Option<u8> {
+pub(crate) fn python_unicode_15_decimal_digit(character: char) -> Option<u8> {
     let codepoint = u32::from(character);
     let index = PYTHON_UNICODE_15_DECIMAL_ZEROES.partition_point(|zero| *zero <= codepoint);
     let zero = PYTHON_UNICODE_15_DECIMAL_ZEROES.get(index.checked_sub(1)?)?;

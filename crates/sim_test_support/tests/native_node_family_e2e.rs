@@ -8483,3 +8483,207 @@ fn sdpose_extraction_fixture(boundaries_only: bool) -> Result<(), Box<dyn Error>
     assert_eq!(generation.len(), 4);
     Ok(())
 }
+
+#[test]
+fn task679_color_picker_matches_pinned_source_and_cancellation() -> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry
+        .node("ColorToRGBInt")
+        .ok_or("missing registered native Color Picker")?;
+    let descriptor = registry
+        .descriptor("ColorToRGBInt")
+        .ok_or("missing native Color Picker descriptor")?;
+    let schema = descriptor
+        .source_schema
+        .as_ref()
+        .ok_or("missing Color Picker schema")?;
+    assert_eq!(schema.inputs.len(), 1);
+    let input = schema.inputs.first().ok_or("missing Color Picker input")?;
+    assert_eq!(input.source_type_names, ["COLOR"]);
+    let output_types: Vec<_> = schema
+        .outputs
+        .iter()
+        .map(|output| output.source_type_name.as_str())
+        .collect();
+    assert_eq!(output_types, ["INT", "COLOR"]);
+    assert_eq!(
+        descriptor.cache,
+        sim_nodes::NativeCachePolicy::InputIdentity
+    );
+    assert_eq!(descriptor.effect, sim_nodes::NativeEffectClass::Pure);
+    assert!(!descriptor.output_node);
+
+    let source_bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/color-picker-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(source_bytes)),
+        "51819a89d14273dcd604930e9cf63d6e918835368c64fedf4a0ad6b7cb1cf4f5"
+    );
+    let source: Value = serde_json::from_slice(source_bytes)?;
+    assert_eq!(source["format"], "sim.source.color-picker.v1");
+    let cases = source["cases"]
+        .as_array()
+        .ok_or("missing Color Picker cases")?;
+    assert_eq!(cases.len(), 34);
+
+    let (_, authority) = CpuWorkspaceAuthority::create_backend(1)?;
+    let attempt_id = AttemptId(Uuid::from_u128(0x67901));
+    let generation = NativeHandleStoreGeneration::with_capacities(1, 1)?;
+    let store = generation.handle_store_for_attempt(attempt_id);
+    let context = |cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67902)),
+            attempt_id,
+            NodeId("color-picker".to_owned()),
+            cancellation,
+            authority.authorize_workspace(0)?,
+            store.clone(),
+        )?)
+    };
+    let inputs = |color: &str| {
+        BTreeMap::from([(
+            "color".to_owned(),
+            NativeValue::Primitive {
+                value: NativePrimitive::String(color.to_owned()),
+            },
+        )])
+    };
+    for case in cases {
+        let color = case["input"].as_str().ok_or("missing source color")?;
+        let result =
+            smol::block_on(node.execute(context(CancellationToken::default())?, inputs(color)));
+        if let Some(expected) = case["error"].as_str() {
+            let failure = result.expect_err("invalid source color");
+            assert_eq!(failure.message, expected, "{color:?}");
+            assert_eq!(failure.kind, NativeNodeFailureKind::Failure);
+            continue;
+        }
+        let expected = case["outputs"].as_array().ok_or("missing source outputs")?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result?
+        else {
+            return Err("Color Picker produced no values".into());
+        };
+        assert_eq!(
+            outputs,
+            vec![
+                NativeValue::Primitive {
+                    value: NativePrimitive::Integer(
+                        expected[0].as_i64().ok_or("missing source RGB integer")?
+                    ),
+                },
+                NativeValue::Primitive {
+                    value: NativePrimitive::String(
+                        expected[1]
+                            .as_str()
+                            .ok_or("missing source color output")?
+                            .to_owned()
+                    ),
+                },
+            ],
+            "{color:?}"
+        );
+        assert!(ui.is_none() && effects.is_empty());
+    }
+    let cancellation = CancellationToken::default();
+    assert!(cancellation.cancel());
+    let failure = smol::block_on(node.execute(context(cancellation)?, inputs("#aabbcc")))
+        .expect_err("cancelled Color Picker");
+    assert_eq!(failure.kind, NativeNodeFailureKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Result<(), Box<dyn Error>>
+{
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/color-picker-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-color-picker")?;
+    let plan = compile_generated_native_prompt(submission, None)?;
+    let color_node = NodeId::from("6");
+    assert!(matches!(
+        plan.nodes.get(&NodeId::from("2")).and_then(|node| node.inputs.get("width")),
+        Some(InputBinding::Link { source, output_index: 0, .. }) if source == &color_node
+    ));
+    let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    persisted.validate_integrity()?;
+
+    let input = encode_png_frame(
+        &[0.25, 0.5, 0.75, 1.0, 0.0, 0.5],
+        1,
+        1,
+        2,
+        3,
+        0,
+        &BTreeMap::new(),
+        PngLimits::default(),
+    )?;
+    let assets = BTreeMap::from([("fixture.png".to_owned(), input)]);
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(128 * 1024 * 1024)?;
+    let backend = Arc::new(backend);
+    let executor = NativeImageExecutor::new_with_generated_registry(
+        PROFILE_ID,
+        assets.clone(),
+        true,
+        backend.clone(),
+    )?;
+    let run = |executor: &NativeImageExecutor, plan: &CompiledPlan, attempt| {
+        Ok::<_, Box<dyn Error>>(executor.execute_blocking(
+            plan,
+            AttemptId(Uuid::from_u128(attempt)),
+            CancellationToken::default(),
+            0,
+            authority.authorize_workspace(64 * 1024 * 1024)?,
+        )?)
+    };
+    let first = run(&executor, &plan, 0x67910)?;
+    let cached = run(&executor, &persisted, 0x67911)?;
+    let replacement =
+        NativeImageExecutor::new_with_generated_registry(PROFILE_ID, assets, true, backend)?;
+    let recovered = run(&replacement, &persisted, 0x67912)?;
+    assert!(cached.report.cache_hits > first.report.cache_hits);
+
+    let expected_color = vec![
+        NativeValue::Primitive {
+            value: NativePrimitive::Integer(32),
+        },
+        NativeValue::Primitive {
+            value: NativePrimitive::String("#000020".to_owned()),
+        },
+    ];
+    let mut first_pngs = Vec::new();
+    for (index, execution) in [first, cached, recovered].into_iter().enumerate() {
+        assert_eq!(
+            execution.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            execution.report.error
+        );
+        assert_eq!(
+            execution.report.outputs.get(&color_node),
+            Some(&expected_color)
+        );
+        assert_eq!(execution.output_proposals.len(), 2);
+        let pngs: Vec<_> = execution
+            .output_proposals
+            .iter()
+            .map(|proposal| proposal.output().content().to_vec())
+            .collect();
+        for png in &pngs {
+            let image = sim_media::decode_png(png, PngLimits::default())?;
+            assert_eq!((image.width, image.height), (32, 16));
+        }
+        if index == 0 {
+            first_pngs = pngs;
+        } else {
+            assert_eq!(first_pngs, pngs);
+        }
+    }
+    Ok(())
+}
