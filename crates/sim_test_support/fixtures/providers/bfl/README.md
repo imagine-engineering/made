@@ -180,7 +180,10 @@ cargo test --locked -p sim_test_support --test plugin_e2e \
   -- --exact --ignored
 ```
 
-Registry deployment applies the default one-tick epoch deadline during
-preflight, which can interrupt the manifest call. Task 437 remains open for
-deployment timing stability, production guest integration, full native media,
-and application verification.
+Registry preflight and invocation each receive the configured elapsed epoch
+budget. The network-denied validation rebuilt the unsigned ten-node fixture
+from a fresh projection and passed the recipe and seven host and worker cases.
+Those cases cover actual worker loss, receipt settlement before PNG publication,
+rollback, late cancellation, structured compatibility, and manifest identity
+rejection. Production guest integration, full native media, application
+verification, and signed release qualification remain open for Task 437.
