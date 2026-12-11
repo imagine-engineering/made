@@ -4102,9 +4102,7 @@ impl GddCanvasDrawingGesture {
                     }
                 }
                 response => {
-                    if let Some(status) = &mut self.status
-                        && !matches!(self.tool, SourceCanvasDrawingTool::Pen(_))
-                    {
+                    if let Some(status) = &mut self.status {
                         update_canvas_tool_status(status, response);
                     }
                 }

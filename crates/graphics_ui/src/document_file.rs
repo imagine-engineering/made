@@ -1900,6 +1900,7 @@ impl SavedSceneCanvas {
             return press.status.as_ref();
         }
         if let Some(drag) = self.path_tool.as_ref().and_then(|tool| tool.drag.as_ref())
+            && !drag.gesture_failed
             && let CanvasPathTarget::Drawing(gesture) = &drag.target
             && let Some(status) = gesture.tool_status()
         {
@@ -46540,6 +46541,37 @@ pub(crate) mod tests {
                             Some(gpui::MouseButton::Left),
                             Default::default(),
                         );
+                        if swap_pen_handle {
+                            paint(window);
+                            assert!(
+                                window
+                                    .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                                    .is_some(),
+                                "The held Pen handle must display its pinned drawing hints"
+                            );
+                            item.read_with(window, |item, cx| {
+                                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                                let current =
+                                    Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                                let status = canvas.tool_status(current).expect("held Pen hints");
+                                for hint in [
+                                    "Cancel Segment",
+                                    "End Path",
+                                    "Break Colinear Handles",
+                                    "Swap Dragged Handle",
+                                    "15° Increments",
+                                    "Lock Angle",
+                                    "Drag Anchor",
+                                ] {
+                                    assert!(
+                                        status.hints.iter().any(|entry| entry.contains(hint)),
+                                        "{hint}: {:?}",
+                                        status.hints
+                                    );
+                                }
+                                assert_eq!(status.cursor, MouseCursorIcon::Default);
+                            });
+                        }
                         window.simulate_event(gpui::KeyDownEvent {
                             keystroke: key(),
                             is_held: false,
@@ -46572,6 +46604,14 @@ pub(crate) mod tests {
                                     ),
                                     "Tab must switch the active Pen handle and hide its cursor"
                                 );
+                                let status =
+                                    canvas.tool_status(current).expect("active Pen swap status");
+                                assert!(
+                                    status
+                                        .hints
+                                        .iter()
+                                        .any(|hint| hint.contains("Make Handles Colinear"))
+                                );
                                 assert!(!item.is_dirty(cx));
                             });
                         }
@@ -46593,6 +46633,20 @@ pub(crate) mod tests {
                                     Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
                                 assert!(canvas.tool_status(current).is_some_and(|status| {
                                     status.cursor == MouseCursorIcon::Default
+                                        && [
+                                            "End Path",
+                                            "Add Sharp Point",
+                                            "Add Smooth Point",
+                                            "Bend Prev. Point",
+                                        ]
+                                        .iter()
+                                        .all(|label| {
+                                            status.hints.iter().any(|hint| hint.contains(label))
+                                        })
+                                        && !status
+                                            .hints
+                                            .iter()
+                                            .any(|hint| hint.contains("Cancel Segment"))
                                 }));
                             });
                         }
