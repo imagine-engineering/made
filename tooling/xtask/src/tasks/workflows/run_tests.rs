@@ -85,7 +85,7 @@ fn standard_workspace_profile() -> NamedJob {
     NamedJob {
         name: "multiplayer_tools_standard".into(),
         job: Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
+            .runs_on(runners::MADE_CI_LINUX_ARM64)
             .timeout_minutes(120u32)
             .add_env(("ZED_PRODUCT_ID", RUST_PRODUCT_ID))
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
@@ -104,7 +104,7 @@ fn standard_workspace_profile() -> NamedJob {
 fn graphics_feature_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_X64))
+            .runs_on(runners::MADE_CI_LINUX_X64)
             .timeout_minutes(120u32)
             .add_env(("ZED_PRODUCT_ID", RUST_PRODUCT_ID))
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
@@ -128,7 +128,7 @@ fn graphics_feature_validation() -> NamedJob {
 fn shared_clippy() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
+            .runs_on(runners::MADE_CI_LINUX_ARM64)
             .timeout_minutes(60u32)
             .map(use_clang)
             .add_step(checkout_ci_source())
@@ -222,7 +222,7 @@ fn rust_product_nextest_command(measure_foreground: bool) -> String {
 fn copper_tests() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_X64))
+            .runs_on(runners::MADE_CI_LINUX_X64)
             .timeout_minutes(90u32)
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
             .add_env(("SCCACHE_GHA_ENABLED", "on"))
@@ -268,7 +268,7 @@ fn copper_tests() -> NamedJob {
 fn project_benchmarks() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
+            .runs_on(runners::MADE_CI_LINUX_ARM64)
             .timeout_minutes(75u32)
             .strategy(Strategy::default().fail_fast(false).matrix(json!({
                 "include": [
@@ -294,7 +294,7 @@ fn project_benchmarks() -> NamedJob {
 fn rust_tools_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
+            .runs_on(runners::MADE_CI_LINUX_ARM64)
             .timeout_minutes(45u32)
             .map(use_clang)
             .add_step(checkout_ci_source())
@@ -316,7 +316,7 @@ fn rust_tools_validation() -> NamedJob {
 fn release_automation_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
+            .runs_on(runners::MADE_CI_LINUX_ARM64)
             .timeout_minutes(30u32)
             .add_step(checkout_ci_source())
             .add_step(setup_inventory_python())
@@ -347,7 +347,7 @@ fn windows_updater_tests() -> NamedJob {
         .expect("Rust product must exist");
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_WINDOWS_X64))
+            .runs_on(runners::MADE_CI_WINDOWS_X64)
             .timeout_minutes(45u32)
             .add_env(("RELEASE_VERSION", "1.2.3"))
             .add_env(("ZED_PRODUCT_DISPLAY_NAME", product.display_name.clone()))
@@ -406,7 +406,7 @@ fn windows_updater_tests() -> NamedJob {
 fn windows_jvm_validation() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_WINDOWS_X64))
+            .runs_on(runners::MADE_CI_WINDOWS_X64)
             .timeout_minutes(90u32)
             .add_env(("CARGO_PROFILE_TEST_DEBUG", 0))
             .add_step(steps::enable_windows_long_paths())
@@ -460,7 +460,7 @@ fn shared_validation(workers: &[&NamedJob]) -> NamedJob {
         Job::default()
             .needs(worker_names)
             .cond(Expression::new("${{ always() }}"))
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_ARM64))
+            .runs_on(runners::MADE_CI_LINUX_ARM64)
             .timeout_minutes(5u32)
             .add_step(check_results),
     )
@@ -470,17 +470,23 @@ fn sim_backend_validation() -> NamedJob {
     let include = vec![
         json!({
             "platform": "linux",
-            "runner": runners::MADE_CI_LINUX_X64,
+            "runner": runners::MADE_CI_LINUX_X64.label,
+            "runner_os": runners::MADE_CI_LINUX_X64.os,
+            "runner_arch": runners::MADE_CI_LINUX_X64.arch,
             "check_runner": "ubuntu-22.04",
         }),
         json!({
             "platform": "macos",
-            "runner": runners::MADE_CI_MACOS_ARM64,
+            "runner": runners::MADE_CI_MACOS_ARM64.label,
+            "runner_os": runners::MADE_CI_MACOS_ARM64.os,
+            "runner_arch": runners::MADE_CI_MACOS_ARM64.arch,
             "check_runner": "macos-15",
         }),
         json!({
             "platform": "windows",
-            "runner": runners::MADE_CI_WINDOWS_X64,
+            "runner": runners::MADE_CI_WINDOWS_X64.label,
+            "runner_os": runners::MADE_CI_WINDOWS_X64.os,
+            "runner_arch": runners::MADE_CI_WINDOWS_X64.arch,
             "check_runner": "windows-2022",
         }),
     ];
@@ -489,7 +495,7 @@ fn sim_backend_validation() -> NamedJob {
         Job::default()
             // Keep existing check contexts when runner labels change.
             .name("sim_backend_validation (${{ matrix.platform }}, ${{ matrix.check_runner }})")
-            .runs_on(runners::made_self_hosted("${{ matrix.runner }}"))
+            .runs_on(runners::MADE_MATRIX_RUNNER)
             .timeout_minutes(60u32)
             .strategy(
                 Strategy::default()
@@ -561,7 +567,7 @@ fn product_smoke(validation: &NamedJob) -> NamedJob {
     named::job(
         Job::default()
             .needs([validation.name.clone()])
-            .runs_on(runners::made_self_hosted(runners::MADE_CI_LINUX_X64))
+            .runs_on(runners::MADE_CI_LINUX_X64)
             .timeout_minutes(45u32)
             .strategy(Strategy::default().fail_fast(false).matrix(json!({ "include": include })))
             .map(use_clang)
@@ -940,7 +946,9 @@ mod tests {
                 .iter()
                 .all(|command| !command.contains("sudo") && !command.contains("./script/linux")), "{name}");
             assert_eq!(validation["runs-on"][0], "self-hosted");
-            assert_eq!(validation["runs-on"][1], label);
+            assert_eq!(validation["runs-on"][1], label.os);
+            assert_eq!(validation["runs-on"][2], label.arch);
+            assert_eq!(validation["runs-on"][3], label.label);
             assert_eq!(validation["timeout-minutes"].as_u64(), Some(timeout));
         }
         Ok(())
@@ -1395,7 +1403,7 @@ mod tests {
 
         assert_eq!(workflow.matches("runs-on:").count(), 12);
         let updater = job(&parsed, "windows_updater_tests");
-        assert_eq!(updater["runs-on"][1], runners::MADE_CI_WINDOWS_X64);
+        assert_eq!(updater["runs-on"][3], runners::MADE_CI_WINDOWS_X64.label);
         assert_eq!(
             updater.get("timeout-minutes").and_then(Value::as_u64),
             Some(45),
@@ -1411,7 +1419,10 @@ mod tests {
                 && command.contains("SetupIconFile")
         }));
         let windows_jvm = job(&parsed, "windows_jvm_validation");
-        assert_eq!(windows_jvm["runs-on"][1], runners::MADE_CI_WINDOWS_X64);
+        assert_eq!(
+            windows_jvm["runs-on"][3],
+            runners::MADE_CI_WINDOWS_X64.label
+        );
         assert!(run_commands(windows_jvm).iter().any(|command| {
             command.contains(
                 "cargo test --locked -p fs --features test-support --test integration real_fs_confined_file_rejects_replaced_paths",
@@ -1436,7 +1447,9 @@ mod tests {
             sim["name"],
             "sim_backend_validation (${{ matrix.platform }}, ${{ matrix.check_runner }})"
         );
-        assert_eq!(sim["runs-on"][1], "${{ matrix.runner }}");
+        assert_eq!(sim["runs-on"][1], "${{ matrix.runner_os }}");
+        assert_eq!(sim["runs-on"][2], "${{ matrix.runner_arch }}");
+        assert_eq!(sim["runs-on"][3], "${{ matrix.runner }}");
         let sim_matrix = sim["strategy"]["matrix"]["include"]
             .as_sequence()
             .context("Sim platform rows")?;
@@ -1447,7 +1460,9 @@ mod tests {
             ("windows", runners::MADE_CI_WINDOWS_X64, "windows-2022"),
         ]) {
             assert_eq!(row["platform"], platform);
-            assert_eq!(row["runner"], label);
+            assert_eq!(row["runner"], label.label);
+            assert_eq!(row["runner_os"], label.os);
+            assert_eq!(row["runner_arch"], label.arch);
             assert_eq!(row["check_runner"], context);
         }
         assert!(workflow.contains("workflow_dispatch: {}"));

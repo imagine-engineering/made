@@ -11,6 +11,8 @@ jobs:
   prepare_release:
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-release-linux-arm64
     permissions:
       actions: read
@@ -88,6 +90,8 @@ jobs:
     if: needs.prepare_release.outputs.qualification_only == 'false' && needs.prepare_release.outputs.already_published != 'true'
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-release-linux-arm64
     permissions:
       actions: read
@@ -172,6 +176,8 @@ jobs:
     - signing_preflight
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-release-linux-arm64
     permissions:
       contents: read
@@ -219,6 +225,8 @@ jobs:
     - release_licenses
     runs-on:
     - self-hosted
+    - ${{ matrix.runner_os }}
+    - ${{ matrix.runner_arch }}
     - ${{ matrix.runner }}
     permissions:
       contents: read
@@ -420,6 +428,8 @@ jobs:
     - signing_preflight
     runs-on:
     - self-hosted
+    - ${{ matrix.runner_os }}
+    - ${{ matrix.runner_arch }}
     - ${{ matrix.runner }}
     permissions:
       contents: read
@@ -571,7 +581,7 @@ jobs:
     - release_licenses
     - application_builds
     - remote_server_builds
-    runs-on: ${{ matrix.signing == 'off' && matrix.runner || matrix.hosted_runner }}
+    runs-on: ${{ fromJSON(matrix.signing == 'off' && format('["self-hosted","{0}","{1}","{2}"]', matrix.runner_os, matrix.runner_arch, matrix.runner) || toJSON(matrix.hosted_runner)) }}
     permissions:
       contents: read
     env:
@@ -840,6 +850,8 @@ jobs:
     if: needs.prepare_release.outputs.qualification_only == 'false' && needs.product_builds.result == 'success'
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-release-linux-arm64
     permissions:
       actions: read

@@ -304,17 +304,27 @@ fn only_release_jobs_have_release_write_permissions() -> Result<()> {
                     "signing_preflight" => assert_eq!(job["runs-on"], "ubuntu-22.04"),
                     "product_builds" => assert_eq!(
                         job["runs-on"],
-                        "${{ matrix.signing == 'off' && matrix.runner || matrix.hosted_runner }}"
+                        r#"${{ fromJSON(matrix.signing == 'off' && format('["self-hosted","{0}","{1}","{2}"]', matrix.runner_os, matrix.runner_arch, matrix.runner) || toJSON(matrix.hosted_runner)) }}"#
                     ),
                     "application_builds" | "remote_server_builds" => {
                         assert_eq!(
                             job["runs-on"],
-                            serde_json::json!(["self-hosted", "${{ matrix.runner }}"])
+                            serde_json::json!([
+                                "self-hosted",
+                                "${{ matrix.runner_os }}",
+                                "${{ matrix.runner_arch }}",
+                                "${{ matrix.runner }}"
+                            ])
                         );
                     }
                     _ => assert_eq!(
                         job["runs-on"],
-                        serde_json::json!(["self-hosted", "made-release-linux-arm64"])
+                        serde_json::json!([
+                            "self-hosted",
+                            "Linux",
+                            "ARM64",
+                            "made-release-linux-arm64"
+                        ])
                     ),
                 }
             }

@@ -19,6 +19,8 @@ jobs:
   shared_clippy:
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-ci-linux-arm64
     env:
       CC: clang
@@ -43,6 +45,8 @@ jobs:
   copper_tests:
     runs-on:
     - self-hosted
+    - Linux
+    - X64
     - made-ci-linux-x64
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -108,6 +112,8 @@ jobs:
   graphics_feature_validation:
     runs-on:
     - self-hosted
+    - Linux
+    - X64
     - made-ci-linux-x64
     env:
       ZED_PRODUCT_ID: rust
@@ -141,6 +147,8 @@ jobs:
   project_benchmarks:
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-ci-linux-arm64
     env:
       CC: clang
@@ -173,6 +181,8 @@ jobs:
   rust_tools_validation:
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-ci-linux-arm64
     env:
       CC: clang
@@ -201,6 +211,8 @@ jobs:
   release_automation_validation:
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-ci-linux-arm64
     steps:
     - name: steps::checkout_repo
@@ -236,6 +248,8 @@ jobs:
   multiplayer_tools_standard:
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-ci-linux-arm64
     env:
       ZED_PRODUCT_ID: rust
@@ -273,6 +287,8 @@ jobs:
     if: ${{ always() }}
     runs-on:
     - self-hosted
+    - Linux
+    - ARM64
     - made-ci-linux-arm64
     steps:
     - name: run_tests::shared_validation
@@ -302,6 +318,8 @@ jobs:
   windows_updater_tests:
     runs-on:
     - self-hosted
+    - Windows
+    - X64
     - made-ci-windows-x64
     env:
       RELEASE_VERSION: 1.2.3
@@ -364,6 +382,8 @@ jobs:
   windows_jvm_validation:
     runs-on:
     - self-hosted
+    - Windows
+    - X64
     - made-ci-windows-x64
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -399,18 +419,26 @@ jobs:
     name: sim_backend_validation (${{ matrix.platform }}, ${{ matrix.check_runner }})
     runs-on:
     - self-hosted
+    - ${{ matrix.runner_os }}
+    - ${{ matrix.runner_arch }}
     - ${{ matrix.runner }}
     strategy:
       matrix:
         include:
         - platform: linux
           runner: made-ci-linux-x64
+          runner_os: Linux
+          runner_arch: X64
           check_runner: ubuntu-22.04
         - platform: macos
           runner: made-ci-macos-arm64
+          runner_os: macOS
+          runner_arch: ARM64
           check_runner: macos-15
         - platform: windows
           runner: made-ci-windows-x64
+          runner_os: Windows
+          runner_arch: X64
           check_runner: windows-2022
       fail-fast: false
     steps:
@@ -455,6 +483,8 @@ jobs:
     - shared_validation
     runs-on:
     - self-hosted
+    - Linux
+    - X64
     - made-ci-linux-x64
     env:
       CC: clang

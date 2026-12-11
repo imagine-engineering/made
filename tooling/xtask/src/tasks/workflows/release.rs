@@ -223,7 +223,7 @@ fn prepare_release(groovy: bool) -> (NamedJob, PreparedRelease) {
     let signed_platforms = StepOutput::new_unchecked(&resolve, "signed_platforms");
     let already_published = StepOutput::new_unchecked(&resolve, "already_published");
     let job = Job::default()
-        .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
+        .runs_on(runners::MADE_RELEASE_LINUX_ARM64)
         .timeout_minutes(20u32)
         .permissions(
             Permissions::default()
@@ -335,7 +335,7 @@ fn create_release_tag(prepare: &NamedJob, prepared: &PreparedRelease, groovy: bo
         Job::default()
             .needs([prepare.name.clone()])
             .cond(Expression::new("needs.prepare_release.outputs.qualification_only == 'false' && needs.prepare_release.outputs.already_published != 'true'"))
-            .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
+            .runs_on(runners::MADE_RELEASE_LINUX_ARM64)
             .timeout_minutes(5u32)
             .permissions(
                 Permissions::default()
@@ -375,7 +375,9 @@ pub(crate) fn product_matrix(product: &crate::product_manifest::Product) -> Vec<
                 "update_namespace": product.update_namespace,
                 "windows_installer_id": product.windows_installer_id,
                 "platform": "linux",
-                "runner": runners::MADE_RELEASE_LINUX_X64,
+                "runner": runners::MADE_RELEASE_LINUX_X64.label,
+                "runner_os": runners::MADE_RELEASE_LINUX_X64.os,
+                "runner_arch": runners::MADE_RELEASE_LINUX_X64.arch,
                 "hosted_runner": "ubuntu-22.04",
                 "target": "x86_64-unknown-linux-gnu",
                 "remote_target": "x86_64-unknown-linux-musl",
@@ -399,7 +401,9 @@ pub(crate) fn product_matrix(product: &crate::product_manifest::Product) -> Vec<
                 "update_namespace": product.update_namespace,
                 "windows_installer_id": product.windows_installer_id,
                 "platform": "macos",
-                "runner": runners::MADE_RELEASE_MACOS_ARM64,
+                "runner": runners::MADE_RELEASE_MACOS_ARM64.label,
+                "runner_os": runners::MADE_RELEASE_MACOS_ARM64.os,
+                "runner_arch": runners::MADE_RELEASE_MACOS_ARM64.arch,
                 "hosted_runner": "macos-15",
                 "target": "aarch64-apple-darwin",
                 "remote_target": "aarch64-apple-darwin",
@@ -423,7 +427,9 @@ pub(crate) fn product_matrix(product: &crate::product_manifest::Product) -> Vec<
                 "update_namespace": product.update_namespace,
                 "windows_installer_id": product.windows_installer_id,
                 "platform": "windows",
-                "runner": runners::MADE_RELEASE_WINDOWS_X64,
+                "runner": runners::MADE_RELEASE_WINDOWS_X64.label,
+                "runner_os": runners::MADE_RELEASE_WINDOWS_X64.os,
+                "runner_arch": runners::MADE_RELEASE_WINDOWS_X64.arch,
                 "hosted_runner": "windows-2022",
                 "target": "x86_64-pc-windows-msvc",
                 "remote_target": "x86_64-pc-windows-msvc",
@@ -540,7 +546,7 @@ fn release_licenses(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJob 
     named::job(
         Job::default()
             .needs([prepare.name.clone(), "signing_preflight".to_owned()])
-            .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
+            .runs_on(runners::MADE_RELEASE_LINUX_ARM64)
             .timeout_minutes(20u32)
             .permissions(Permissions::default().contents(Level::Read))
             .add_step(steps::checkout_repo().with_ref(prepared.commit_sha.to_string()))
@@ -599,7 +605,7 @@ fn application_builds(
     };
     let job = Job::default()
         .needs([prepare.name.clone(), licenses.name.clone()])
-        .runs_on(runners::made_self_hosted("${{ matrix.runner }}"))
+        .runs_on(runners::MADE_MATRIX_RUNNER)
         // A cold ARM64 application build took 178 minutes before artifact upload.
         .timeout_minutes(360u32)
         .permissions(Permissions::default().contents(Level::Read))
@@ -719,7 +725,7 @@ fn application_builds(
 fn remote_server_builds(prepare: &NamedJob, prepared: &PreparedRelease) -> NamedJob {
     let job = Job::default()
         .needs([prepare.name.clone(), "signing_preflight".to_owned()])
-        .runs_on(runners::made_self_hosted("${{ matrix.runner }}"))
+        .runs_on(runners::MADE_MATRIX_RUNNER)
         .timeout_minutes(120u32)
         .permissions(Permissions::default().contents(Level::Read))
         .add_env(("RELEASE_VERSION", prepared.version.to_string()))
@@ -849,7 +855,7 @@ if ($env:GROOVY_QUALIFICATION -eq 'true') { $options += '--groovy-qualification'
             remote_servers.name.clone(),
         ])
         // A custom label on GitHub Free selects a runner but cannot restrict who can use it.
-        .runs_on("${{ matrix.signing == 'off' && matrix.runner || matrix.hosted_runner }}")
+        .runs_on(r#"${{ fromJSON(matrix.signing == 'off' && format('["self-hosted","{0}","{1}","{2}"]', matrix.runner_os, matrix.runner_arch, matrix.runner) || toJSON(matrix.hosted_runner)) }}"#)
         .timeout_minutes(90u32)
         .permissions(Permissions::default().contents(Level::Read))
         .add_env(("RELEASE_VERSION", prepared.version.to_string()))
@@ -1081,7 +1087,7 @@ fn upload_release(
         Job::default()
             .needs([prepare.name.clone(), build.name.clone()])
             .cond(Expression::new("needs.prepare_release.outputs.qualification_only == 'false' && needs.product_builds.result == 'success'"))
-            .runs_on(runners::made_self_hosted(runners::MADE_RELEASE_LINUX_ARM64))
+            .runs_on(runners::MADE_RELEASE_LINUX_ARM64)
             .timeout_minutes(20u32)
             .permissions(
                 Permissions::default()
@@ -1169,7 +1175,9 @@ mod release_workflow_tests {
                     .iter()
                     .find(|row| row["platform"] == target)
                     .with_context(|| format!("{product_id} release matrix is missing {target}"))?;
-                assert_eq!(row["runner"], runner);
+                assert_eq!(row["runner"], runner.label);
+                assert_eq!(row["runner_os"], runner.os);
+                assert_eq!(row["runner_arch"], runner.arch);
                 assert_eq!(row["hosted_runner"], hosted_runner);
             }
         }

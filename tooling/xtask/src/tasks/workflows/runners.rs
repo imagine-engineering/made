@@ -1,18 +1,46 @@
 use gh_workflow::RunsOn;
 use serde_json::json;
 
-pub const MADE_CI_LINUX_ARM64: &str = "made-ci-linux-arm64";
-pub const MADE_CI_LINUX_X64: &str = "made-ci-linux-x64";
-pub const MADE_CI_MACOS_ARM64: &str = "made-ci-macos-arm64";
-pub const MADE_CI_WINDOWS_X64: &str = "made-ci-windows-x64";
+pub const MADE_CI_LINUX_ARM64: MadeRunner =
+    MadeRunner::new("Linux", "ARM64", "made-ci-linux-arm64");
+pub const MADE_CI_LINUX_X64: MadeRunner = MadeRunner::new("Linux", "X64", "made-ci-linux-x64");
+pub const MADE_CI_MACOS_ARM64: MadeRunner =
+    MadeRunner::new("macOS", "ARM64", "made-ci-macos-arm64");
+pub const MADE_CI_WINDOWS_X64: MadeRunner =
+    MadeRunner::new("Windows", "X64", "made-ci-windows-x64");
 
-pub const MADE_RELEASE_LINUX_ARM64: &str = "made-release-linux-arm64";
-pub const MADE_RELEASE_LINUX_X64: &str = "made-release-linux-x64";
-pub const MADE_RELEASE_MACOS_ARM64: &str = "made-release-macos-arm64";
-pub const MADE_RELEASE_WINDOWS_X64: &str = "made-release-windows-x64";
+pub const MADE_RELEASE_LINUX_ARM64: MadeRunner =
+    MadeRunner::new("Linux", "ARM64", "made-release-linux-arm64");
+pub const MADE_RELEASE_LINUX_X64: MadeRunner =
+    MadeRunner::new("Linux", "X64", "made-release-linux-x64");
+pub const MADE_RELEASE_MACOS_ARM64: MadeRunner =
+    MadeRunner::new("macOS", "ARM64", "made-release-macos-arm64");
+pub const MADE_RELEASE_WINDOWS_X64: MadeRunner =
+    MadeRunner::new("Windows", "X64", "made-release-windows-x64");
 
-pub fn made_self_hosted(label: &str) -> RunsOn {
-    json!(["self-hosted", label]).into()
+pub const MADE_MATRIX_RUNNER: MadeRunner = MadeRunner::new(
+    "${{ matrix.runner_os }}",
+    "${{ matrix.runner_arch }}",
+    "${{ matrix.runner }}",
+);
+
+#[derive(Clone, Copy)]
+pub struct MadeRunner {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub label: &'static str,
+}
+
+impl MadeRunner {
+    const fn new(os: &'static str, arch: &'static str, label: &'static str) -> Self {
+        Self { os, arch, label }
+    }
+}
+
+impl From<MadeRunner> for RunsOn {
+    fn from(runner: MadeRunner) -> Self {
+        json!(["self-hosted", runner.os, runner.arch, runner.label]).into()
+    }
 }
 
 pub const LINUX_SMALL: Runner = Runner("namespace-profile-2x4-ubuntu-2404");
