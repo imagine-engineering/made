@@ -3901,6 +3901,7 @@ pub struct GddCanvasDrawingGesture {
     colors: [Color; 2],
     document: Box<DocumentMessageHandler>,
     input: InputPreprocessorMessageHandler,
+    pen_pointer_held: bool,
     viewport: ViewportMessageHandler,
     tool: SourceCanvasDrawingTool,
     shape: ShapeState,
@@ -3923,7 +3924,6 @@ impl GddCanvasDrawingGesture {
             return Err(GddArchiveError::InvalidPathAnchorGeometry);
         }
         self.input.mouse.position = pointer.position;
-        self.input.keyboard = Default::default();
         for (key, pressed) in [
             (Key::Alt, pointer.alt),
             (Key::Control, pointer.control),
@@ -3931,6 +3931,8 @@ impl GddCanvasDrawingGesture {
         ] {
             if pressed {
                 self.input.keyboard.set(key as usize);
+            } else {
+                self.input.keyboard.unset(key as usize);
             }
         }
         let pen_release = matches!(message, ToolMessage::Pen(PenToolMessage::DragStop));
@@ -4439,6 +4441,20 @@ impl GddCanvasDrawingGesture {
                     .as_ref()
                     .is_some_and(|source| source.original_segments.contains(&id))
                 && self.inserted_segments.insert(id) => {}
+            VectorModificationType::ApplyPointDelta { point, delta }
+                if self.pen_pointer_held
+                    && delta.is_finite()
+                    && self.inserted_points.contains(&point)
+                    && self
+                        .layer
+                        .and_then(|(layer, _)| {
+                            let vector = self
+                                .document
+                                .network_interface
+                                .compute_modified_vector(layer)?;
+                            vector.point_domain.position_from_id(point)
+                        })
+                        .is_some_and(|position| (position + delta).is_finite()) => {}
             VectorModificationType::SetPrimaryHandle {
                 segment,
                 relative_position,
@@ -4548,7 +4564,23 @@ impl GddCanvasDrawingGesture {
             }
             SourceCanvasDrawingTool::Shape(..) => ToolMessage::Shape(ShapeToolMessage::DragStart),
         };
-        self.dispatch(message, pointer)
+        self.dispatch(message, pointer)?;
+        self.pen_pointer_held =
+            matches!(self.tool, SourceCanvasDrawingTool::Pen(_)) && self.source.is_none();
+        Ok(())
+    }
+
+    pub fn update_pen_space(&mut self, held: bool) -> bool {
+        let space_held = self.input.keyboard.key(Key::Space);
+        if !self.pen_pointer_held && (held || !space_held) {
+            return false;
+        }
+        if held {
+            self.input.keyboard.set(Key::Space as usize);
+        } else {
+            self.input.keyboard.unset(Key::Space as usize);
+        }
+        true
     }
 
     pub fn move_pointer(&mut self, pointer: GddCanvasPathPointer) -> Result<(), GddArchiveError> {
@@ -4584,6 +4616,7 @@ impl GddCanvasDrawingGesture {
             SourceCanvasDrawingTool::Spline(_) => ToolMessage::Spline(SplineToolMessage::DragStop),
             SourceCanvasDrawingTool::Shape(..) => ToolMessage::Shape(ShapeToolMessage::DragStop),
         };
+        self.pen_pointer_held = false;
         self.dispatch(message, pointer)
     }
 
@@ -14099,6 +14132,7 @@ impl InspectedGddV1 {
             colors,
             document,
             input: InputPreprocessorMessageHandler::default(),
+            pen_pointer_held: false,
             viewport,
             status: matches!(
                 &tool,

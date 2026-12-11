@@ -9738,8 +9738,13 @@ impl GraphiteDocumentItem {
                 }
             }
             CanvasPathGestureUpdate::HandleKey { key, held } => {
-                let gesture = match &mut drag.target {
-                    CanvasPathTarget::Handle { gesture, .. } => gesture,
+                let moved = match &mut drag.target {
+                    CanvasPathTarget::Drawing(gesture)
+                        if matches!(key, GddCanvasPathHandleKey::Space) =>
+                    {
+                        return gesture.update_pen_space(held);
+                    }
+                    CanvasPathTarget::Handle { gesture, .. } => gesture.update_key(key, held),
                     CanvasPathTarget::MoveSegments {
                         gesture,
                         target: CanvasPathSelectionTarget::Point(point),
@@ -9749,11 +9754,11 @@ impl GraphiteDocumentItem {
                             || (matches!(key, GddCanvasPathHandleKey::Space)
                                 && gesture.is_coupling_anchor())) =>
                     {
-                        gesture
+                        gesture.update_key(key, held)
                     }
                     _ => return false,
                 };
-                match gesture.update_key(key, held) {
+                match moved {
                     Ok(false) => return held || matches!(key, GddCanvasPathHandleKey::Space),
                     result => {
                         drag.preview_task = None;
@@ -46333,12 +46338,59 @@ pub(crate) mod tests {
         };
         let draw = |window: &mut gpui::VisualTestContext| {
             if !freehand {
-                click_graph_point(
-                    window,
-                    window_position(first),
-                    gpui::MouseButton::Left,
-                    Default::default(),
-                );
+                if pen {
+                    let pen_start = first - (second - first) / 4.;
+                    let handle = pen_start + (second - first) / 3.;
+                    let held_handle = handle + (second - first) / 20.;
+                    let moved_handle = held_handle + (first - pen_start);
+                    let space = || gpui::Keystroke::parse("space").expect("Space key");
+                    window.simulate_mouse_down(
+                        window_position(pen_start),
+                        gpui::MouseButton::Left,
+                        Default::default(),
+                    );
+                    window.simulate_mouse_move(
+                        window_position(handle),
+                        Some(gpui::MouseButton::Left),
+                        Default::default(),
+                    );
+                    window.simulate_event(gpui::KeyDownEvent {
+                        keystroke: space(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    });
+                    window.simulate_mouse_move(
+                        window_position(held_handle),
+                        Some(gpui::MouseButton::Left),
+                        Default::default(),
+                    );
+                    window.simulate_mouse_move(
+                        window_position(moved_handle),
+                        Some(gpui::MouseButton::Left),
+                        Default::default(),
+                    );
+                    window.simulate_event(gpui::KeyUpEvent { keystroke: space() });
+                    let released_handle = moved_handle + (second - first) / 12.;
+                    window.simulate_mouse_move(
+                        window_position(released_handle),
+                        Some(gpui::MouseButton::Left),
+                        Default::default(),
+                    );
+                    window.simulate_mouse_up(
+                        window_position(released_handle),
+                        gpui::MouseButton::Left,
+                        Default::default(),
+                    );
+                    window.run_until_parked();
+                    paint(window);
+                } else {
+                    click_graph_point(
+                        window,
+                        window_position(first),
+                        gpui::MouseButton::Left,
+                        Default::default(),
+                    );
+                }
                 for &point in &samples[1..] {
                     window.simulate_mouse_move(window_position(point), None, Default::default());
                     click_graph_point(
@@ -46595,6 +46647,14 @@ pub(crate) mod tests {
                 .canvas_path_anchor_positions(document, &artwork)
                 .expect("saved drawing anchors");
             assert_eq!(points.len(), samples.len());
+            if pen {
+                assert!(
+                    points
+                        .iter()
+                        .any(|(_, anchor)| anchor.abs_diff_eq(first, 1e-3)),
+                    "Holding Space while drawing with Pen must move the pending anchor: {points:?}"
+                );
+            }
             for &expected in &samples {
                 assert!(
                     points
