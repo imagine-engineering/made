@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "fixture_class": "deterministic_offline_structural_input_seed",
+  "fixture_class": "deterministic_offline_reference_goldens",
   "certification_status": "pending_real_ffmpeg_7_1_x86_64_linux",
   "certified_interoperability": false,
   "cases": [
@@ -9,8 +9,8 @@
       "path": "inputs/h264-8bit-aac-rotation.mp4",
       "container": "mp4",
       "role": "first-video-last-decodable-audio-rotation",
-      "byte_length": 127,
-      "sha256": "775518af5c75d9d8d78c25ba97b00aed9513d0e8189a0146f26d0fb6371234c3",
+      "byte_length": 13000,
+      "sha256": "f3ae43909dbb559b62c4ba9ca19d68ac40fd57506c88fdf6e4272e859463d462",
       "video_streams": [
         {
           "ordinal": 0,
@@ -57,8 +57,8 @@
       "path": "inputs/h264-10bit.mp4",
       "container": "mp4",
       "role": "ten-bit-depth",
-      "byte_length": 103,
-      "sha256": "f30f3bd517b5ec34d41ce8ba5442953936cce9464f1ebeac83032dea3c920807",
+      "byte_length": 1747,
+      "sha256": "43cc9f8ed83bcd32a236a5887a6a6a0519e337f6a80e58aa6700f418e04fc56c",
       "video_streams": [
         {
           "ordinal": 0,
@@ -76,8 +76,8 @@
       "path": "inputs/vp9-alpha.webm",
       "container": "webm",
       "role": "alpha-detection",
-      "byte_length": 88,
-      "sha256": "175e42c6bba26ac35b553b7730659a8c5ed99481fc12c276b94d6171309f398b",
+      "byte_length": 1424,
+      "sha256": "8f0812a02ecdb6f8c9c80e953a5fdef9925acbf10820417fffc2d2bb3b229771",
       "video_streams": [
         {
           "ordinal": 0,
@@ -95,8 +95,8 @@
       "path": "inputs/av1-average-rate-fallback.webm",
       "container": "webm",
       "role": "av1-one-fps-fallback",
-      "byte_length": 104,
-      "sha256": "0b3b9760a5ec3e3b22eaec499ac68bc04b1d581429e834e527c17c5b18355dae",
+      "byte_length": 1260,
+      "sha256": "802c9c1f469ca6313c5ae53d13e005f22c55eb9abb777b02e3ff102dbdd28d4b",
       "video_streams": [
         {
           "ordinal": 0,
@@ -114,8 +114,8 @@
       "path": "inputs/width-non-32-aligned.mp4",
       "container": "mp4",
       "role": "pad-smear-crop-even-width",
-      "byte_length": 123,
-      "sha256": "a3f2750365e15b28a43f5fd825d781b7d4e0fe1dcd52c36da3f757f30c96ebd0",
+      "byte_length": 2104,
+      "sha256": "702897378c46c9acb2e3dba663277fd525aa6deac44327501f167988a00f627b",
       "video_streams": [
         {
           "ordinal": 0,
@@ -133,8 +133,8 @@
       "path": "inputs/height-only-nonalignment.mp4",
       "container": "mp4",
       "role": "height-only-does-not-align",
-      "byte_length": 131,
-      "sha256": "c9950fda71b4cb86845344436450ecda7c704056f402f312bceb7feb6dd62b82",
+      "byte_length": 1872,
+      "sha256": "5dc2640c447609e5020f530e25194ff2a06e79202dc5f43e54d6b26330841ae1",
       "video_streams": [
         {
           "ordinal": 0,
@@ -152,8 +152,8 @@
       "path": "inputs/missing-video-stream.mp4",
       "container": "mp4",
       "role": "missing-video-stream",
-      "byte_length": 95,
-      "sha256": "0062cdbc90e9946530f19e4b6943fb9ddf7f6e07fd285ea9bdd6f09a45d56ba9",
+      "byte_length": 3587,
+      "sha256": "e448d8fb1d643dc9bda204b69d91dada1e3a2a7dfb8b9a251b107ce4f4c2832f",
       "video_streams": [],
       "audio_streams": [
         {
@@ -172,7 +172,7 @@
       "container": "mp4",
       "role": "truncated-container",
       "byte_length": 19,
-      "sha256": "ff291e3234690e7d7e7e379520f66ec78d51e287a39296267e01692d56523468",
+      "sha256": "3bb6d29dfe6f0e81dfd86901c173495107cd5fd1e2e80a08f5199ed7f153e557",
       "video_streams": [],
       "audio_streams": [],
       "expected_disposition": "invalid_data"

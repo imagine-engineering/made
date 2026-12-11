@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "certification_status": "pending_real_ffmpeg_7_1_x86_64_linux",
-  "decoded_output_hashes_observed": false,
+  "decoded_output_hashes_observed": true,
   "cases": [
     {
       "id": "h264-8bit-aac-rotation",
@@ -21,9 +21,9 @@
       "audio_sample_rate": 48000,
       "trimmed_audio_samples_per_channel": 6000,
       "enters_width_alignment_branch": true,
-      "decoded_video_sha256": null,
+      "decoded_video_sha256": "fb59497374e3fb9f435b5a6cea672815891f57337c5346aec78bcd4b7c0d9acc",
       "decoded_alpha_sha256": null,
-      "decoded_audio_sha256": null
+      "decoded_audio_sha256": "b24cfc3551c0b93e1827b03315e5b1834849b42cbe345de5b3e59f0b1521a12f"
     },
     {
       "id": "h264-10bit",
@@ -43,18 +43,18 @@
       "audio_sample_rate": 0,
       "trimmed_audio_samples_per_channel": 0,
       "enters_width_alignment_branch": false,
-      "decoded_video_sha256": null,
+      "decoded_video_sha256": "ad0b8df59a2950648a6422392b7a6ec1169ee7df993ca7befc0db92ca3a8d94b",
       "decoded_alpha_sha256": null,
       "decoded_audio_sha256": null
     },
     {
       "id": "vp9-alpha",
       "source_width": 18,
-      "source_height": 10,
+      "source_height": 18,
       "aligned_width": 32,
       "aligned_height": 32,
       "output_width": 18,
-      "output_height": 10,
+      "output_height": 18,
       "frame_rate_numerator": 12,
       "frame_rate_denominator": 1,
       "frame_count": 2,
@@ -65,8 +65,8 @@
       "audio_sample_rate": 0,
       "trimmed_audio_samples_per_channel": 0,
       "enters_width_alignment_branch": true,
-      "decoded_video_sha256": null,
-      "decoded_alpha_sha256": null,
+      "decoded_video_sha256": "4f76bf2a13ec35617aef3438adee7dd713a5bc6edd19672b36ec170e01536a13",
+      "decoded_alpha_sha256": "3d10dab38e6d9bc2887680b32bef1a7b0f0caca7bd23410fca6c18ea7beb5aaf",
       "decoded_audio_sha256": null
     },
     {
@@ -87,7 +87,7 @@
       "audio_sample_rate": 0,
       "trimmed_audio_samples_per_channel": 0,
       "enters_width_alignment_branch": false,
-      "decoded_video_sha256": null,
+      "decoded_video_sha256": "8251544040a85fb910f0191a398f6347cf5fe7d8942f50c0bd7f13ed95a65f3e",
       "decoded_alpha_sha256": null,
       "decoded_audio_sha256": null
     },
@@ -109,7 +109,7 @@
       "audio_sample_rate": 0,
       "trimmed_audio_samples_per_channel": 0,
       "enters_width_alignment_branch": true,
-      "decoded_video_sha256": null,
+      "decoded_video_sha256": "f246452077c8c24940d8ad6138b57c6ad542335d8667bd496e898cbc77c9cceb",
       "decoded_alpha_sha256": null,
       "decoded_audio_sha256": null
     },
@@ -131,7 +131,7 @@
       "audio_sample_rate": 0,
       "trimmed_audio_samples_per_channel": 0,
       "enters_width_alignment_branch": false,
-      "decoded_video_sha256": null,
+      "decoded_video_sha256": "638b62611a8de443ff1ae018e7855faf15c013e273c704fa2f4ab95566f959a2",
       "decoded_alpha_sha256": null,
       "decoded_audio_sha256": null
     }

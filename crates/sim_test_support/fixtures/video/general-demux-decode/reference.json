@@ -1,0 +1,47 @@
+{
+  "encoder": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "decoder": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
+  "input_sha256": {
+    "av1-average-rate-fallback.webm": "802c9c1f469ca6313c5ae53d13e005f22c55eb9abb777b02e3ff102dbdd28d4b",
+    "h264-10bit.mp4": "43cc9f8ed83bcd32a236a5887a6a6a0519e337f6a80e58aa6700f418e04fc56c",
+    "h264-8bit-aac-rotation.mp4": "f3ae43909dbb559b62c4ba9ca19d68ac40fd57506c88fdf6e4272e859463d462",
+    "height-only-nonalignment.mp4": "5dc2640c447609e5020f530e25194ff2a06e79202dc5f43e54d6b26330841ae1",
+    "malformed.bin": "04897e5780ea8bc3c65fe62c44bc1036e51ea729c77d9290ba3fe7127cfd8d87",
+    "missing-video-stream.mp4": "e448d8fb1d643dc9bda204b69d91dada1e3a2a7dfb8b9a251b107ce4f4c2832f",
+    "truncated.mp4": "3bb6d29dfe6f0e81dfd86901c173495107cd5fd1e2e80a08f5199ed7f153e557",
+    "vp9-alpha.webm": "8f0812a02ecdb6f8c9c80e953a5fdef9925acbf10820417fffc2d2bb3b229771",
+    "width-non-32-aligned.mp4": "702897378c46c9acb2e3dba663277fd525aa6deac44327501f167988a00f627b"
+  },
+  "outputs": {
+    "h264-8bit-aac-rotation": {
+      "decoded_video_sha256": "fb59497374e3fb9f435b5a6cea672815891f57337c5346aec78bcd4b7c0d9acc",
+      "decoded_alpha_sha256": null,
+      "decoded_audio_sha256": "b24cfc3551c0b93e1827b03315e5b1834849b42cbe345de5b3e59f0b1521a12f"
+    },
+    "h264-10bit": {
+      "decoded_video_sha256": "ad0b8df59a2950648a6422392b7a6ec1169ee7df993ca7befc0db92ca3a8d94b",
+      "decoded_alpha_sha256": null,
+      "decoded_audio_sha256": null
+    },
+    "vp9-alpha": {
+      "decoded_video_sha256": "4f76bf2a13ec35617aef3438adee7dd713a5bc6edd19672b36ec170e01536a13",
+      "decoded_alpha_sha256": "3d10dab38e6d9bc2887680b32bef1a7b0f0caca7bd23410fca6c18ea7beb5aaf",
+      "decoded_audio_sha256": null
+    },
+    "av1-average-rate-fallback": {
+      "decoded_video_sha256": "8251544040a85fb910f0191a398f6347cf5fe7d8942f50c0bd7f13ed95a65f3e",
+      "decoded_alpha_sha256": null,
+      "decoded_audio_sha256": null
+    },
+    "width-non-32-aligned": {
+      "decoded_video_sha256": "f246452077c8c24940d8ad6138b57c6ad542335d8667bd496e898cbc77c9cceb",
+      "decoded_alpha_sha256": null,
+      "decoded_audio_sha256": null
+    },
+    "height-only-nonalignment": {
+      "decoded_video_sha256": "638b62611a8de443ff1ae018e7855faf15c013e273c704fa2f4ab95566f959a2",
+      "decoded_alpha_sha256": null,
+      "decoded_audio_sha256": null
+    }
+  }
+}

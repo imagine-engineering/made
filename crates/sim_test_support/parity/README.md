@@ -32,6 +32,46 @@ records which native media, node, runtime, and worker fixture checks ran. A
 `partial` report records those results while leaving full catalog coverage,
 visual application verification, and signed target codec qualification open.
 
+### Video decode reference fixtures
+
+Run the offline checker from a checkout with the pinned ComfyUI source tree.
+
+```sh
+cargo run --locked --offline -p sim_test_support \
+  --bin generate_video_general_demux_decode_fixture -- --check
+```
+
+The nine files under `fixtures/video/general-demux-decode/inputs/` include six
+decodable video clips, an audio-only MP4, a truncated MP4, and malformed bytes.
+`reference.json` binds the inputs to observations from the FFmpeg 7.1
+reference. The numeric hashes cover little-endian float32 RGB pixels in frame,
+row, column, channel order, alpha in frame, row, column order, and trimmed
+audio in channel, sample order. The VP9 clip contains varying alpha and the
+AV1 clip has an undefined average frame rate.
+
+For deliberate regeneration, run the adjacent `generate_reference.py` in
+offline x86-64 Linux. Pass the Debian trixie FFmpeg 7.1.6 encoder
+(`7.1.6-0+deb13u1`, x264 0.164.3108, libvpx 1.15.0, libaom 3.12.1) as
+`--encoder`. Pass FFmpeg and ffprobe built from the signed FFmpeg 7.1
+release as `--decoder` and `--probe`. The reference uses the H.264 and AAC
+decoders, libvpx 1.15.0 for VP9 alpha, and dav1d 1.5.1 for AV1. Enable MOV
+and Matroska demux, the pad, fillborders, scale, format, atrim and aresample
+filters, and rawvideo and PCM float32 output. Generate in a temporary
+destination, reproduce the exact inputs and hashes, and then run the Rust
+generator without `--check` to update the manifest, oracle, and provenance.
+
+The reference runs outside Sim. Signed target codec acceptance requires a
+separate run through the retained codec actor with the real release package.
+On x86-64 Linux GNU, set `COMFY_CERTIFIED_FFMPEG_7_1_PACKAGE_ROOT`,
+`COMFY_CERTIFIED_FFMPEG_7_1_SIGNER`, and `COMFY_CERTIFIED_FFMPEG_7_1_PUBLIC_KEY_HEX`
+to the reviewed package path and production public verification authority.
+
+```sh
+cargo test --locked -p sim_runtime --features hardware-certification --lib \
+  native_video_codec_service::tests::certified_ffmpeg_7_1_goldens_match \
+  -- --ignored --exact --nocapture
+```
+
 ## Provider source oracles
 
 Run a provider's `generate_source_contract.py --check` with the pinned ComfyUI

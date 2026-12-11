@@ -17064,6 +17064,9 @@ fn val_ownership_task563_video_demux_decode_001() -> Result<(), Box<dyn std::err
     let ffi = fs::read_to_string(root.join("crates/sim_runtime/src/native_video_codec_ffi.rs"))?;
     let service =
         fs::read_to_string(root.join("crates/sim_runtime/src/native_video_codec_service.rs"))?;
+    let (service, _) = service
+        .split_once("#[cfg(test)]\nmod tests")
+        .ok_or("general decode service has no test boundary")?;
     let media = fs::read_to_string(root.join("crates/sim_media/src/native_node_payload.rs"))?;
 
     assert_eq!(

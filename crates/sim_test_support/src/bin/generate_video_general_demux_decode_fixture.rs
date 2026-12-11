@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,7 +8,6 @@ use std::{
 };
 
 const CERTIFICATION_STATUS: &str = "pending_real_ffmpeg_7_1_x86_64_linux";
-const STRUCTURAL_MARKER: &[u8] = b"zed-sim-general-demux-decode-structural-v1\0";
 const GENERATOR_SOURCE: &[u8] = include_bytes!("generate_video_general_demux_decode_fixture.rs");
 
 const SOURCE_PINS: [(&str, &str); 6] = [
@@ -109,6 +108,8 @@ struct Provenance {
     fixture_manifest_sha256: String,
     numeric_oracle_sha256: String,
     input_coverage_sha256: String,
+    reference_recipe_sha256: String,
+    reference_observations_sha256: String,
     certification_status: &'static str,
     certified_interoperability: bool,
     host_codec_used: bool,
@@ -117,6 +118,19 @@ struct Provenance {
     network_used: bool,
     credential_used: bool,
     sources: Vec<SourcePin>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    input_sha256: BTreeMap<String, String>,
+    outputs: BTreeMap<String, OutputHashes>,
+}
+
+#[derive(Deserialize)]
+struct OutputHashes {
+    decoded_video_sha256: String,
+    decoded_alpha_sha256: Option<String>,
+    decoded_audio_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -131,9 +145,9 @@ fn main() -> Result<()> {
         Some("--check") => true,
         Some(argument) => bail!("unsupported argument {argument}"),
     };
-    let fixture = build_fixture()?;
     let root =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/video/general-demux-decode");
+    let fixture = build_fixture(&root)?;
     if check {
         check_fixture(&root, &fixture)
     } else {
@@ -141,12 +155,23 @@ fn main() -> Result<()> {
     }
 }
 
-fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
+fn build_fixture(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| anyhow!("workspace root is unavailable"))?;
     let sources = verify_sources(workspace)?;
+    let reference_bytes = fs::read(root.join("reference.json")).context("read FFmpeg reference")?;
+    let recipe = fs::read(root.join("generate_reference.py")).context("read reference recipe")?;
+    let reference: Reference = serde_json::from_slice(&reference_bytes)?;
+    let read_input = |filename: &str| -> Result<Vec<u8>> {
+        let bytes = fs::read(root.join("inputs").join(filename))
+            .with_context(|| format!("read golden input {filename}"))?;
+        if reference.input_sha256.get(filename) != Some(&sha256(&bytes)) {
+            bail!("golden input {filename} differs from the recorded reference");
+        }
+        Ok(bytes)
+    };
     let mut files = BTreeMap::new();
     let mut cases = Vec::new();
 
@@ -158,7 +183,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "h264-8bit-aac-rotation.mp4",
             container: "mp4",
             role: "first-video-last-decodable-audio-rotation",
-            bytes: mp4_fixture("h264-8bit-aac-rotation", true)?,
+            bytes: read_input("h264-8bit-aac-rotation.mp4")?,
             video_streams: vec![
                 video_stream(0, "h264", true, true, None),
                 video_stream(1, "h264", true, false, None),
@@ -185,7 +210,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "h264-10bit.mp4",
             container: "mp4",
             role: "ten-bit-depth",
-            bytes: mp4_fixture("h264-10bit", true)?,
+            bytes: read_input("h264-10bit.mp4")?,
             video_streams: vec![video_stream(0, "h264", true, true, None)],
             audio_streams: Vec::new(),
             expected_disposition: "decode_after_certification",
@@ -199,7 +224,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "vp9-alpha.webm",
             container: "webm",
             role: "alpha-detection",
-            bytes: webm_fixture("vp9-alpha"),
+            bytes: read_input("vp9-alpha.webm")?,
             video_streams: vec![video_stream(0, "vp9", true, true, None)],
             audio_streams: Vec::new(),
             expected_disposition: "decode_after_certification",
@@ -213,7 +238,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "av1-average-rate-fallback.webm",
             container: "webm",
             role: "av1-one-fps-fallback",
-            bytes: webm_fixture("av1-average-rate-fallback"),
+            bytes: read_input("av1-average-rate-fallback.webm")?,
             video_streams: vec![video_stream(0, "av1", true, true, None)],
             audio_streams: Vec::new(),
             expected_disposition: "decode_after_certification",
@@ -227,7 +252,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "width-non-32-aligned.mp4",
             container: "mp4",
             role: "pad-smear-crop-even-width",
-            bytes: mp4_fixture("width-non-32-aligned", true)?,
+            bytes: read_input("width-non-32-aligned.mp4")?,
             video_streams: vec![video_stream(0, "h264", true, true, None)],
             audio_streams: Vec::new(),
             expected_disposition: "decode_after_certification",
@@ -241,7 +266,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "height-only-nonalignment.mp4",
             container: "mp4",
             role: "height-only-does-not-align",
-            bytes: mp4_fixture("height-only-nonalignment", true)?,
+            bytes: read_input("height-only-nonalignment.mp4")?,
             video_streams: vec![video_stream(0, "h264", true, true, None)],
             audio_streams: Vec::new(),
             expected_disposition: "decode_after_certification",
@@ -255,17 +280,12 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "missing-video-stream.mp4",
             container: "mp4",
             role: "missing-video-stream",
-            bytes: mp4_fixture("missing-video-stream", false)?,
+            bytes: read_input("missing-video-stream.mp4")?,
             video_streams: Vec::new(),
             audio_streams: vec![audio_stream(0, "aac", true, true, None)],
             expected_disposition: "missing_video_stream",
         },
     );
-    let truncated = mp4_fixture("truncated", true)?;
-    let truncated = truncated
-        .get(..19)
-        .ok_or_else(|| anyhow!("truncated fixture source is too short"))?
-        .to_vec();
     push_case(
         &mut files,
         &mut cases,
@@ -274,7 +294,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "truncated.mp4",
             container: "mp4",
             role: "truncated-container",
-            bytes: truncated,
+            bytes: read_input("truncated.mp4")?,
             video_streams: Vec::new(),
             audio_streams: Vec::new(),
             expected_disposition: "invalid_data",
@@ -288,7 +308,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
             filename: "malformed.bin",
             container: "unknown",
             role: "malformed-container",
-            bytes: b"not-a-media-container\n".to_vec(),
+            bytes: read_input("malformed.bin")?,
             video_streams: Vec::new(),
             audio_streams: Vec::new(),
             expected_disposition: "invalid_data",
@@ -297,7 +317,7 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
 
     let manifest = Manifest {
         schema_version: 1,
-        fixture_class: "deterministic_offline_structural_input_seed",
+        fixture_class: "deterministic_offline_reference_goldens",
         certification_status: CERTIFICATION_STATUS,
         certified_interoperability: false,
         cases,
@@ -314,13 +334,18 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
         ],
     };
     let manifest_bytes = canonical_json(&manifest)?;
-    let oracle_bytes = canonical_json(&numeric_oracle())?;
+    if files.len() != reference.input_sha256.len() {
+        bail!("golden input count differs from the recorded reference");
+    }
+    let oracle_bytes = canonical_json(&numeric_oracle(reference.outputs)?)?;
     let provenance = Provenance {
         schema_version: 1,
         generator_sha256: sha256(GENERATOR_SOURCE),
         fixture_manifest_sha256: sha256(&manifest_bytes),
         numeric_oracle_sha256: sha256(&oracle_bytes),
         input_coverage_sha256: sha256(&coverage_bytes(&files)),
+        reference_recipe_sha256: sha256(&recipe),
+        reference_observations_sha256: sha256(&reference_bytes),
         certification_status: CERTIFICATION_STATUS,
         certified_interoperability: false,
         host_codec_used: false,
@@ -330,6 +355,8 @@ fn build_fixture() -> Result<BTreeMap<String, Vec<u8>>> {
         credential_used: false,
         sources,
     };
+    files.insert("generate_reference.py".to_owned(), recipe);
+    files.insert("reference.json".to_owned(), reference_bytes);
     files.insert("manifest.json".to_owned(), manifest_bytes);
     files.insert("oracle.json".to_owned(), oracle_bytes);
     files.insert("provenance.json".to_owned(), canonical_json(&provenance)?);
@@ -399,11 +426,11 @@ fn audio_stream(
     }
 }
 
-fn numeric_oracle() -> NumericOracle {
-    NumericOracle {
+fn numeric_oracle(mut outputs: BTreeMap<String, OutputHashes>) -> Result<NumericOracle> {
+    let mut oracle = NumericOracle {
         schema_version: 1,
         certification_status: CERTIFICATION_STATUS,
-        decoded_output_hashes_observed: false,
+        decoded_output_hashes_observed: true,
         cases: vec![
             numeric_case(
                 "h264-8bit-aac-rotation",
@@ -429,7 +456,7 @@ fn numeric_oracle() -> NumericOracle {
             ),
             numeric_case(
                 "vp9-alpha",
-                [18, 10, 32, 32, 18, 10],
+                [18, 18, 32, 32, 18, 18],
                 [12, 1],
                 2,
                 8,
@@ -472,7 +499,42 @@ fn numeric_oracle() -> NumericOracle {
                 false,
             ),
         ],
+    };
+    for case in &mut oracle.cases {
+        let hashes = outputs
+            .remove(case.id)
+            .with_context(|| format!("missing decoded reference for {}", case.id))?;
+        if !is_sha256(&hashes.decoded_video_sha256)
+            || !valid_optional_hash(hashes.decoded_alpha_sha256.as_deref(), case.alpha)
+            || !valid_optional_hash(
+                hashes.decoded_audio_sha256.as_deref(),
+                case.audio_channels != 0,
+            )
+        {
+            bail!("invalid decoded reference for {}", case.id);
+        }
+        case.decoded_video_sha256 = Some(hashes.decoded_video_sha256);
+        case.decoded_alpha_sha256 = hashes.decoded_alpha_sha256;
+        case.decoded_audio_sha256 = hashes.decoded_audio_sha256;
     }
+    if !outputs.is_empty() {
+        bail!("unexpected decoded reference cases");
+    }
+    Ok(oracle)
+}
+
+fn valid_optional_hash(hash: Option<&str>, expected: bool) -> bool {
+    match hash {
+        Some(hash) => expected && is_sha256(hash),
+        None => !expected,
+    }
+}
+
+fn is_sha256(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,42 +591,6 @@ fn verify_sources(workspace: &Path) -> Result<Vec<SourcePin>> {
         .collect()
 }
 
-fn mp4_fixture(id: &str, has_video_payload: bool) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&mp4_box(*b"ftyp", b"isom\0\0\x02\0isomiso2")?);
-    let mut disposition = STRUCTURAL_MARKER.to_vec();
-    disposition.extend_from_slice(id.as_bytes());
-    bytes.extend_from_slice(&mp4_box(*b"uuid", &disposition)?);
-    if has_video_payload {
-        bytes.extend_from_slice(&mp4_box(*b"mdat", id.as_bytes())?);
-    }
-    Ok(bytes)
-}
-
-fn mp4_box(kind: [u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
-    let byte_length = payload
-        .len()
-        .checked_add(8)
-        .and_then(|length| u32::try_from(length).ok())
-        .ok_or_else(|| anyhow!("MP4 fixture box length overflowed"))?;
-    let mut bytes = Vec::with_capacity(byte_length as usize);
-    bytes.extend_from_slice(&byte_length.to_be_bytes());
-    bytes.extend_from_slice(&kind);
-    bytes.extend_from_slice(payload);
-    Ok(bytes)
-}
-
-fn webm_fixture(id: &str) -> Vec<u8> {
-    let mut bytes = vec![
-        0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2,
-        0x81, 0x04, 0x42, 0xf3, 0x81, 0x08, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm', 0x42, 0x87,
-        0x81, 0x04, 0x42, 0x85, 0x81, 0x02,
-    ];
-    bytes.extend_from_slice(STRUCTURAL_MARKER);
-    bytes.extend_from_slice(id.as_bytes());
-    bytes
-}
-
 fn canonical_json(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
@@ -585,12 +611,11 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 fn write_fixture(root: &Path, fixture: &BTreeMap<String, Vec<u8>>) -> Result<()> {
-    for (path, bytes) in fixture {
-        let destination = root.join(path);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(destination, bytes)?;
+    for path in ["manifest.json", "oracle.json", "provenance.json"] {
+        let bytes = fixture
+            .get(path)
+            .with_context(|| format!("missing {path}"))?;
+        fs::write(root.join(path), bytes)?;
     }
     check_fixture(root, fixture)
 }

@@ -9,6 +9,7 @@ workspace = true
 [lib]
 path = "src/sim_runtime.rs"
 [features]
+hardware-certification = []
 default = []
 signing-tooling = []
 test-support = ["sim_model/test-support", "db/test-support"]

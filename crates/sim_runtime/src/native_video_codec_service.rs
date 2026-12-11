@@ -3686,4 +3686,205 @@ mod tests {
         assert_eq!(descriptor.layout(), Layout::Contiguous);
         Ok(())
     }
+
+    #[cfg(feature = "hardware-certification")]
+    #[derive(serde::Deserialize)]
+    struct CertifiedVideoOracle {
+        cases: Vec<CertifiedVideoCase>,
+    }
+
+    #[cfg(feature = "hardware-certification")]
+    #[derive(serde::Deserialize)]
+    struct CertifiedVideoCase {
+        id: String,
+        output_width: u64,
+        output_height: u64,
+        frame_rate_numerator: u64,
+        frame_rate_denominator: u64,
+        frame_count: u64,
+        bit_depth: u8,
+        audio_channels: u64,
+        audio_sample_rate: u32,
+        trimmed_audio_samples_per_channel: u64,
+        decoded_video_sha256: String,
+        decoded_alpha_sha256: Option<String>,
+        decoded_audio_sha256: Option<String>,
+    }
+
+    #[cfg(feature = "hardware-certification")]
+    #[test]
+    #[ignore = "requires a production-signed FFmpeg 7.1 package on x86-64 Linux GNU"]
+    fn certified_ffmpeg_7_1_goldens_match() -> anyhow::Result<()> {
+        use anyhow::{Context as _, anyhow, ensure};
+        use sim_media::{
+            NativeVideoDecodeWindow, NativeVideoSkippedStreamKind, NativeVideoSkippedStreamReason,
+        };
+        use std::{env, fs, path::Path};
+
+        let root = env::var_os("COMFY_CERTIFIED_FFMPEG_7_1_PACKAGE_ROOT")
+            .context("set COMFY_CERTIFIED_FFMPEG_7_1_PACKAGE_ROOT to the signed package root")?;
+        ensure!(
+            cfg!(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_env = "gnu"
+            )),
+            "certified FFmpeg 7.1 requires x86-64 Linux GNU"
+        );
+        let settings = crate::NativeGeneralVideoCodecPackageSettings::from_public_authority(
+            root,
+            env::var("COMFY_CERTIFIED_FFMPEG_7_1_SIGNER")?,
+            &env::var("COMFY_CERTIFIED_FFMPEG_7_1_PUBLIC_KEY_HEX")?,
+        )
+        .map_err(|error| anyhow!(error))?;
+        let cancellation = CancellationToken::default();
+        let closure = crate::certify_general_video_codec_package(&settings, &cancellation)?;
+        let (backend, authority) =
+            BackendWorkspaceAuthority::create_backend(4 * 1024 * 1024 * 1024)?;
+        let services =
+            NativeVideoCodecWorkerServices::start(closure, Arc::new(backend), &cancellation)?;
+        let scratch = authority.authorize_workspace(services.codec_scratch_bytes())?;
+        let context = request_context(scratch.clone(), &cancellation);
+        let decode = services.general_video_decode_service();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sim_test_support/fixtures/video/general-demux-decode");
+        let oracle: CertifiedVideoOracle =
+            serde_json::from_slice(&fs::read(fixture.join("oracle.json"))?)?;
+        let case_ids: std::collections::BTreeSet<_> =
+            oracle.cases.iter().map(|case| case.id.as_str()).collect();
+        ensure!(
+            oracle.cases.len() == 6
+                && case_ids
+                    == std::collections::BTreeSet::from([
+                        "av1-average-rate-fallback",
+                        "h264-10bit",
+                        "h264-8bit-aac-rotation",
+                        "height-only-nonalignment",
+                        "vp9-alpha",
+                        "width-non-32-aligned",
+                    ]),
+            "invalid certified video oracle case inventory"
+        );
+
+        for case in oracle.cases {
+            let name = &case.id;
+            let container = match name.as_str() {
+                "vp9-alpha" | "av1-average-rate-fallback" => "webm",
+                _ => "mp4",
+            };
+            let path = fixture.join("inputs").join(format!("{name}.{container}"));
+            let duration = if case.audio_channels == 0 {
+                0.0
+            } else {
+                case.trimmed_audio_samples_per_channel as f64 / f64::from(case.audio_sample_rate)
+            };
+            let request = NativeVideoDecodeRequest::checked(
+                fs::read(path)?.into(),
+                NativeVideoDecodeWindow::checked(0.0, duration)?,
+            )?;
+            let decoded = block_on(decode.decode(request, &context))
+                .with_context(|| format!("decode {name} through the certified actor"))?;
+            let components = decoded
+                .video()
+                .components()
+                .context("decoded video components")?;
+            assert_eq!(
+                components.dimensions(),
+                (case.output_width, case.output_height),
+                "{name}"
+            );
+            assert_eq!(components.frame_count(), case.frame_count, "{name}");
+            assert_eq!(
+                components.frame_rate(),
+                (case.frame_rate_numerator, case.frame_rate_denominator),
+                "{name}"
+            );
+            assert_eq!(components.bit_depth().bits(), case.bit_depth, "{name}");
+            assert_eq!(
+                format!(
+                    "{:x}",
+                    Sha256::digest(components.frames().contiguous_bytes()?)
+                ),
+                case.decoded_video_sha256,
+                "{name} RGB"
+            );
+            assert_eq!(
+                components
+                    .alpha()
+                    .map(|alpha| alpha
+                        .contiguous_bytes()
+                        .map(|bytes| format!("{:x}", Sha256::digest(bytes))))
+                    .transpose()?,
+                case.decoded_alpha_sha256,
+                "{name} alpha"
+            );
+            match (components.audio(), case.decoded_audio_sha256) {
+                (Some(audio), Some(expected_sha256)) => {
+                    assert_eq!(audio.sample_rate(), case.audio_sample_rate, "{name}");
+                    assert_eq!(
+                        audio.waveform().descriptor().shape(),
+                        [
+                            1,
+                            case.audio_channels,
+                            case.trimmed_audio_samples_per_channel
+                        ],
+                        "{name}"
+                    );
+                    assert_eq!(
+                        format!("{:x}", Sha256::digest(audio.waveform().contiguous_bytes()?)),
+                        expected_sha256,
+                        "{name} AAC"
+                    );
+                    assert_eq!(
+                        components.metadata().get("title").map(String::as_str),
+                        Some("Sim codec rotation")
+                    );
+                    let [skipped] = decoded.diagnostics().skipped_streams() else {
+                        anyhow::bail!("{name} did not report one skipped audio stream");
+                    };
+                    assert_eq!(skipped.stream_index(), 3);
+                    assert_eq!(skipped.kind(), NativeVideoSkippedStreamKind::Audio);
+                    assert_eq!(
+                        skipped.reason(),
+                        NativeVideoSkippedStreamReason::MissingDecoder
+                    );
+                }
+                (None, None) => {
+                    assert!(decoded.diagnostics().skipped_streams().is_empty(), "{name}")
+                }
+                _ => anyhow::bail!("{name} did not match the expected audio presence"),
+            }
+            assert_eq!(scratch.in_use_bytes(), 0, "{name}");
+        }
+        for filename in ["truncated.mp4", "malformed.bin", "missing-video-stream.mp4"] {
+            let request = NativeVideoDecodeRequest::checked(
+                fs::read(fixture.join("inputs").join(filename))?.into(),
+                NativeVideoDecodeWindow::checked(0.0, 0.0)?,
+            )?;
+            let result = block_on(
+                services
+                    .actor
+                    .proxy()
+                    .decode_general_video(request, &context),
+            );
+            match (filename, result) {
+                ("missing-video-stream.mp4", Err(NativeLtxvCodecThreadError::Decode(error))) => {
+                    assert!(
+                        matches!(*error, NativeVideoCodecDecodeError::MissingVideoStream),
+                        "{error:?}"
+                    );
+                }
+                (_, Err(NativeLtxvCodecThreadError::Decode(error))) => {
+                    assert!(
+                        matches!(*error, NativeVideoCodecDecodeError::NativeCall { .. }),
+                        "{filename}: {error:?}"
+                    );
+                }
+                (_, result) => anyhow::bail!("{filename} did not fail atomically: {result:?}"),
+            }
+            assert_eq!(scratch.in_use_bytes(), 0, "{filename}");
+        }
+        services.shutdown()?;
+        Ok(())
+    }
 }
