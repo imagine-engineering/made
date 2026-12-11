@@ -6317,15 +6317,12 @@ impl GraphiteDocumentItem {
         else {
             return Ok(None);
         };
-        let [blue, green, red, alpha] = press
+        let [blue, green, red, _] = press
             .image
             .as_bytes(0)
             .and_then(|bytes| bytes.as_chunks::<4>().0.get(index))
             .copied()
             .ok_or("The Canvas color sample is unavailable.")?;
-        if alpha != u8::MAX {
-            return Err("Sample an opaque pixel inside the Canvas artwork.".into());
-        }
         let pointer = CanvasPathMotion {
             offset: DVec2::ZERO,
             modifiers: event.modifiers,
@@ -42667,6 +42664,23 @@ pub(crate) mod tests {
         extra_artboard: Option<GddArtboardGeometry>,
         path: SavedVectorFixturePath,
     ) -> SavedVectorFixture {
+        saved_vector_fixture_with_rectangle(
+            visibility,
+            extra_artboard,
+            path,
+            graphite_core_types::Color::RED,
+            None,
+        )
+        .await
+    }
+
+    async fn saved_vector_fixture_with_rectangle(
+        visibility: Option<OverlaysVisibilitySettings>,
+        extra_artboard: Option<GddArtboardGeometry>,
+        path: SavedVectorFixturePath,
+        rectangle_color: graphite_core_types::Color,
+        background: Option<graphite_core_types::Color>,
+    ) -> SavedVectorFixture {
         use graphite_core_types::Color;
         use graphite_document_graph_storage::NodeMetadataSource;
         use graphite_editor::messages::portfolio::document::{
@@ -42840,6 +42854,7 @@ pub(crate) mod tests {
                     content,
                     Some(NodeInput::value(TaggedValue::DVec2(location), false)),
                     Some(NodeInput::value(TaggedValue::DVec2(dimensions), false)),
+                    background.map(|color| NodeInput::value(TaggedValue::Color(color), false)),
                 ])
                 .into_parts()
                 .0
@@ -42882,7 +42897,7 @@ pub(crate) mod tests {
                 NodeId(13),
                 28.,
                 18.,
-                Color::RED,
+                rectangle_color,
             ))
             .collect(),
             exports: vec![NodeInput::node(NodeId(1), 0)],
@@ -51207,10 +51222,32 @@ pub(crate) mod tests {
     async fn at_gra_tool_007_2_workspace_samples_rendered_artwork_without_overlays(
         cx: &mut TestAppContext,
     ) {
-        use graphite_core_types::Color;
+        check_workspace_samples_rendered_artwork(cx, false).await;
+    }
 
-        let SavedVectorFixture { original, .. } =
-            saved_vector_fixture_with_full_path(None, None, false).await;
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_tool_007_2_workspace_samples_translucent_and_clear_artwork(
+        cx: &mut TestAppContext,
+    ) {
+        check_workspace_samples_rendered_artwork(cx, true).await;
+    }
+
+    async fn check_workspace_samples_rendered_artwork(cx: &mut TestAppContext, translucent: bool) {
+        use graphite_core_types::{Color, color::SRGBA8};
+
+        let SavedVectorFixture { original, .. } = if translucent {
+            saved_vector_fixture_with_rectangle(
+                None,
+                None,
+                SavedVectorFixturePath::SingleCurve,
+                SRGBA8::new(224, 64, 32, 128).into(),
+                Some(Color::TRANSPARENT),
+            )
+            .await
+        } else {
+            saved_vector_fixture_with_full_path(None, None, false).await
+        };
         let (workspace, window) = native_workspace(cx).await;
         window.simulate_resize(gpui::size(px(1400.), px(1050.)));
         let filesystem = workspace.read_with(window, |workspace, cx| {
@@ -51248,44 +51285,91 @@ pub(crate) mod tests {
         let pane = window
             .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
             .expect("Canvas");
-        let (position, original_colors, revision) = item.read_with(window, |item, cx| {
-            let canvas = item.scene_canvas.as_ref().expect("Canvas");
-            assert!(canvas.eyedropper_armed);
-            let target = canvas.target.expect("measured Canvas");
-            let SavedSceneFrame::Ready(image) = &canvas.frame else {
-                panic!("saved artwork image");
-            };
-            let grid = canvas
-                .grid_frame
-                .as_ref()
-                .expect("visible source grid")
-                .image
-                .as_ref()
-                .expect("source grid render")
-                .as_ref()
-                .expect("source grid pixels");
-            let pixels = image
-                .as_bytes(0)
-                .expect("artwork pixels")
-                .as_chunks::<4>()
-                .0;
-            let grid = grid.as_bytes(0).expect("grid pixels").as_chunks::<4>().0;
-            let width = target.resolution.x as usize;
-            let index = pixels
-                .iter()
-                .zip(grid)
-                .enumerate()
-                .find(|(_, (pixel, overlay))| **pixel == [0, 0, 255, 255] && overlay[3] > 0)
-                .map(|(index, _)| index)
-                .expect("grid over red artwork");
-            let x = ((index % width) as f64 + 0.5) / target.scale;
-            let y = ((index / width) as f64 + 0.5) / target.scale;
-            (
-                pane.origin + gpui::point(px(x as f32), px(y as f32)),
-                item.canvas_working_colors,
-                item.model.read(cx).revision.clone(),
-            )
-        });
+        let (position, clear_position, sampled_color, original_colors, revision) =
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert!(canvas.eyedropper_armed);
+                let target = canvas.target.expect("measured Canvas");
+                let SavedSceneFrame::Ready(image) = &canvas.frame else {
+                    panic!("saved artwork image");
+                };
+                let grid = canvas
+                    .grid_frame
+                    .as_ref()
+                    .expect("visible source grid")
+                    .image
+                    .as_ref()
+                    .expect("source grid render")
+                    .as_ref()
+                    .expect("source grid pixels");
+                let pixels = image
+                    .as_bytes(0)
+                    .expect("artwork pixels")
+                    .as_chunks::<4>()
+                    .0;
+                let grid = grid.as_bytes(0).expect("grid pixels").as_chunks::<4>().0;
+                let width = target.resolution.x as usize;
+                let (index, sampled) = pixels
+                    .iter()
+                    .zip(grid)
+                    .enumerate()
+                    .find_map(|(index, (pixel, overlay))| {
+                        let [blue, green, red, alpha] = *pixel;
+                        let rectangle = if translucent {
+                            red.abs_diff(224) <= 2
+                                && green.abs_diff(64) <= 2
+                                && blue.abs_diff(32) <= 2
+                                && alpha.abs_diff(128) <= 1
+                        } else {
+                            [blue, green, red, alpha] == [0, 0, 255, 255] && overlay[3] > 0
+                        };
+                        rectangle.then_some((index, SRGBA8::new(red, green, blue, 255)))
+                    })
+                    .unwrap_or_else(|| {
+                        let mut histogram = BTreeMap::new();
+                        for pixel in pixels {
+                            *histogram.entry(*pixel).or_insert(0) += 1;
+                        }
+                        let mut common: Vec<_> = histogram.into_iter().collect();
+                        common.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+                        panic!(
+                            "expected a rendered rectangle pixel, common BGRA values {:?}",
+                            &common[..common.len().min(8)]
+                        );
+                    });
+                let pixel_position = |index| {
+                    let x = ((index % width) as f64 + 0.5) / target.scale;
+                    let y = ((index / width) as f64 + 0.5) / target.scale;
+                    pane.origin + gpui::point(px(x as f32), px(y as f32))
+                };
+                let clear_position = if translucent {
+                    let height = target.resolution.y as usize;
+                    let clear = pixels
+                        .iter()
+                        .enumerate()
+                        .find(|(index, pixel)| {
+                            let x = index % width;
+                            let y = index / width;
+                            **pixel == [0; 4]
+                                && x > 12
+                                && x + 12 < width
+                                && y > 12
+                                && y + 12 < height
+                        })
+                        .map(|(index, _)| index)
+                        .expect("clear rendered Canvas pixel");
+                    Some(pixel_position(clear))
+                } else {
+                    None
+                };
+                (
+                    pixel_position(index),
+                    clear_position,
+                    Color::from(sampled),
+                    item.canvas_working_colors,
+                    item.model.read(cx).revision.clone(),
+                )
+            });
         let colors = |window: &gpui::VisualTestContext| {
             item.read_with(window, |item, cx| {
                 assert!(!item.is_dirty(cx));
@@ -51335,20 +51419,31 @@ pub(crate) mod tests {
             ..Default::default()
         };
         click_graph_point(window, position, gpui::MouseButton::Left, secondary);
-        assert_eq!(colors(window), [original_colors[0], Color::RED]);
+        assert_eq!(
+            colors(window),
+            [original_colors[0], sampled_color],
+            "Eyedropper must set the sampled RGB as the opaque secondary color"
+        );
         click_graph_point(
             window,
             position,
             gpui::MouseButton::Left,
             Default::default(),
         );
-        assert_eq!(colors(window), [Color::RED, Color::RED]);
+        assert_eq!(colors(window), [sampled_color; 2]);
+        let secondary_color = if let Some(position) = clear_position {
+            click_graph_point(window, position, gpui::MouseButton::Left, secondary);
+            assert_eq!(colors(window), [sampled_color, Color::BLACK]);
+            Color::BLACK
+        } else {
+            sampled_color
+        };
         window.simulate_keystrokes("f");
         paint(window);
         item.read_with(window, |item, _| {
             let canvas = item.scene_canvas.as_ref().expect("Canvas");
             assert!(canvas.fill_armed && !canvas.eyedropper_armed);
-            assert_eq!(item.canvas_working_colors, [Color::RED, Color::RED]);
+            assert_eq!(item.canvas_working_colors, [sampled_color, secondary_color]);
         });
         assert_eq!(
             filesystem
