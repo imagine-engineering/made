@@ -39,7 +39,7 @@ use graphics_core::formats::{
         GddCanvasPathPointer, GddCanvasPathSegmentClick, GddCanvasPathTransformStart,
         GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
         GddCanvasShapePaint, GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
-        GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
+        GddCanvasToolStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
         GddGraphOpacity, GddGraphOpacityChange, GddGraphPortSource, GddHistoryDirection,
@@ -49,8 +49,9 @@ use graphics_core::formats::{
         GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
         GddSavedView, GddShapeParameter, GddSplitVec2Input, ImportOrExport, InspectedGddV1,
         StorageNodeId, adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
-        canvas_tool_ready_status, change_canvas_working_colors, create_gdd_folder,
-        create_gdd_folder_from_image, inspect_gdd_folder_files, open_gdd_archive,
+        canvas_eyedropper_sampling_status, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -1348,7 +1349,7 @@ struct SavedSceneCanvas {
     text_press: Option<SavedCanvasTextPress>,
     text_style_form: Option<SavedCanvasTextStyleForm>,
     text_draft: Option<SavedCanvasTextDraft>,
-    ready_tool_status: Option<(ToolType, GddCanvasToolReadyStatus)>,
+    ready_tool_status: Option<(ToolType, GddCanvasToolStatus)>,
     eyedropper_armed: bool,
     eyedropper_press: Option<SavedCanvasEyedropperPress>,
     gradient_armed: bool,
@@ -1555,6 +1556,7 @@ struct SavedGradientControls {
 }
 
 struct SavedCanvasEyedropperPress {
+    status: Option<GddCanvasToolStatus>,
     pane: gpui::Bounds<gpui::Pixels>,
     image: Arc<RenderImage>,
     pointer: Option<gpui::Point<gpui::Pixels>>,
@@ -1867,6 +1869,30 @@ impl From<GddArtboardCanvasLayer> for SavedSceneArtboard {
 }
 
 impl SavedSceneCanvas {
+    fn tool_status(&self, current: bool) -> Option<&GddCanvasToolStatus> {
+        if !current || self.graph_overlay.is_some() || self.pan.is_some() {
+            return None;
+        }
+        if let Some(press) = &self.eyedropper_press {
+            return press.status.as_ref();
+        }
+        let (tool, status) = self.ready_tool_status.as_ref()?;
+        let active = match tool {
+            ToolType::Fill => self.fill_armed,
+            ToolType::Eyedropper => self.eyedropper_armed,
+            ToolType::Gradient => self.gradient_armed,
+            ToolType::Artboard => self.draw_armed,
+            _ => false,
+        };
+        (active
+            && self.gradient_drag.is_none()
+            && self.fill_press.is_none()
+            && self.fill_colors_form.is_none()
+            && self.artboard_draw.is_none()
+            && self.artboard_drag.is_none())
+        .then_some(status)
+    }
+
     fn drawing_weight(&self, tool: GddCanvasDrawingTool) -> Option<f64> {
         match tool {
             GddCanvasDrawingTool::Pen | GddCanvasDrawingTool::Shape(_) => None,
@@ -6277,11 +6303,20 @@ impl GraphiteDocumentItem {
             && canvas.target == SavedSceneTarget::measure(pane.size, window.scale_factor())
             && let SavedSceneFrame::Ready(image) = &canvas.frame
         {
+            let secondary = event.modifiers.shift;
+            let status = match canvas_eyedropper_sampling_status(secondary) {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    log::debug!("Unable to load Graphite Eyedropper sampling hints: {error:#}");
+                    None
+                }
+            };
             canvas.eyedropper_press = Some(SavedCanvasEyedropperPress {
+                status,
                 pane,
                 image: image.clone(),
                 pointer: Some(event.position),
-                secondary: event.modifiers.shift,
+                secondary,
             });
             self.copy_feedback = None;
         }
@@ -13035,29 +13070,7 @@ impl GraphiteDocumentItem {
         let mode_control = (current && matches!(canvas.frame, SavedSceneFrame::Ready(_)))
             .then(|| self.render_scene_mode_control(canvas, window, cx));
         let eyedropper_preview = self.render_scene_eyedropper_preview(canvas, cx);
-        let tool_status = canvas
-            .ready_tool_status
-            .as_ref()
-            .and_then(|(tool, status)| {
-                let active = match tool {
-                    ToolType::Fill => canvas.fill_armed,
-                    ToolType::Eyedropper => canvas.eyedropper_armed,
-                    ToolType::Gradient => canvas.gradient_armed,
-                    ToolType::Artboard => canvas.draw_armed,
-                    _ => false,
-                };
-                (active
-                    && current
-                    && canvas.graph_overlay.is_none()
-                    && canvas.pan.is_none()
-                    && canvas.eyedropper_press.is_none()
-                    && canvas.gradient_drag.is_none()
-                    && canvas.fill_press.is_none()
-                    && canvas.fill_colors_form.is_none()
-                    && canvas.artboard_draw.is_none()
-                    && canvas.artboard_drag.is_none())
-                .then_some(status)
-            });
+        let tool_status = canvas.tool_status(current);
         let tool_cursor = tool_status.and_then(|status| match status.cursor {
             MouseCursorIcon::Default => Some(gpui::CursorStyle::Arrow),
             MouseCursorIcon::Crosshair => Some(gpui::CursorStyle::Crosshair),
@@ -50059,6 +50072,43 @@ pub(crate) mod tests {
                     .any(|entry| entry.contains(&shift) && entry.contains("Sample to Secondary"))
             );
         });
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("ready Canvas");
+        for modifiers in [
+            gpui::Modifiers::default(),
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ] {
+            let pointer = pane.center();
+            window.simulate_mouse_move(pointer, None, Default::default());
+            window.simulate_mouse_down(pointer, gpui::MouseButton::Left, modifiers);
+            paint(window);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-TOOL-HINTS")
+                    .is_some(),
+                "The held Eyedropper must show the source Cancel hint"
+            );
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let current = Arc::ptr_eq(&canvas.revision, &item.model.read(cx).revision);
+                let status = canvas.tool_status(current).expect("sampling status");
+                assert_eq!(status.hints.len(), 1);
+                assert!(status.hints[0].contains("Right click"));
+                assert!(status.hints[0].contains("Esc"));
+                assert!(status.hints[0].ends_with("Cancel"));
+                assert_eq!(status.cursor, MouseCursorIcon::None);
+            });
+            window.simulate_keystrokes("escape");
+            paint(window);
+            check(window, "Sample to Primary", MouseCursorIcon::Default);
+            window.simulate_mouse_up(pointer, gpui::MouseButton::Left, Default::default());
+            paint(window);
+            assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+        }
         assert_eq!(
             filesystem
                 .load_bytes(&source)

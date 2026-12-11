@@ -934,14 +934,35 @@ pub fn change_canvas_working_colors(
 }
 
 #[derive(Debug, Default)]
-pub struct GddCanvasToolReadyStatus {
+pub struct GddCanvasToolStatus {
     pub hints: Vec<String>,
     pub cursor: graphite_editor::messages::frontend::utility_types::MouseCursorIcon,
 }
 
 pub fn canvas_tool_ready_status(
     tool_type: ToolType,
-) -> Result<GddCanvasToolReadyStatus, GddArchiveError> {
+) -> Result<GddCanvasToolStatus, GddArchiveError> {
+    canvas_tool_status(
+        tool_type,
+        [ToolMessage::UpdateHints, ToolMessage::UpdateCursor],
+    )
+}
+
+pub fn canvas_eyedropper_sampling_status(
+    secondary: bool,
+) -> Result<GddCanvasToolStatus, GddArchiveError> {
+    let begin = if secondary {
+        EyedropperToolMessage::SampleSecondaryColorBegin
+    } else {
+        EyedropperToolMessage::SamplePrimaryColorBegin
+    };
+    canvas_tool_status(ToolType::Eyedropper, [ToolMessage::Eyedropper(begin)])
+}
+
+fn canvas_tool_status(
+    tool_type: ToolType,
+    messages: impl IntoIterator<Item = ToolMessage>,
+) -> Result<GddCanvasToolStatus, GddArchiveError> {
     use graphite_editor::messages::{
         input_mapper::utility_types::misc::ActionShortcut,
         layout::{
@@ -952,11 +973,8 @@ pub fn canvas_tool_ready_status(
 
     let mut tool = ToolMessageHandler::default();
     tool.tool_state.tool_data.active_tool_type = tool_type;
-    let responses = dispatch_canvas_tool_messages(
-        &mut tool,
-        [ToolMessage::UpdateHints, ToolMessage::UpdateCursor],
-    )?;
-    let mut status = GddCanvasToolReadyStatus::default();
+    let responses = dispatch_canvas_tool_messages(&mut tool, messages)?;
+    let mut status = GddCanvasToolStatus::default();
     for response in responses {
         match response {
             Message::Frontend(FrontendMessage::UpdateMouseCursor { cursor }) => {
