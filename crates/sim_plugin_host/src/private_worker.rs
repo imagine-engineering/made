@@ -3,12 +3,10 @@ use crate::component_host::PreparedProviderV2SupervisorExecution;
 use crate::{
     ComponentHostError, InvocationResult, PluginError, PluginInvocationExecutor,
     PreparedPluginInvocation, ProviderInvocationResult,
+    registry_adapter::legacy_provider_image_output,
 };
 use sim_plugin_sdk::InvocationError;
-use sim_plugin_sdk::{
-    PortCardinality, PortDirection, PortPresence, ProviderResultReceiptSet, TypeRegistry,
-    ValueFamily,
-};
+use sim_plugin_sdk::{ProviderResultReceiptSet, ValueFamily};
 #[cfg(feature = "test-support")]
 use sim_runtime::NativeProviderWorkerV2ActuatorRoute;
 use sim_runtime::{
@@ -855,27 +853,12 @@ fn materialize_private_worker_image_result(
     )>,
     ComponentHostError,
 > {
-    if namespace != Some("zed.sim.provider.bfl") || node.id != "FluxProUltraImageNode" {
-        return Ok(None);
-    }
-    let outputs = node
-        .ports
-        .iter()
-        .filter(|port| port.direction == PortDirection::Output)
-        .collect::<Vec<_>>();
-    let [output] = outputs.as_slice() else {
+    let Some(namespace) = namespace else {
         return Ok(None);
     };
-    let registry = TypeRegistry::built_in().map_err(worker_boundary_error)?;
-    if output.type_id != *registry.resolve("IMAGE").map_err(worker_boundary_error)? {
+    let Some(output) = legacy_provider_image_output(node, namespace)? else {
         return Ok(None);
-    }
-    if output.cardinality != PortCardinality::Singular || output.presence != PortPresence::Required
-    {
-        return Err(ComponentHostError::ExecutionBoundary(
-            "PNG receipt requires one required singular IMAGE output".to_owned(),
-        ));
-    }
+    };
     let [receipt_bytes] = receipts else {
         return Err(ComponentHostError::ExecutionBoundary(
             "PNG receipt requires exactly one original result receipt".to_owned(),

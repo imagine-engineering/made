@@ -27,8 +27,7 @@ use sim_runtime::{
     AssetIdentity, NativeNodeRegistry, NativeProviderBindingActivation,
     NativeProviderBindingActivationSet, NativeProviderRegistryPin, NativeProviderWorkerRequest,
     NativeProviderWorkerResponse, PluginAuthorization, PluginAuthorizationVerifier,
-    PluginServiceWireFailure, PluginServiceWireRequest, PluginServiceWireResponse,
-    ProviderTransportResponse, SecretId,
+    PluginServiceWireFailure, PluginServiceWireRequest, PluginServiceWireResponse, SecretId,
 };
 use sim_tensor::CancellationToken;
 use sim_types::{
@@ -614,6 +613,8 @@ impl NativeNode for WorkerNativeProviderNode {
                     .to_owned(),
                 maximum_response_bytes: sim_runtime::MAX_PLUGIN_SERVICE_RESPONSE_BYTES,
             };
+            let maximum_response_bytes =
+                usize::try_from(start.maximum_response_bytes).map_err(provider_node_failure)?;
             let response = self
                 .bridge
                 .native_provider_control(
@@ -663,22 +664,21 @@ impl NativeNode for WorkerNativeProviderNode {
                         &context.cancellation,
                     )
                     .map_err(provider_node_failure)?;
-                let NativeProviderWorkerResponse::Resolved(mut resolved) = resolved else {
+                let NativeProviderWorkerResponse::Resolved(resolved) = resolved else {
                     return Err(provider_node_failure(
                         WorkerPluginRuntimeError::InvocationFailed,
                     ));
                 };
-                if resolved.len() != 1 {
+                let [response] = resolved.as_slice() else {
                     return Err(provider_node_failure(
                         WorkerPluginRuntimeError::InvalidDeployment,
                     ));
-                }
-                let response = ProviderTransportResponse::from_bytes(&resolved.remove(0))
-                    .map_err(provider_node_failure)?;
+                };
                 let values = materialize_native_provider_response(
                     &self.node,
-                    &response,
+                    response,
                     &component.plugin_identifier,
+                    maximum_response_bytes,
                     &context,
                 )?;
                 let finish = match self.bridge.native_provider_control(

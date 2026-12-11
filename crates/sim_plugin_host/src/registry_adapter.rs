@@ -23,6 +23,7 @@ use sim_runtime::{
     NativeNodeRegistry, NativeNodeRegistryError, NativeProviderBindingActivation,
     NativeProviderBindingActivationSet, ProviderTransportEncoding, ProviderTransportPort,
     ProviderTransportRequest, ProviderTransportResponse, ProviderTransportValue,
+    decode_provider_downloaded_image,
 };
 use sim_types::CancellationToken;
 use std::{collections::BTreeMap, sync::Arc};
@@ -1876,14 +1877,67 @@ pub async fn prepare_native_provider_invocation(
     Ok(PreparedNativeProviderInvocation { inputs, request })
 }
 
+pub(crate) fn legacy_provider_image_output<'a>(
+    node: &'a PluginNode,
+    signed_namespace: &str,
+) -> Result<Option<&'a PluginPort>, ComponentHostError> {
+    if signed_namespace != "zed.sim.provider.bfl" || node.id != "FluxProUltraImageNode" {
+        return Ok(None);
+    }
+    let mut outputs = node
+        .ports
+        .iter()
+        .filter(|port| port.direction == PortDirection::Output);
+    let (Some(output), None) = (outputs.next(), outputs.next()) else {
+        return Ok(None);
+    };
+    let registry = TypeRegistry::built_in()
+        .map_err(|error| ComponentHostError::ExecutionBoundary(error.to_string()))?;
+    let image_type = registry
+        .resolve("IMAGE")
+        .map_err(|error| ComponentHostError::ExecutionBoundary(error.to_string()))?;
+    if output.type_id != *image_type {
+        return Ok(None);
+    }
+    if output.cardinality != PortCardinality::Singular || output.presence != PortPresence::Required
+    {
+        return Err(ComponentHostError::ExecutionBoundary(
+            "PNG receipt requires one required singular IMAGE output".to_owned(),
+        ));
+    }
+    Ok(Some(output))
+}
+
 pub fn materialize_native_provider_response(
     node: &PluginNode,
-    response: &ProviderTransportResponse,
+    response: &[u8],
     signed_namespace: &str,
+    maximum_response_bytes: usize,
     context: &NativeNodeContext,
 ) -> Result<Vec<NativeValue>, NativeNodeFailure> {
-    let registry = TypeRegistry::built_in().map_err(plugin_failure)?;
-    provider_transport_outputs(node, response, &registry, signed_namespace, context)
+    match ProviderTransportResponse::from_bytes(response) {
+        Ok(response) => {
+            let registry = TypeRegistry::built_in().map_err(plugin_failure)?;
+            provider_transport_outputs(node, &response, &registry, signed_namespace, context)
+        }
+        Err(error) if error.is_unstructured_transport() => {
+            if legacy_provider_image_output(node, signed_namespace)
+                .map_err(plugin_failure)?
+                .is_none()
+            {
+                return Err(plugin_failure(error));
+            }
+            let payload =
+                decode_provider_downloaded_image(response, maximum_response_bytes, context)
+                    .map_err(plugin_failure)?;
+            let handles = publish_provider_payloads(context, vec![payload])?;
+            Ok(handles
+                .into_iter()
+                .map(|value| NativeValue::Handle { value })
+                .collect())
+        }
+        Err(error) => Err(plugin_failure(error)),
+    }
 }
 
 enum PendingProviderValue {

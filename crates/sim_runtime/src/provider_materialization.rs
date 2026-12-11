@@ -73,6 +73,15 @@ pub enum ProviderMaterializationError {
     ImageAllocation(String),
 }
 
+impl ProviderMaterializationError {
+    pub fn is_unstructured_transport(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidTransportProjection | Self::InvalidNativePayload
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderTransportEncoding {
@@ -1006,6 +1015,71 @@ impl ProviderTransportResponse {
     }
 }
 
+pub fn decode_provider_downloaded_image(
+    response: &[u8],
+    maximum_response_bytes: usize,
+    context: &NativeNodeContext,
+) -> Result<NativeStoredPayload, ProviderMaterializationError> {
+    context
+        .cancellation
+        .check()
+        .map_err(|_| ProviderMaterializationError::Cancelled)?;
+    if response.len() > maximum_response_bytes
+        || maximum_response_bytes > MAX_PROVIDER_MATERIALIZATION_RESPONSE_BYTES
+    {
+        return Err(ProviderMaterializationError::ResponseTooLarge);
+    }
+    let compute = context
+        .compute_session()
+        .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
+    let execution_context = compute
+        .execution_context(context)
+        .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
+    let limits = sim_media::PngLimits {
+        max_input_bytes: maximum_response_bytes,
+        max_dimension: sim_media::DEFAULT_MAX_PNG_DIMENSION,
+        max_pixels: (maximum_response_bytes / 16) as u64,
+        max_decoder_allocation_bytes: maximum_response_bytes as u64,
+    };
+    let decoded = sim_media::decode_downloaded_image_rgba(response, limits, &context.cancellation)
+        .map_err(|error| {
+            if context.cancellation.is_cancelled() {
+                ProviderMaterializationError::Cancelled
+            } else {
+                ProviderMaterializationError::ImageDecode(error.to_string())
+            }
+        })?;
+    context
+        .cancellation
+        .check()
+        .map_err(|_| ProviderMaterializationError::Cancelled)?;
+    let image = ImageTensor::from_f32(
+        compute.backend(),
+        &execution_context,
+        1,
+        u64::from(decoded.height),
+        u64::from(decoded.width),
+        4,
+        &decoded.pixels_bhwc,
+    )
+    .map_err(|error| {
+        if context.cancellation.is_cancelled() {
+            ProviderMaterializationError::Cancelled
+        } else {
+            ProviderMaterializationError::ImageAllocation(error.to_string())
+        }
+    })?;
+    let payload = NativeStoredPayload::Tensor(Arc::new(
+        NativeTensorPayload::from_image(NativeTensorRole::Image, image)
+            .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?,
+    ));
+    context
+        .cancellation
+        .check()
+        .map_err(|_| ProviderMaterializationError::Cancelled)?;
+    Ok(payload)
+}
+
 pub fn native_audio_persistence_transport(
     payload: &NativeAudioPayload,
 ) -> Result<ProviderTransportResponse, ProviderMaterializationError> {
@@ -1513,10 +1587,7 @@ impl ProviderResultReceiptSession {
     ) -> Result<bool, ProviderMaterializationError> {
         match response {
             Ok(_) => Ok(true),
-            Err(
-                ProviderMaterializationError::InvalidTransportProjection
-                | ProviderMaterializationError::InvalidNativePayload,
-            ) => Ok(false),
+            Err(error) if error.is_unstructured_transport() => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -1530,56 +1601,7 @@ impl ProviderResultReceiptSession {
     ) -> Result<NativeStoredPayload, ProviderMaterializationError> {
         let response =
             self.authenticated_response(receipt_bytes, expected_identity, now, context)?;
-        let compute = context
-            .compute_session()
-            .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
-        let execution_context = compute
-            .execution_context(context)
-            .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
-        let limits = sim_media::PngLimits {
-            max_input_bytes: self.maximum_response_bytes,
-            max_dimension: sim_media::DEFAULT_MAX_PNG_DIMENSION,
-            max_pixels: (self.maximum_response_bytes / 16) as u64,
-            max_decoder_allocation_bytes: self.maximum_response_bytes as u64,
-        };
-        let decoded =
-            sim_media::decode_downloaded_image_rgba(response, limits, &context.cancellation)
-                .map_err(|error| {
-                    if context.cancellation.is_cancelled() {
-                        ProviderMaterializationError::Cancelled
-                    } else {
-                        ProviderMaterializationError::ImageDecode(error.to_string())
-                    }
-                })?;
-        context
-            .cancellation
-            .check()
-            .map_err(|_| ProviderMaterializationError::Cancelled)?;
-        let image = ImageTensor::from_f32(
-            compute.backend(),
-            &execution_context,
-            1,
-            u64::from(decoded.height),
-            u64::from(decoded.width),
-            4,
-            &decoded.pixels_bhwc,
-        )
-        .map_err(|error| {
-            if context.cancellation.is_cancelled() {
-                ProviderMaterializationError::Cancelled
-            } else {
-                ProviderMaterializationError::ImageAllocation(error.to_string())
-            }
-        })?;
-        let payload = NativeStoredPayload::Tensor(Arc::new(
-            NativeTensorPayload::from_image(NativeTensorRole::Image, image)
-                .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?,
-        ));
-        context
-            .cancellation
-            .check()
-            .map_err(|_| ProviderMaterializationError::Cancelled)?;
-        Ok(payload)
+        decode_provider_downloaded_image(response, self.maximum_response_bytes, context)
     }
 
     pub fn resolve_receipt_set(

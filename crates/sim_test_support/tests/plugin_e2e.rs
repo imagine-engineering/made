@@ -4264,11 +4264,20 @@ mod bfl_legacy_png_process_probe {
     use sim_nodes::{
         NativePrimitiveType, NativeValueType, authoritative_provider_namespace_projection,
     };
-    use sim_runtime::ProviderTransportRequest;
+    use sim_plugin_host::ComponentHostProviderInvocationAuthority;
+    use sim_runtime::{
+        AttemptEventKind, ExecutionCommandOutcome, ExecutionControlCommand,
+        ExecutionControlCommandKind, ExecutionController, ExecutionPresentationOwner,
+        NativeExecutionController, NativeExecutionControllerConfig, ProviderTransportRequest,
+        supervisor_test_delay,
+    };
+    use sim_types::{ApiPrompt, PromptNode, PromptSubmission, RequestId};
 
     const NODE: &str = "FluxProUltraImageNode";
     const NAMESPACE: &str = "zed.sim.provider.bfl";
     const WORKER_LOSS_THEN_RETRY: u8 = 10;
+    const NATIVE_GRAPH_PNG: u8 = 11;
+    const GRAPH_PROVIDER_NODE: &str = "generate-image";
     const PNG: &[u8] = include_bytes!("../fixtures/providers/bfl/downloaded-image.png");
 
     fn bfl_probe_manifest(digest: String) -> Result<PluginManifest, Box<dyn Error>> {
@@ -4629,7 +4638,7 @@ mod bfl_legacy_png_process_probe {
             clock.clone(),
         ));
         let broker = PluginCapabilityBroker::new_with_provider_cost_acceptance(
-            assets,
+            assets.clone(),
             sim_model::ModelStore::new(sim_model::ParserLimits::default())?,
             ProviderPolicy::new(
                 TEST_PROFILE_ID,
@@ -4669,9 +4678,9 @@ mod bfl_legacy_png_process_probe {
         let boundary = ComponentExecutionBoundary::private_worker(
             PrivateWorkerPluginExecutor::new_with_provider_authorities(
                 launch,
-                broker,
+                broker.clone(),
                 TEST_PROFILE_ID,
-                receipt_issuer,
+                receipt_issuer.clone(),
                 Duration::from_secs(30),
                 cost_authority.clone(),
             )?,
@@ -4694,6 +4703,57 @@ mod bfl_legacy_png_process_probe {
             )?])
             .await?;
         let bundle = router.active_execution_registry_bundle()?;
+        let graph_prompt_id = PromptId(Uuid::from_u128(0x2107_9005));
+        let graph = if mode == NATIVE_GRAPH_PNG {
+            Some(bundle.compile(PromptSubmission {
+                prompt: ApiPrompt(BTreeMap::from([
+                    (
+                        NodeId::from(GRAPH_PROVIDER_NODE),
+                        PromptNode {
+                            class_type: NODE.to_owned(),
+                            inputs: BTreeMap::from([
+                                ("prompt".to_owned(), json!("fixture prompt")),
+                                ("prompt_upsampling".to_owned(), json!(false)),
+                                ("seed".to_owned(), json!(1)),
+                                ("aspect_ratio".to_owned(), json!("1:1")),
+                                ("raw".to_owned(), json!(false)),
+                                ("image_prompt_strength".to_owned(), json!(0.1)),
+                            ]),
+                            unknown: BTreeMap::new(),
+                        },
+                    ),
+                    (
+                        NodeId::from("save"),
+                        PromptNode {
+                            class_type: "SaveImage".to_owned(),
+                            inputs: BTreeMap::from([
+                                ("images".to_owned(), json!([GRAPH_PROVIDER_NODE, 0])),
+                                ("filename_prefix".to_owned(), json!("bfl-native-graph")),
+                            ]),
+                            unknown: BTreeMap::new(),
+                        },
+                    ),
+                ])),
+                prompt_id: Some(graph_prompt_id),
+                client_id: None,
+                number: None,
+                extra_data: BTreeMap::new(),
+                unknown: BTreeMap::new(),
+            })?)
+        } else {
+            None
+        };
+        let (approval_plan_sha256, approval_node_id) = if let Some(plan) = graph.as_ref() {
+            (
+                plan.provider_execution
+                    .as_ref()
+                    .ok_or("the compiled BFL provider identity is missing")?
+                    .compiled_plan_sha256(),
+                GRAPH_PROVIDER_NODE,
+            )
+        } else {
+            (COMPILED_PLAN_SHA256, NODE)
+        };
         let registry = bundle.registry();
         let price_badge = registry
             .descriptor(NODE)
@@ -4707,9 +4767,9 @@ mod bfl_legacy_png_process_probe {
             TEST_PROFILE_ID,
             TEST_PROFILE_ID,
             "provider-cost-approval",
-            COMPILED_PLAN_SHA256,
+            approval_plan_sha256,
             "provider-cost-approval",
-            NODE,
+            approval_node_id,
             0,
             "0".repeat(64),
             manifest.identifier.clone(),
@@ -4723,8 +4783,8 @@ mod bfl_legacy_png_process_probe {
             let cost_approval = ProviderCostApproval::new(
                 TEST_PROFILE_ID,
                 TEST_PROFILE_ID,
-                COMPILED_PLAN_SHA256,
-                NODE,
+                approval_plan_sha256,
+                approval_node_id,
                 0,
                 manifest.identifier.clone(),
                 component_digest.clone(),
@@ -4744,6 +4804,117 @@ mod bfl_legacy_png_process_probe {
             Ok(())
         };
         approve([0x79; 32])?;
+        if let Some(plan) = graph {
+            let authority = ComponentHostProviderInvocationAuthority::new(
+                host.clone(),
+                broker,
+                TEST_PROFILE_ID,
+                receipt_issuer,
+                Duration::from_secs(30),
+            )?
+            .with_cost_authority(cost_authority.clone());
+            let mut presentation = ExecutionPresentationService::new(64)?;
+            presentation.initialize_profile(
+                profile_id,
+                ExecutionDataSource::Live,
+                ExecutionSnapshotStatus::Ready,
+            )?;
+            let presentation = ExecutionPresentationOwner::ephemeral(presentation);
+            let events = ExecutionEventBus::new(64)?;
+            let receiver = events.subscribe();
+            let worker = WorkerLaunchConfig::new(
+                env!("CARGO_BIN_EXE_sim_native_image_worker_fixture"),
+                profile_id,
+                WorkerId(Uuid::from_u128(0x2107_9006)),
+                sim_runtime::NATIVE_IMAGE_REGISTRY_VERSION,
+                8 * 1024 * 1024 * 1024,
+            )
+            .with_registry_deployment(bundle.worker_deployment().clone());
+            let config =
+                NativeExecutionControllerConfig::new(assets, presentation.clone(), worker, true)?
+                    .with_provider_registry(
+                        bundle
+                            .provider_registry()
+                            .cloned()
+                            .ok_or("missing BFL registry")?,
+                    )?
+                    .with_provider_invocation_authority(Arc::new(authority));
+            let controller = NativeExecutionController::start(config, events)?;
+            let acknowledgement = presentation
+                .dispatch_durable(
+                    ExecutionControlCommand {
+                        request_id: RequestId(Uuid::new_v4()),
+                        profile_id,
+                        expected_revision: None,
+                        kind: ExecutionControlCommandKind::Queue {
+                            plan,
+                            priority: 0,
+                            front: false,
+                        },
+                    },
+                    controller.as_ref(),
+                )
+                .await?;
+            let ExecutionCommandOutcome::Accepted {
+                assigned_attempt_id: Some(attempt_id),
+            } = acknowledgement.outcome
+            else {
+                return Err(format!(
+                    "native BFL graph was not queued: {:?}",
+                    acknowledgement.outcome
+                )
+                .into());
+            };
+            let outcome = smol::future::race(
+                async {
+                    loop {
+                        let event = receiver.recv().await?;
+                        if event.attempt_id != attempt_id {
+                            continue;
+                        }
+                        match event.kind {
+                            AttemptEventKind::Succeeded => return Ok::<_, Box<dyn Error>>(()),
+                            AttemptEventKind::Failed { failure } => {
+                                return Err(format!("native BFL graph failed: {failure:?}").into());
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+                async {
+                    supervisor_test_delay(Duration::from_secs(30)).await;
+                    Err("native BFL graph did not finish before the fixture deadline".into())
+                },
+            )
+            .await;
+            controller
+                .shutdown()
+                .map_err(|error| format!("native BFL controller shutdown: {error:?}"))?;
+            outcome?;
+            assert_eq!(provider.calls.load(Ordering::Acquire), 1);
+            let outputs = fs::read_dir(asset_directory.path().join("output"))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let [output] = outputs.as_slice() else {
+                return Err("the BFL graph must publish exactly one output".into());
+            };
+            assert_eq!(
+                output.file_name(),
+                std::ffi::OsStr::new("bfl-native-graph_00001_.png"),
+            );
+            let bytes = fs::read(output.path())?;
+            let decoded = sim_media::decode_png(&bytes, sim_media::PngLimits::default())?;
+            assert_eq!((decoded.width, decoded.height), (1, 1));
+            assert_eq!(
+                decoded.pixels_bhwc,
+                [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0]
+            );
+            if let Some(path) = std::env::var_os("SIM_BFL_NATIVE_GRAPH_EVIDENCE_DIR") {
+                let directory = PathBuf::from(path);
+                fs::create_dir_all(&directory)?;
+                fs::write(directory.join("bfl-native-graph.png"), bytes)?;
+            }
+            return Ok(());
+        }
 
         let prompt_id = PromptId(Uuid::from_u128(0x2107_9001));
         let attempt_id = AttemptId(Uuid::from_u128(0x2107_9002));
@@ -4916,6 +5087,15 @@ mod bfl_legacy_png_process_probe {
         assert!(replay.message.contains("cost") || replay.message.contains("denied"));
         assert_eq!(provider.calls.load(Ordering::Acquire), expected_calls);
         Ok(())
+    }
+
+    #[gpui::test(seed = 43778)]
+    #[ignore = "requires coordinator-built distinct signed legacy BFL PNG process probe"]
+    async fn native_bfl_graph_publishes_verified_legacy_png(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let profile_id = ProfileId(Uuid::from_u128(0x2100));
+        let result = exercise_bfl_png_process(profile_id, NATIVE_GRAPH_PNG).await;
+        assert!(result.is_ok(), "native BFL graph failed: {result:?}");
     }
 
     #[gpui::test(seed = 43771)]
