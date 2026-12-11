@@ -140,7 +140,7 @@ BFL now converts checked positive u64 integer ratios through the locked num-rati
 
 Current coordinator checks passed18 BFL,12 Anthropic,2 shared numeric tests, the full475 library plus5 conformance suite, normal repository Clippy, both format checks and unchanged Source checking. The selected std-only rational artifact matches13 genuine original helper float bit patterns with zero observed allocations. See `.agents/specs/sim-parity/audit/2026-10-05-provider-scalar-admission.md` for exact logs and qualifications.
 
-Tasks435 and437 remain partial. Unicode decimal parsing, arbitrary-size Python integers, configured4300-digit limits, broader feature profiles, universal allocation/cancellation authority, WASM/SDK, native media, full claim/route conformance, real billing/poll clocks, OS restart and application/visual acceptance remain open. Native Contract errors do not reproduce Python exception types. Anthropic build_request tests prove prompt rejection before request construction, not every execute/upload ordering or public-schema behavior.
+At this October checkpoint, Tasks 435 and 437 remained partial. Unicode decimal parsing, arbitrary-size Python integers, configured 4,300-digit limits, broader feature profiles, universal allocation/cancellation authority, WASM/SDK, native media, full claim/route conformance, real billing/poll clocks, OS restart and application/visual acceptance remain open. Native Contract errors do not reproduce Python exception types. Anthropic build_request tests prove prompt rejection before request construction, not every execute/upload ordering or public-schema behavior.
 
 ## Source decimal ratio admission
 
@@ -155,5 +155,20 @@ The pinned Python helper and Rust agreed on 637 ratios, including large
 operands, inclusive rounding boundaries, and malformed or over-limit inputs.
 The scripted transport tests check that valid textual ratios reach the original
 requests unchanged and that invalid input fails before cost or transport.
-Task 437 remains open for native media and guest deployment, worker restart,
-and application verification.
+
+## Legacy private-worker PNG probe
+
+The ignored recipe producer in `plugin_e2e` writes the canonical ten-node
+manifest and guest projection to `SIM_BFL_PNG_PROCESS_RECIPE_DIR`. Pass that
+directory to `build_legacy_png_probe.py` to build the unsigned component in
+an isolated target. The ignored process checks read the resulting component
+from `SIM_BFL_LEGACY_PNG_COMPONENT` and use the repository's fixture trust and
+scripted provider responses.
+
+The process checks cover checked PNG publication after receipt settlement,
+rejection and rollback, late cancellation, structured image compatibility,
+and rejection of a mismatched manifest. Registry deployment applies the
+default one-tick epoch deadline during preflight, which can interrupt the
+manifest call. Task 437 remains open for deployment timing stability,
+production guest integration, full native media, worker restart, and
+application verification.
