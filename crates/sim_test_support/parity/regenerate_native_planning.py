@@ -24103,7 +24103,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_test_support val_native_boundary_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-c8ba6ce3159c":
         commands.extend([
@@ -24117,7 +24117,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-d54af27b4d70":
         commands.extend([
@@ -24135,7 +24135,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_test_support --test cancellation_ownership val_cancel_001_canonical_cancellation_ownership",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-e78ad841c264":
         commands.extend([
@@ -24150,7 +24150,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-f15a2d8a6bd4":
         commands.extend([
@@ -24169,7 +24169,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-fcda841034ed":
         commands.extend([
