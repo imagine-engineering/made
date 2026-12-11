@@ -1,9 +1,12 @@
 use crate::execution_surfaces::short_attempt_label;
-use crate::{NativeImageImportBinding, NativeImageOutputReader, native_asset_services};
+use crate::{
+    ExecutionUiModel, ExecutionUiModelError, NativeImageImportBinding, NativeImageOutputReader,
+    native_asset_services,
+};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, FocusHandle, Image, ImageFormat, ImageSource,
-    IntoElement, KeyDownEvent, ObjectFit, RenderOnce, Role, SharedString, StyledImage,
-    Subscription, Task, Window, img,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Image, ImageFormat,
+    ImageSource, IntoElement, KeyDownEvent, ObjectFit, Render, RenderOnce, Role, SharedString,
+    StyledImage, Subscription, Task, Window, WindowBounds, WindowOptions, img, size,
 };
 use sim_media::{PngLimits, decode_png};
 use sim_runtime::{
@@ -379,6 +382,7 @@ fn render_attempt_output(
                     snapshot_revision,
                     output,
                     preview_pixels_available,
+                    false,
                     window,
                     cx,
                 ))
@@ -400,6 +404,8 @@ fn render_attempt_output(
                             output,
                             selected,
                             reference_actions_available,
+                            preview_pixels_available
+                                && native_image_view_available(attempt.profile_id, output, cx),
                             output_operations_available,
                             selected.then_some(selected_view_focus_handle).flatten(),
                             on_action.clone(),
@@ -494,11 +500,150 @@ impl NativeImageSource {
     }
 }
 
+fn native_image_view_available(
+    profile_id: sim_types::ProfileId,
+    output: &ExecutionOutput,
+    cx: &App,
+) -> bool {
+    if output.media_kind != OutputMediaKind::Image || output.media_type != "image/png" {
+        return false;
+    }
+    let ExecutionOutputAvailability::Ready {
+        reference,
+        byte_length,
+    } = &output.availability
+    else {
+        return false;
+    };
+    output.view_reference.as_ref() == Some(reference)
+        && *byte_length <= sim_types::MAX_ENCODED_PREVIEW_BYTES as u64
+        && native_asset_services(cx)
+            .and_then(|services| services.image_output_reader())
+            .is_some_and(|reader| reader.binding().profile_id() == profile_id.0.to_string())
+}
+
+pub(super) fn open_native_output_image(
+    model: Entity<ExecutionUiModel>,
+    attempt_id: AttemptId,
+    output_id: Uuid,
+    reference: String,
+    cx: &mut App,
+) -> Result<(), ExecutionUiModelError> {
+    let profile_id = model
+        .read(cx)
+        .active_profile_id()
+        .ok_or(ExecutionUiModelError::NoActiveProfile)?;
+    let viewer = NativeOutputImageWindow {
+        model,
+        profile_id,
+        attempt_id,
+        output_id,
+        reference,
+    };
+    let (_, _, output) = viewer.current_output(cx)?;
+    let title = format!("Sim Output · {}", output.name);
+    let bounds = WindowBounds::centered(size(gpui::px(720.), gpui::px(520.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.set_window_title(&title);
+            cx.new(|cx| {
+                cx.observe(&viewer.model, |_: &mut NativeOutputImageWindow, _, cx| {
+                    cx.notify();
+                })
+                .detach();
+                cx.observe_global::<crate::GlobalNativeSubgraphCatalogRevision>(|_, cx| {
+                    cx.notify();
+                })
+                .detach();
+                viewer
+            })
+        },
+    )
+    .map_err(|error| ExecutionUiModelError::OutputReference {
+        code: "native_image_window_failed".to_owned(),
+        message: error.to_string(),
+    })?;
+    Ok(())
+}
+
+struct NativeOutputImageWindow {
+    model: Entity<ExecutionUiModel>,
+    profile_id: sim_types::ProfileId,
+    attempt_id: AttemptId,
+    output_id: Uuid,
+    reference: String,
+}
+
+impl NativeOutputImageWindow {
+    fn current_output(
+        &self,
+        cx: &App,
+    ) -> Result<(NativePreviewScope, u64, ExecutionOutput), ExecutionUiModelError> {
+        let snapshot = self.model.read(cx).active_snapshot()?;
+        if snapshot.profile_id != self.profile_id
+            || !matches!(snapshot.status, ExecutionSnapshotStatus::Ready)
+        {
+            return Err(ExecutionUiModelError::OutputReferenceHandlerUnavailable);
+        }
+        let attempt = snapshot
+            .attempts
+            .into_iter()
+            .find(|attempt| attempt.attempt_id == self.attempt_id)
+            .ok_or(ExecutionUiModelError::OutputAttemptNotFound(
+                self.attempt_id,
+            ))?;
+        let output = attempt
+            .outputs
+            .into_iter()
+            .find(|output| output.output_id == self.output_id)
+            .ok_or(ExecutionUiModelError::OutputNotFound(self.output_id))?;
+        if output.view_reference.as_deref() != Some(self.reference.as_str()) {
+            return Err(ExecutionUiModelError::OutputReference {
+                code: "native_image_output_reference_changed".to_owned(),
+                message: "The current output has a different view reference".to_owned(),
+            });
+        }
+        if !native_image_view_available(self.profile_id, &output, cx) {
+            return Err(ExecutionUiModelError::OutputReferenceHandlerUnavailable);
+        }
+        Ok((
+            NativePreviewScope {
+                profile_id: self.profile_id,
+                prompt_id: attempt.prompt_id,
+                attempt_id: self.attempt_id,
+            },
+            snapshot.revision,
+            output,
+        ))
+    }
+}
+
+impl Render for NativeOutputImageWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let image = match self.current_output(cx) {
+            Ok((scope, revision, output)) => {
+                render_selected_native_image(scope, revision, &output, true, true, window, cx)
+            }
+            Err(error) => native_preview_status(error.to_string()),
+        };
+        div()
+            .id("sim-output-image-viewer")
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .child(image)
+    }
+}
+
 fn render_selected_native_image(
     scope: NativePreviewScope,
     snapshot_revision: u64,
     output: &ExecutionOutput,
     ready_snapshot: bool,
+    full_window: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -566,7 +711,8 @@ fn render_selected_native_image(
     div()
         .id("sim-output-selected-native-image")
         .w_full()
-        .child(render_native_image_state(state, cx))
+        .when(full_window, |image| image.h_full())
+        .child(render_native_image_state(state, full_window, cx))
         .into_any_element()
 }
 
@@ -717,10 +863,14 @@ pub(super) fn render_native_preview(
         window,
         cx,
     );
-    render_native_image_state(state, cx)
+    render_native_image_state(state, false, cx)
 }
 
-fn render_native_image_state(state: gpui::Entity<NativePreviewState>, cx: &App) -> AnyElement {
+fn render_native_image_state(
+    state: gpui::Entity<NativePreviewState>,
+    full_window: bool,
+    cx: &App,
+) -> AnyElement {
     match state.read(cx).result.as_ref() {
         Some(Ok(image)) => img(image.clone())
             .id("sim-output-native-preview-image")
@@ -728,8 +878,10 @@ fn render_native_image_state(state: gpui::Entity<NativePreviewState>, cx: &App) 
             .role(Role::Image)
             .aria_label("Native image preview")
             .w_full()
-            .max_w(gpui::px(256.0))
-            .h(gpui::px(256.0))
+            .when(full_window, |image| image.h_full())
+            .when(!full_window, |image| {
+                image.max_w(gpui::px(256.0)).h(gpui::px(256.0))
+            })
             .flex_none()
             .overflow_hidden()
             .object_fit(ObjectFit::Contain)
@@ -1098,6 +1250,7 @@ fn render_output_row(
     output: &ExecutionOutput,
     selected: bool,
     reference_actions_available: bool,
+    native_image_view_available: bool,
     output_operations_available: bool,
     selected_view_focus_handle: Option<&FocusHandle>,
     on_action: OutputViewActionHandler,
@@ -1134,6 +1287,7 @@ fn render_output_row(
         .then(|| output.download_reference.clone())
         .flatten();
     let select_handler = on_action.clone();
+    let view_available = reference_actions_available || native_image_view_available;
     let view_handler = on_action.clone();
     let keyboard_view_handler = on_action.clone();
     let keyboard_view_reference = view_reference.clone();
@@ -1233,7 +1387,7 @@ fn render_output_row(
                                                     if matches!(
                                                         event.keystroke.key.as_str(),
                                                         "enter" | "space"
-                                                    ) && reference_actions_available
+                                                    ) && view_available
                                                         && let Some(reference) =
                                                             keyboard_view_reference.clone()
                                                     {
@@ -1256,13 +1410,12 @@ fn render_output_row(
                                     Button::new(format!("sim-view-output-{output_id}"), "View")
                                         .size(ButtonSize::Compact)
                                         .disabled(
-                                            view_reference.is_none()
-                                                || !reference_actions_available,
+                                            view_reference.is_none() || !view_available,
                                         )
                                         .aria_label(view_reference.as_ref().map_or_else(
                                             || format!("View output {} unavailable: no view reference", output.name),
                                             |_| {
-                                                if reference_actions_available {
+                                                if view_available {
                                                     format!("View output {} using its declared view reference", output.name)
                                                 } else {
                                                     format!("View output {} unavailable: no native reference handler is registered", output.name)

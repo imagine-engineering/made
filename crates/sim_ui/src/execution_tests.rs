@@ -7741,7 +7741,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         &reference,
     );
     output.availability = ExecutionOutputAvailability::Ready {
-        reference,
+        reference: reference.clone(),
         byte_length,
     };
     let record = record_with_events(
@@ -7762,21 +7762,29 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         ],
     )
     .expect("canonical successful record");
-    let mut presentation = ExecutionPresentationService::new(8).expect("bounded presentation");
-    presentation
-        .reconcile(ExecutionReconciliation {
-            profile_id,
-            source_revision: 1,
-            source: ExecutionDataSource::Recovery,
-            status: ExecutionSnapshotStatus::Ready,
-            queue: Vec::new(),
-            records: vec![record],
-            plans: Vec::new(),
-            acknowledged_requests: Vec::new(),
-        })
-        .expect("reconcile persisted successful attempt");
-    let snapshot = presentation
-        .snapshot(profile_id)
+    let presentation = ExecutionPresentationService::new(8).expect("bounded presentation");
+    let reconciliation = ExecutionReconciliation {
+        profile_id,
+        source_revision: 1,
+        source: ExecutionDataSource::Recovery,
+        status: ExecutionSnapshotStatus::Ready,
+        queue: Vec::new(),
+        records: vec![record],
+        plans: Vec::new(),
+        acknowledged_requests: Vec::new(),
+    };
+    let model = cx.update(|cx| {
+        let model = cx.new(|_| ExecutionUiModel::new_without_runtime_controller(presentation));
+        model
+            .update(cx, |model, cx| {
+                model.reconcile(reconciliation, cx)?;
+                model.set_active_profile(profile_id, cx)
+            })
+            .expect("reconcile persisted successful attempt and activate its profile");
+        model
+    });
+    let snapshot = model
+        .read_with(cx, |model, _| model.active_snapshot())
         .expect("successful persisted snapshot");
     let terminal = snapshot.attempts.first().expect("terminal attempt");
     assert_eq!(terminal.state, AttemptState::Succeeded);
@@ -7871,6 +7879,62 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
     window.run_until_parked();
     assert!(window.debug_bounds("SIM-NATIVE-PREVIEW-IMAGE").is_none());
     assert!(window.debug_bounds("SIM-NATIVE-PREVIEW-STATUS").is_some());
+    let window_count = cx.windows().len();
+    cx.update(|cx| {
+        assert!(
+            crate::output_view::open_native_output_image(
+                model.clone(),
+                attempt_id,
+                output_id,
+                "zed-asset://output/other.png".to_owned(),
+                cx,
+            )
+            .is_err()
+        );
+    });
+    assert_eq!(cx.windows().len(), window_count);
+    let main_windows = cx.windows();
+    cx.update(|cx| {
+        crate::output_view::open_native_output_image(
+            model.clone(),
+            attempt_id,
+            output_id,
+            reference,
+            cx,
+        )
+        .expect("open exact native saved image")
+    });
+    let viewer = cx
+        .windows()
+        .into_iter()
+        .find(|handle| !main_windows.contains(handle))
+        .expect("native image opened in a separate window");
+    let mut viewer = gpui::VisualTestContext::from_window(viewer, cx);
+    viewer.run_until_parked();
+    assert_eq!(
+        viewer.window_title().as_deref(),
+        Some("Sim Output · saved.png")
+    );
+    let image = viewer
+        .debug_bounds("SIM-NATIVE-PREVIEW-IMAGE")
+        .expect("native viewer rendered checked saved image bytes");
+    assert!(image.size.width > px(256.0));
+    model
+        .update(cx, |model, cx| {
+            model.set_snapshot_status(
+                profile_id,
+                ExecutionDataSource::Recovery,
+                ExecutionSnapshotStatus::Stale {
+                    source_revision: Some(1),
+                    failure: ExecutionFailure::new("test_stale", "bounded stale projection"),
+                },
+                cx,
+            )
+        })
+        .expect("invalidate persisted execution state");
+    viewer.run_until_parked();
+    assert!(viewer.debug_bounds("SIM-NATIVE-PREVIEW-IMAGE").is_none());
+    assert!(viewer.debug_bounds("SIM-NATIVE-PREVIEW-STATUS").is_some());
 }
 
 #[gpui::test]

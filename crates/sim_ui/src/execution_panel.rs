@@ -1939,17 +1939,34 @@ impl ExecutionPanel {
                 self.status_message = Some("Copied native output reference".to_owned());
                 cx.notify();
             }
-            OutputViewAction::ViewReference { reference, .. } => {
-                let result = self.with_profile(
-                    |profile_id, model, _cx| {
-                        model.handle_output_reference(
-                            profile_id,
-                            crate::ExecutionOutputReferenceAction::View,
-                            &reference,
-                        )
-                    },
-                    cx,
-                );
+            OutputViewAction::ViewReference {
+                output_id,
+                reference,
+            } => {
+                let result = if self.model.read(cx).output_reference_actions_available() {
+                    self.with_profile(
+                        |profile_id, model, _cx| {
+                            model.handle_output_reference(
+                                profile_id,
+                                crate::ExecutionOutputReferenceAction::View,
+                                &reference,
+                            )
+                        },
+                        cx,
+                    )
+                } else {
+                    self.selected_attempt_id(cx)
+                        .ok_or(crate::ExecutionUiModelError::NoSelectedAttempt)
+                        .and_then(|attempt_id| {
+                            crate::output_view::open_native_output_image(
+                                self.model.clone(),
+                                attempt_id,
+                                output_id,
+                                reference,
+                                cx,
+                            )
+                        })
+                };
                 self.handle_result(result, cx);
             }
             OutputViewAction::DownloadReference { reference, .. } => {
