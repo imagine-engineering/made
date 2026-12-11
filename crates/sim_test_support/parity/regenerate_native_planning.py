@@ -24046,7 +24046,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_tensor --test elementwise_or_runtime_operation_15",
             "cargo test --locked -p sim_model --test numeric_formats task_58_flash_sdp_uses_the_canonical_attention_policy",
             "cargo test --locked -p sim_worker --test memory_conformance task_58_npu_availability_reuses_canonical_topology",
-            "cargo test --locked -p sim_types worker_primitive_operation_wire_round_trip",
+            "cargo test --locked -p sim_types worker_primitive_operation_v2_wire_round_trip",
             "cargo test --locked -p sim_tensor val_autograd_001",
             "cargo test --locked -p sim_tensor --all-features val_device_001",
             "cargo test --locked -p sim_model --test numeric_formats val_numeric_formats_001",
@@ -24054,7 +24054,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-b088976a05ab":
         commands.extend([
@@ -24063,7 +24063,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_model --test restricted_pickle_allowlist task_59_safe_globals_admission_is_immutable_and_fail_closed",
             "cargo test --locked -p sim_runtime task_59_cudart_requires_registry_issued_exact_symbol_certification",
             "cargo test --locked -p sim_worker --test memory_conformance task_59_mlu_empty_cache_is_only_an_adapter_to_canonical_accounting",
-            "cargo test --locked -p sim_types worker_primitive_operation_wire_round_trip",
+            "cargo test --locked -p sim_types worker_primitive_operation_v2_wire_round_trip",
             "cargo test --locked -p sim_tensor val_autograd_001",
             "cargo test --locked -p sim_tensor --all-features val_device_001",
             "cargo test --locked -p sim_model --test restricted_pickle_allowlist val_model_format_001",
@@ -24073,7 +24073,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-b91a910a5af9":
         commands.extend([
@@ -24082,7 +24082,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_model --test numeric_formats task_60_sdpa_kernel_uses_the_canonical_attention_policy",
             "cargo test --locked -p sim_model --test native_ops_part2 task_60_spectral_norm_uses_native_module_parameter_lifecycle",
             "cargo test --locked -p sim_worker --test memory_conformance task_60_cuda_queries_and_ipc_collection_reuse_canonical_memory_owners",
-            "cargo test --locked -p sim_types worker_primitive_operation_wire_round_trip",
+            "cargo test --locked -p sim_types worker_primitive_operation_v2_wire_round_trip",
             "cargo test --locked -p sim_tensor val_autograd_001",
             "cargo test --locked -p sim_tensor --all-features val_device_001",
             "cargo test --locked -p sim_model --test numeric_formats val_numeric_formats_001",
@@ -24090,7 +24090,7 @@ def task_validation_commands(item: dict[str, object]) -> str:
             "cargo test --locked -p sim_worker --test memory_conformance val_memory_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
             "cargo test --locked -p sim_test_support --test ownership_consolidation val_ownership_001",
-            "python3 crates/sim_test_support/parity/regenerate_all.py --check-twice",
+            "python3 script/check-repository-inputs",
         ])
     if identifier == "comfy-parity-tensor-ops-elementwise-or-runtime-operation-comfy-tensor-op-c05fe0730305":
         commands.extend([
