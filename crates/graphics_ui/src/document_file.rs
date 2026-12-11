@@ -44469,7 +44469,35 @@ pub(crate) mod tests {
     async fn at_gra_path_011_2_workspace_closes_only_the_selected_open_contour(
         cx: &mut TestAppContext,
     ) {
-        check_native_path_topology_edit(cx, NativePathTopologyTest::Close).await;
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Close(NativePathCloseSelection::Endpoints),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_011_2_workspace_closes_selected_endpoints_with_a_handle(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Close(NativePathCloseSelection::EndpointsAndHandle),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_011_2_workspace_closes_the_only_open_contour_with_handles_selected(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::Close(NativePathCloseSelection::Handles),
+        )
+        .await;
     }
 
     #[gpui::test]
@@ -51024,6 +51052,12 @@ pub(crate) mod tests {
         AngleLock,
     }
 
+    enum NativePathCloseSelection {
+        Endpoints,
+        EndpointsAndHandle,
+        Handles,
+    }
+
     enum NativePathTopologyTest {
         Pen,
         ConnectedContour,
@@ -51070,7 +51104,7 @@ pub(crate) mod tests {
         Break {
             multiple: bool,
         },
-        Close,
+        Close(NativePathCloseSelection),
         Connect,
         Delete,
         DeleteSegment,
@@ -51081,7 +51115,11 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         edit: NativePathTopologyTest,
     ) {
-        let full_path = !matches!(edit, NativePathTopologyTest::Pen);
+        let full_path = !matches!(
+            edit,
+            NativePathTopologyTest::Pen
+                | NativePathTopologyTest::Close(NativePathCloseSelection::Handles)
+        );
         let SavedVectorFixture {
             original,
             origin,
@@ -52983,7 +53021,9 @@ pub(crate) mod tests {
                 assert_eq!(actual_geometry, geometry);
             }
             positioned
-        } else if matches!(edit, NativePathTopologyTest::Close) {
+        } else if let NativePathTopologyTest::Close(selection) = edit {
+            use graphite_std::{vector::misc::ManipulatorPointId, vector_types::kurbo::PathSeg};
+
             let mut open_contours =
                 before
                     .build_stroke_path_iter()
@@ -52994,7 +53034,6 @@ pub(crate) mod tests {
                         Some([anchors.first()?.id, anchors.last()?.id])
                     });
             let [start, end] = open_contours.next().expect("first open contour");
-            let [_, unrelated] = open_contours.next().expect("unrelated open contour");
             let close_path_key = if cfg!(target_os = "macos") {
                 "cmd-j"
             } else {
@@ -53011,19 +53050,108 @@ pub(crate) mod tests {
                     },
                 );
             };
-            choose_point(window, start);
-            add(window, anchor_position(window, unrelated));
-            window.simulate_keystrokes(close_path_key);
-            window.run_until_parked();
-            paint(window);
-            assert_eq!(saved_vector(window), before);
-            item.read_with(window, |item, cx| {
-                assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
-                assert!(!item.is_dirty(cx));
-            });
+            let (first_segment, _, _) = first_segment(window);
+            let first_handle = ManipulatorPointId::PrimaryHandle(first_segment);
+            let end_handle = ManipulatorPointId::EndHandle(first_segment);
+            let handle_position = |window: &gpui::VisualTestContext, point| {
+                item.read_with(window, |item, cx| {
+                    let (archive, document, artwork) =
+                        item.scene_path_context(cx).expect("selected source Path");
+                    archive
+                        .canvas_path_handle_markers(document, &artwork)
+                        .expect("source controls")
+                        .into_iter()
+                        .find(|marker| marker.point == point)
+                        .expect("visible source control")
+                        .position
+                })
+            };
+            if !matches!(selection, NativePathCloseSelection::Endpoints) {
+                click(window, "GRAPHITE-GDD-PATH-HANDLE-OVERLAY");
+                click(window, "MENU_ITEM-All Handles");
+            }
+            let assert_selection = |window: &gpui::VisualTestContext, expected: &[_]| {
+                item.read_with(window, |item, _| {
+                    let tool = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.path_tool.as_ref())
+                        .expect("Path tool");
+                    assert_eq!(
+                        tool.selected.len(),
+                        expected.len(),
+                        "selected {:?}, expected {expected:?}",
+                        tool.selected
+                    );
+                    assert!(
+                        expected.iter().all(|point| tool.selected.contains(point)),
+                        "selected {:?}, expected {expected:?}",
+                        tool.selected
+                    );
+                });
+            };
+            match selection {
+                NativePathCloseSelection::Endpoints
+                | NativePathCloseSelection::EndpointsAndHandle => {
+                    let [_, unrelated] = open_contours.next().expect("unrelated open contour");
+                    let pan_start = pane.center();
+                    let pan_end = pan_start - gpui::point(px(0.), px(120.));
+                    window.simulate_mouse_down(
+                        pan_start,
+                        gpui::MouseButton::Middle,
+                        Default::default(),
+                    );
+                    window.simulate_mouse_move(
+                        pan_end,
+                        gpui::MouseButton::Middle,
+                        Default::default(),
+                    );
+                    window.simulate_mouse_up(
+                        pan_end,
+                        gpui::MouseButton::Middle,
+                        Default::default(),
+                    );
+                    window.run_until_parked();
+                    paint(window);
+                    let select_endpoints = |window: &mut gpui::VisualTestContext, endpoint| {
+                        let start_point = ManipulatorPointId::Anchor(start);
+                        let endpoint_point = ManipulatorPointId::Anchor(endpoint);
+                        if matches!(selection, NativePathCloseSelection::EndpointsAndHandle) {
+                            pick(window, handle_position(window, end_handle));
+                            assert_selection(window, &[end_handle]);
+                            add(window, anchor_position(window, start));
+                            assert_selection(window, &[end_handle, start_point]);
+                            add(window, anchor_position(window, endpoint));
+                            assert_selection(window, &[end_handle, start_point, endpoint_point]);
+                        } else {
+                            choose_point(window, start);
+                            add(window, anchor_position(window, endpoint));
+                            assert_selection(window, &[start_point, endpoint_point]);
+                        }
+                    };
+                    select_endpoints(window, unrelated);
+                    window.simulate_keystrokes(close_path_key);
+                    window.run_until_parked();
+                    paint(window);
+                    assert_eq!(saved_vector(window), before);
+                    item.read_with(window, |item, cx| {
+                        assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                        assert!(!item.is_dirty(cx));
+                    });
 
-            choose_point(window, start);
-            add(window, anchor_position(window, end));
+                    window.simulate_keystrokes("alt-a");
+                    window.run_until_parked();
+                    paint(window);
+                    assert_selection(window, &[]);
+                    select_endpoints(window, end);
+                }
+                NativePathCloseSelection::Handles => {
+                    assert!(open_contours.next().is_none());
+                    add(window, handle_position(window, first_handle));
+                    add(window, handle_position(window, end_handle));
+                    assert_selection(window, &[first_handle, end_handle]);
+                }
+            }
             window.simulate_keystrokes(close_path_key);
             window.run_until_parked();
             paint(window);
@@ -53039,19 +53167,33 @@ pub(crate) mod tests {
                     Some((first, last, geometry))
                 );
             }
+            let (_, geometry, first, last) = closed
+                .segment_iter()
+                .find(|(id, _, _, _)| !before.segment_domain.ids().contains(id))
+                .expect("one closing segment");
+            assert!(matches!(geometry, PathSeg::Line(_)));
+            assert!([start, end] == [first, last] || [end, start] == [first, last]);
             assert_eq!(
                 closed
                     .build_stroke_path_iter()
                     .filter(|(_, closed)| !closed)
-                    .count(),
-                1
+                    .count()
+                    + 1,
+                before
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| !closed)
+                    .count()
             );
             assert_eq!(
                 closed
                     .build_stroke_path_iter()
                     .filter(|(_, closed)| *closed)
                     .count(),
-                2
+                before
+                    .build_stroke_path_iter()
+                    .filter(|(_, closed)| *closed)
+                    .count()
+                    + 1
             );
             closed
         } else if let NativePathTopologyTest::DissolveSegment { mode } = edit {

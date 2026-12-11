@@ -14104,11 +14104,12 @@ impl InspectedGddV1 {
                 let end = anchors.last()?.id;
                 (start != end).then_some([start, end])
             });
-        let endpoints = match points {
-            [
-                ManipulatorPointId::Anchor(first),
-                ManipulatorPointId::Anchor(second),
-            ] if first != second => {
+        let anchors = points
+            .iter()
+            .filter_map(|point| point.as_anchor())
+            .collect::<Vec<_>>();
+        let endpoints = match anchors.as_slice() {
+            [first, second] if first != second => {
                 open_ends.find(|ends| ends.contains(first) && ends.contains(second))
             }
             [] | [_] => {
