@@ -1,15 +1,20 @@
+use sim_runtime::PluginAuthorizationVerifier;
 use std::env;
 
 const DEFAULT_WORKER_MEMORY_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 fn main() -> anyhow::Result<()> {
-    let memory_limit_bytes = parse_memory_limit()?;
+    let (memory_limit_bytes, authorization_verifier) = parse_arguments()?;
     sim_test_support::install_worker_recovery_pause()?;
-    smol::block_on(sim_worker::run_worker_process(memory_limit_bytes))
+    smol::block_on(sim_worker::run_worker_process_with_authorization_verifier(
+        memory_limit_bytes,
+        authorization_verifier,
+    ))
 }
 
-fn parse_memory_limit() -> anyhow::Result<u64> {
+fn parse_arguments() -> anyhow::Result<(u64, Option<PluginAuthorizationVerifier>)> {
     let mut memory_limit_bytes = DEFAULT_WORKER_MEMORY_LIMIT_BYTES;
+    let mut authorization_verifier = None;
     let mut backend_seen = false;
     let mut arguments = env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
@@ -23,6 +28,20 @@ fn parse_memory_limit() -> anyhow::Result<u64> {
                 ));
             }
             backend_seen = true;
+            continue;
+        }
+        if argument == "--plugin-authorization-verification-key" {
+            anyhow::ensure!(
+                authorization_verifier.is_none(),
+                "duplicate authorization verifier"
+            );
+            let value = arguments.next().ok_or_else(|| {
+                anyhow::anyhow!("--plugin-authorization-verification-key requires a value")
+            })?;
+            let value = value
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("the authorization verifier must be UTF-8"))?;
+            authorization_verifier = Some(PluginAuthorizationVerifier::from_token(value)?);
             continue;
         }
         if argument != "--memory-limit-bytes" {
@@ -43,5 +62,5 @@ fn parse_memory_limit() -> anyhow::Result<u64> {
             "native image fixture requires an explicit CPU backend selection"
         ));
     }
-    Ok(memory_limit_bytes)
+    Ok((memory_limit_bytes, authorization_verifier))
 }
