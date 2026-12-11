@@ -14696,7 +14696,7 @@ impl InspectedGddV1 {
         let visible = |position: DVec2, anchor: DVec2| {
             position.is_finite()
                 && anchor.is_finite()
-                && position.distance_squared(anchor) > HIDE_HANDLE_DISTANCE.powi(2)
+                && position.distance_squared(anchor) >= HIDE_HANDLE_DISTANCE.powi(2)
         };
         for (id, segment, first, last) in vector.segment_iter() {
             let endpoint = if let Some(frontier) = &frontier {
@@ -39410,6 +39410,189 @@ mod tests {
                     .expect("archive after Canvas evaluation"),
                 original_files
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_path_023_1_draws_a_handle_at_the_source_visibility_threshold() {
+        use graphite_editor::consts::HIDE_HANDLE_DISTANCE;
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::vector_types::kurbo::BezPath;
+
+        struct PathLayerMetadata;
+
+        impl NodeMetadataSource for PathLayerMetadata {
+            fn is_layer(&self, path: &[NodeId], id: NodeId) -> bool {
+                path.is_empty() && matches!(id, NodeId(1 | 2))
+            }
+
+            fn reference(&self, path: &[NodeId]) -> Option<&str> {
+                match path {
+                    [NodeId(1)] => Some("Artboard"),
+                    [NodeId(2)] => Some("Merge"),
+                    [NodeId(4)] => Some("Path"),
+                    _ => None,
+                }
+            }
+        }
+
+        futures::executor::block_on(async {
+            let mut outline = BezPath::new();
+            let distances = [
+                HIDE_HANDLE_DISTANCE - 0.5,
+                HIDE_HANDLE_DISTANCE,
+                HIDE_HANDLE_DISTANCE + 0.5,
+            ];
+            for (index, distance) in distances.into_iter().enumerate() {
+                let y = 15. + 27. * index as f64;
+                outline.move_to((20., y));
+                outline.curve_to((20. + distance, y), (62., y + 6.), (82., y));
+            }
+            let vector = Vector::from_bezpath(outline);
+            let connected = |id| Some(NodeInput::node(NodeId(id), 0));
+            let tagged = |value| Some(NodeInput::value(value, false));
+            let artboard = artboard_node_definition()
+                .expect("pinned Artboard")
+                .node_template_input_override([
+                    None,
+                    connected(2),
+                    tagged(TaggedValue::DVec2(DVec2::ZERO)),
+                    tagged(TaggedValue::DVec2(DVec2::splat(100.))),
+                ])
+                .into_parts()
+                .0;
+            let layer = merge_node_definition()
+                .expect("pinned Merge")
+                .node_template_input_override([None, connected(3)])
+                .into_parts()
+                .0;
+            let stroke = resolve_proto_node_type(stroke::IDENTIFIER)
+                .expect("pinned Stroke")
+                .node_template_input_override([
+                    connected(4),
+                    tagged(TaggedValue::Color(Color::BLUE)),
+                    tagged(TaggedValue::Number(5.)),
+                ])
+                .into_parts()
+                .0;
+            let path = path_node_definition()
+                .expect("pinned Path")
+                .node_template_input_override([
+                    None,
+                    tagged(TaggedValue::VectorModification(Box::new(
+                        VectorModification::create_from_vector(&vector),
+                    ))),
+                ])
+                .into_parts()
+                .0;
+            let network = NodeNetwork {
+                nodes: [
+                    (NodeId(1), artboard),
+                    (NodeId(2), layer),
+                    (NodeId(3), stroke),
+                    (NodeId(4), path),
+                ]
+                .into_iter()
+                .collect(),
+                exports: vec![NodeInput::node(NodeId(1), 0)],
+                ..Default::default()
+            };
+            let mut document = document();
+            let resources = HashMapResourceStorage::new();
+            document
+                .commit_from_runtime(
+                    &network,
+                    &PathLayerMetadata,
+                    &ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save Path overlay fixture");
+            let bytes: Arc<[u8]> = document
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("export Path overlay fixture")
+                .into();
+            let archive = open_gdd_zip(&bytes, budget())
+                .await
+                .expect("saved Path archive");
+            let files = archive.folder_files().expect("original saved files");
+            let render = archive
+                .render_document_canvas_svg(
+                    UVec2::splat(256),
+                    1.,
+                    Some(PTZ::default()),
+                    path_monitor_viewport_budget(),
+                )
+                .await
+                .expect("render saved overlays fixture");
+            let canvas = render.snapping_document.expect("source Path Monitor");
+            let interface = &canvas.network_interface;
+            let layer = LayerNodeIdentifier::new(NodeId(2), interface);
+            let transform = canvas
+                .metadata()
+                .transform_to_viewport_if_feeds(layer, interface);
+            let geometry = interface
+                .compute_modified_vector(layer)
+                .expect("saved cubics");
+            let selection = archive
+                .canvas_artwork_hit_for_layer(&canvas, layer)
+                .expect("editable Path artwork");
+            assert_eq!(geometry.segment_domain.ids().len(), distances.len());
+            assert!(
+                archive
+                    .canvas_path_handle_markers_for_mode(
+                        &canvas,
+                        &selection,
+                        PathOverlayMode::SelectedPointHandles,
+                        &[],
+                    )
+                    .expect("Connected Handles overlay")
+                    .is_empty()
+            );
+
+            for ((segment, _, anchor, _), distance) in geometry.segment_iter().zip(distances) {
+                let point = ManipulatorPointId::PrimaryHandle(segment);
+                let anchor = ManipulatorPointId::Anchor(anchor);
+                let viewport_anchor =
+                    transform.transform_point2(anchor.get_position(&geometry).expect("anchor"));
+                let position = transform
+                    .transform_point2(point.get_position(&geometry).expect("actual handle"));
+                assert_eq!(position.distance(viewport_anchor), distance);
+                for mode in [
+                    PathOverlayMode::AllHandles,
+                    PathOverlayMode::SelectedPointHandles,
+                    PathOverlayMode::FrontierHandles,
+                ] {
+                    let markers = archive
+                        .canvas_path_handle_markers_for_mode(&canvas, &selection, mode, &[anchor])
+                        .expect("Path handle overlay");
+                    assert_eq!(
+                        markers
+                            .iter()
+                            .any(|marker| marker.point == point && marker.position == position),
+                        distance >= HIDE_HANDLE_DISTANCE,
+                        "drawing boundary in {mode:?} at {} viewport pixels",
+                        distance,
+                    );
+                    let hit = archive.pick_canvas_path_handle_for_mode(
+                        &canvas,
+                        &selection,
+                        position,
+                        mode,
+                        &[anchor],
+                    );
+                    assert_eq!(
+                        hit.as_ref().map(GddCanvasPathHandle::point),
+                        (distance > HIDE_HANDLE_DISTANCE).then_some(point)
+                    );
+                }
+            }
+            assert_eq!(archive.folder_files().expect("unchanged archive"), files);
         });
     }
 
