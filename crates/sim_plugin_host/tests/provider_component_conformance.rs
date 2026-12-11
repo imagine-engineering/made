@@ -398,6 +398,64 @@ enum InputFault {
 const CLAUDE_NATIVE_IMAGE_PIXELS: [f32; 4] = [0.0, 0.5, 1.0, 0.25];
 
 #[test]
+fn compiled_claude_rejects_invalid_inputs_before_request_or_upload() -> Result<(), Box<dyn Error>> {
+    let (path, fixture) = discover_fixtures()?
+        .into_iter()
+        .find(|(_, fixture)| fixture.namespace == "zed.sim.provider.anthropic")
+        .ok_or("compiled Anthropic fixture is missing")?;
+    let component = read_component(&resolve_fixture_path(&path, &fixture.component)?)?;
+    let (host, manifest, authorization) = configured_host(&component, &fixture)?;
+    let compiled = host.compile_provider_component_v2(&component, &manifest, &authorization)?;
+    let image_invocation = fixture
+        .invocations
+        .iter()
+        .find(|invocation| {
+            invocation
+                .inputs
+                .iter()
+                .any(|input| !input.media.is_empty())
+        })
+        .ok_or("Claude image invocation is missing")?;
+
+    for (port, invalid_value) in [
+        ("prompt", " \t\r\n"),
+        ("prompt", "\u{1c}\u{1f}"),
+        ("reasoning_effort", "max"),
+    ] {
+        let mut invocation = image_invocation.clone();
+        let input = invocation
+            .inputs
+            .iter_mut()
+            .find(|input| input.port_id == port)
+            .ok_or("Claude input is missing")?;
+        input.values = vec![ValueFixture::String {
+            value: invalid_value.to_owned(),
+        }];
+        invocation.script.clear();
+        let result = invoke_guest(
+            &host,
+            &compiled,
+            &manifest,
+            &authorization,
+            &fixture,
+            &invocation,
+            ResponseMode::Scripted,
+            None,
+        );
+        match result {
+            Err(PluginError::ProviderStreaming(
+                WorkerProviderStreamError::InvalidRequestAuthority,
+            )) => {}
+            Err(error) => {
+                return Err(format!("{port} triggered an unexpected error: {error}").into());
+            }
+            Ok(_) => return Err(format!("{port} was accepted before transport").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_claude_image_reaches_the_compiled_component_upload() -> Result<(), Box<dyn Error>> {
     use sim_nodes::{
         NativeNodeComputeSession, NativeNodeContext, NativeNodeServiceIdentity, NativeNodeServices,

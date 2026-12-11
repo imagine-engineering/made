@@ -80,6 +80,15 @@ impl provider_node::Guest for AnthropicComponent {
         } else {
             None
         };
+        let request = validated_request_fields(
+            &prompt,
+            &model,
+            seed,
+            temperature,
+            max_tokens,
+            &reasoning_effort,
+            system_prompt.as_deref(),
+        )?;
         let image_state = invocation_input_host::get_input_state("images")
             .map_err(|_| types::StreamError::InvalidRequestAuthority)?;
         if image_state.length > 20 {
@@ -165,16 +174,7 @@ impl provider_node::Guest for AnthropicComponent {
                 })?;
             image_urls.push(completion.download_url);
         }
-        let body = request_body(
-            &prompt,
-            &model,
-            seed,
-            temperature,
-            max_tokens,
-            &reasoning_effort,
-            system_prompt.as_deref(),
-            &image_urls,
-        )?;
+        let body = request_body(request, &prompt, &image_urls)?;
         write_chunks(handle, &body, false)?;
         let maximum_microunits =
             maximum_cost_microunits(&model, max_tokens, body.len(), total_image_pixels)?;
@@ -605,11 +605,7 @@ fn header(name: &str, value: &str) -> types::Header {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The request builder mirrors the source node's explicit input ports"
-)]
-fn request_body(
+fn validated_request_fields(
     prompt: &str,
     model_label: &str,
     seed: i64,
@@ -617,13 +613,16 @@ fn request_body(
     max_tokens: i64,
     reasoning_effort: &str,
     system_prompt: Option<&str>,
-    image_urls: &[String],
-) -> Result<Vec<u8>, types::StreamError> {
-    if prompt.trim().is_empty()
+) -> Result<serde_json::Map<String, serde_json::Value>, types::StreamError> {
+    // Python str.strip also removes U+001C through U+001F.
+    let trimmed = prompt.trim_matches(|character: char| {
+        character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
+    });
+    if trimmed.is_empty()
         || !(0..=2_147_483_647).contains(&seed)
         || !(0.0..=1.0).contains(&temperature)
         || !(4_096..=64_000).contains(&max_tokens)
-        || image_urls.len() > 20
+        || !matches!(reasoning_effort, "off" | "low" | "medium" | "high")
     {
         return Err(types::StreamError::InvalidRequestAuthority);
     }
@@ -636,23 +635,23 @@ fn request_body(
         _ => return Err(types::StreamError::InvalidRequestAuthority),
     };
     let thinking = reasoning_effort != "off" && model_label != "Haiku 4.5";
-    let mut content = image_urls
-        .iter()
-        .map(|url| serde_json::json!({"type":"image","source":{"type":"url","url":url}}))
-        .collect::<Vec<_>>();
-    content.push(serde_json::json!({"type":"text","text":prompt}));
-    let mut request = serde_json::json!({
-        "model": model,
-        "messages": [{"role":"user","content":content}],
-        "max_tokens": max_tokens,
-    });
+    let mut request = serde_json::Map::from_iter([
+        ("model".to_owned(), serde_json::json!(model)),
+        ("max_tokens".to_owned(), serde_json::json!(max_tokens)),
+    ]);
     if let Some(system_prompt) = system_prompt.filter(|value| !value.is_empty()) {
-        request["system"] = serde_json::Value::String(system_prompt.to_owned());
+        request.insert("system".to_owned(), serde_json::json!(system_prompt));
     }
     if thinking {
         if matches!(model_label, "Opus 4.7" | "Opus 4.6" | "Sonnet 4.6") {
-            request["thinking"] = serde_json::json!({"type":"adaptive"});
-            request["output_config"] = serde_json::json!({"effort":reasoning_effort});
+            request.insert(
+                "thinking".to_owned(),
+                serde_json::json!({"type":"adaptive"}),
+            );
+            request.insert(
+                "output_config".to_owned(),
+                serde_json::json!({"effort":reasoning_effort}),
+            );
         } else {
             let requested = match reasoning_effort {
                 "low" => 2_048,
@@ -660,14 +659,34 @@ fn request_body(
                 "high" => 16_384,
                 _ => return Err(types::StreamError::InvalidRequestAuthority),
             };
-            request["thinking"] = serde_json::json!({
-                "type":"enabled",
-                "budget_tokens": requested.min((max_tokens - 1_024).max(1_024)),
-            });
+            request.insert(
+                "thinking".to_owned(),
+                serde_json::json!({
+                    "type":"enabled",
+                    "budget_tokens": requested.min((max_tokens - 1_024).max(1_024)),
+                }),
+            );
         }
     } else if model_label != "Opus 4.7" {
-        request["temperature"] = serde_json::json!(temperature);
+        request.insert("temperature".to_owned(), serde_json::json!(temperature));
     }
+    Ok(request)
+}
+
+fn request_body(
+    mut request: serde_json::Map<String, serde_json::Value>,
+    prompt: &str,
+    image_urls: &[String],
+) -> Result<Vec<u8>, types::StreamError> {
+    let mut content = image_urls
+        .iter()
+        .map(|url| serde_json::json!({"type":"image","source":{"type":"url","url":url}}))
+        .collect::<Vec<_>>();
+    content.push(serde_json::json!({"type":"text","text":prompt}));
+    request.insert(
+        "messages".to_owned(),
+        serde_json::json!([{"role":"user","content":content}]),
+    );
     let body =
         serde_json::to_vec(&request).map_err(|_| types::StreamError::InvalidRequestAuthority)?;
     if body.len() > 1_048_576 {
