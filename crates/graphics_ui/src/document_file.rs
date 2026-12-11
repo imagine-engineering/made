@@ -42171,7 +42171,7 @@ pub(crate) mod tests {
     enum SavedVectorFixturePath {
         SingleCurve,
         Full,
-        FullWithThirdCurve { collinear: bool },
+        FullWithThirdCurve { collinear: bool, short_handle: bool },
         FullFilled,
         CollapsedJoinHandle,
         MixedCorner,
@@ -42238,8 +42238,19 @@ pub(crate) mod tests {
             } else {
                 (86., 45.)
             };
-            curve.curve_to(control, (102., 15.), (118., 30.));
-            if let SavedVectorFixturePath::FullWithThirdCurve { collinear } = path {
+            let second_control = if matches!(
+                path,
+                SavedVectorFixturePath::FullWithThirdCurve {
+                    short_handle: true,
+                    ..
+                }
+            ) {
+                (106., 19.)
+            } else {
+                (102., 15.)
+            };
+            curve.curve_to(control, second_control, (118., 30.));
+            if let SavedVectorFixturePath::FullWithThirdCurve { collinear, .. } = path {
                 let first_control = if collinear { (126., 37.5) } else { (125., 41.) };
                 curve.curve_to(first_control, (140., 4.), (114., 8.));
             }
@@ -42254,7 +42265,10 @@ pub(crate) mod tests {
         let mut curve = Vector::from_bezpath(curve);
         if matches!(
             path,
-            SavedVectorFixturePath::FullWithThirdCurve { collinear: true }
+            SavedVectorFixturePath::FullWithThirdCurve {
+                collinear: true,
+                ..
+            }
         ) {
             use graphite_std::vector::misc::ManipulatorPointId;
 
@@ -44800,6 +44814,18 @@ pub(crate) mod tests {
             NativePathTopologyTest::HandleConstraint(NativePathHandleConstraintTest::Equidistant {
                 release_alt: true,
             }),
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_008_2_workspace_locks_a_near_anchor_handle_with_a_segment_selected(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(
+            cx,
+            NativePathTopologyTest::HandleConstraint(NativePathHandleConstraintTest::AngleLock),
         )
         .await;
     }
@@ -50977,6 +51003,7 @@ pub(crate) mod tests {
     enum NativePathHandleConstraintTest {
         Toggle { with_segment: bool },
         Equidistant { release_alt: bool },
+        AngleLock,
     }
 
     enum NativePathTopologyTest {
@@ -51074,6 +51101,7 @@ pub(crate) mod tests {
                         constraint,
                         NativePathHandleConstraintTest::Equidistant { .. }
                     ),
+                    short_handle: matches!(constraint, NativePathHandleConstraintTest::AngleLock),
                 },
             )
             .await
@@ -54029,7 +54057,8 @@ pub(crate) mod tests {
 
             let with_segment = match constraint {
                 NativePathHandleConstraintTest::Toggle { with_segment } => with_segment,
-                NativePathHandleConstraintTest::Equidistant { .. } => true,
+                NativePathHandleConstraintTest::Equidistant { .. }
+                | NativePathHandleConstraintTest::AngleLock => true,
             };
             let (second_segment, _, [_, independent_anchor]) = segment_at(window, 1);
             let owner = if with_segment {
@@ -54215,8 +54244,10 @@ pub(crate) mod tests {
                     } else {
                         assert_eq!(saved.point_domain, before.point_domain);
                     }
-                    assert!(saved.colinear(moving));
-                    assert!(saved.colinear(opposite));
+                    let collinear =
+                        !matches!(constraint, NativePathHandleConstraintTest::AngleLock);
+                    assert_eq!(saved.colinear(moving), collinear);
+                    assert_eq!(saved.colinear(opposite), collinear);
                 };
             if let NativePathHandleConstraintTest::Equidistant { release_alt } = constraint {
                 let alt = gpui::Modifiers {
@@ -54292,6 +54323,78 @@ pub(crate) mod tests {
                 );
                 window.simulate_keystrokes("escape");
                 window.simulate_mouse_up(end, gpui::MouseButton::Left, alt);
+                window.simulate_modifiers_change(gpui::Modifiers::default());
+                window.run_until_parked();
+                paint(window);
+                assert_eq!(saved_vector(window), saved);
+                assert_selection(window);
+                saved
+            } else if matches!(constraint, NativePathHandleConstraintTest::AngleLock) {
+                let control = gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                };
+                let initial_opposite = marker(window, opposite).position;
+                let start = press_handle(window);
+                window.simulate_modifiers_change(control);
+                let lock_delta = DVec2::new(16., -9.);
+                window.simulate_mouse_move(
+                    in_window(start + lock_delta),
+                    gpui::MouseButton::Left,
+                    control,
+                );
+                window.run_until_parked();
+                paint(window);
+                assert_selection(window);
+                let [(locked, anchor), _] = preview_pair(window);
+                assert!(!locked.abs_diff_eq(start, 1e-3));
+                let lock_direction = (locked - anchor).normalize();
+                let held = in_window(start + lock_delta + DVec2::new(7., -3.));
+                window.simulate_mouse_move(held, gpui::MouseButton::Left, control);
+                window.run_until_parked();
+                paint(window);
+                assert_selection(window);
+                let [
+                    (held_position, held_anchor),
+                    (held_opposite, opposite_anchor),
+                ] = preview_pair(window);
+                assert_eq!(held_anchor, anchor);
+                assert_eq!(held_anchor, opposite_anchor);
+                let held_direction = (held_position - held_anchor).normalize();
+                assert!(held_direction.perp_dot(lock_direction).abs() < 1e-8);
+                assert!(!held_opposite.abs_diff_eq(initial_opposite, 1e-3));
+
+                window.simulate_modifiers_change(gpui::Modifiers::default());
+                window.run_until_parked();
+                paint(window);
+                assert_selection(window);
+                let [(released, _), (released_opposite, _)] = preview_pair(window);
+                assert!(released_opposite.abs_diff_eq(held_opposite, 1e-8));
+                item.read_with(window, |item, cx| {
+                    assert!(Arc::ptr_eq(&item.model.read(cx).revision, &baseline.0));
+                    assert!(!item.is_dirty(cx));
+                });
+                window.simulate_mouse_up(held, gpui::MouseButton::Left, Default::default());
+                window.run_until_parked();
+                paint(window);
+                assert!(marker(window, moving).position.abs_diff_eq(released, 1e-8));
+                assert!(
+                    marker(window, opposite)
+                        .position
+                        .abs_diff_eq(released_opposite, 1e-8)
+                );
+                let saved = saved_vector(window);
+                assert_saved_geometry(window, &saved, released - start);
+
+                let start = press_handle(window);
+                window.simulate_modifiers_change(control);
+                let end = in_window(start + lock_delta);
+                window.simulate_mouse_move(end, gpui::MouseButton::Left, control);
+                window.run_until_parked();
+                paint(window);
+                assert!(!preview_pair(window)[0].0.abs_diff_eq(start, 1e-3));
+                window.simulate_keystrokes("escape");
+                window.simulate_mouse_up(end, gpui::MouseButton::Left, control);
                 window.simulate_modifiers_change(gpui::Modifiers::default());
                 window.run_until_parked();
                 paint(window);
