@@ -796,7 +796,7 @@ fn port(
         cardinality,
         presence,
         hidden: false,
-        lazy: cardinality == plugin::PortCardinality::List,
+        lazy: false,
         default: None,
         serialization: if type_id == "sim:image@1" {
             plugin::PortSerialization::Handle

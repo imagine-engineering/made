@@ -41,6 +41,29 @@ network access disabled after installing the dependencies. A match verifies
 the checked-in source fixture. Guest deployment, native media, and application
 checks have separate acceptance criteria.
 
+## Anthropic private worker recovery
+
+Build the two test workers with
+`cargo build --locked -p sim_test_support --bin sim_plugin_worker_fixture --bin sim_test_worker_fixture`.
+Set `SIM_PROVIDER_PROCESS_WORKER` and `SIM_PROVIDER_CONTROLLER_WORKER` to their
+absolute paths, respectively, and `SIM_PROVIDER_PROCESS_SCRATCH` to a new
+directory path in an isolated profile. Run the test with network access denied.
+
+```sh
+cargo test --locked -p sim_plugin_host --features test-support \
+  --test provider_component_conformance \
+  anthropic_private_worker::compiled_anthropic_guest_recovers_after_private_worker_exit \
+  -- --exact --ignored
+```
+
+The text-only fixture holds the canonical request body during a worker exit.
+It checks that the interrupted attempt produces no result and that a fresh
+attempt completes with the fixture's exact typed text. The test uses scripted
+responses and fixture trust. Image execution and release qualification have
+separate acceptance criteria.
+
+## Sampler and native boundary validation
+
 The sampler all-target suite checks the native compute closure against two
 live patch conformance receipts. Run these commands from the same checkout
 with the pinned ComfyUI sources:

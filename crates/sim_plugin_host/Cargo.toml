@@ -29,6 +29,7 @@ wasmtime.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+clock.workspace = true
 sim_media.workspace = true
 sim_model.workspace = true
 sim_plugin_sdk = { workspace = true, features = ["signing-tooling"] }

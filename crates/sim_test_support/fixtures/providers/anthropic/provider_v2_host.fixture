@@ -24,7 +24,7 @@
       { "id": "max_tokens", "source_type": "Int", "direction": "input", "presence": "required", "cardinality": "singular" },
       { "id": "reasoning_effort", "source_type": "STRING", "direction": "input", "presence": "optional", "cardinality": "singular" },
       { "id": "system_prompt", "source_type": "String", "direction": "input", "presence": "optional", "cardinality": "singular" },
-      { "id": "images", "source_type": "Image", "direction": "input", "presence": "optional", "cardinality": "list" },
+      { "id": "images", "source_type": "Image", "direction": "input", "presence": "optional", "cardinality": "list", "lazy": false },
       { "id": "output_0", "source_type": "String", "direction": "output", "presence": "required", "cardinality": "singular" }
     ]
   }],

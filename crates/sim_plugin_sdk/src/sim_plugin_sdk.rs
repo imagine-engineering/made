@@ -1227,6 +1227,7 @@ pub struct ProviderStreamValidatorV2 {
     response_started: bool,
     response_status: Option<u16>,
     terminal: bool,
+    final_progress_pending: bool,
     uploads: u32,
     upload_bytes: u64,
     upload_handles: BTreeSet<ProviderStreamHandleV2>,
@@ -1269,6 +1270,7 @@ impl ProviderStreamValidatorV2 {
             response_started: false,
             response_status: None,
             terminal: false,
+            final_progress_pending: false,
             uploads: 0,
             upload_bytes: 0,
             upload_handles: BTreeSet::new(),
@@ -1466,7 +1468,13 @@ impl ProviderStreamValidatorV2 {
         &mut self,
         progress: &ProviderProgressV2,
     ) -> Result<(), ProviderStreamingContractError> {
-        self.require_active_handle(progress.handle)?;
+        // The guest may report completion after it validates the terminal response body.
+        if self.final_progress_pending && progress.completed == progress.total {
+            progress.handle.validate()?;
+            require_matching_stream_handle(progress.handle, self.handle)?;
+        } else {
+            self.require_active_handle(progress.handle)?;
+        }
         if progress.sequence != self.next_progress_sequence
             || progress.total == 0
             || progress.total > self.contract.maximum_progress_total
@@ -1488,6 +1496,7 @@ impl ProviderStreamValidatorV2 {
         self.next_progress_sequence = next_sequence;
         self.progress_completed = progress.completed;
         self.progress_total = Some(progress.total);
+        self.final_progress_pending = false;
         Ok(())
     }
 
@@ -1536,6 +1545,8 @@ impl ProviderStreamValidatorV2 {
             ProviderResponseFrameEventV2::Terminal(terminal) => {
                 self.validate_terminal(terminal)?;
                 self.terminal = true;
+                self.final_progress_pending =
+                    matches!(terminal, ProviderStreamTerminalV2::Completed { .. });
                 self.revoked.store(true, Ordering::Release);
             }
         }
@@ -1584,6 +1595,7 @@ impl ProviderStreamValidatorV2 {
 
     pub fn revoke(&mut self) {
         self.terminal = true;
+        self.final_progress_pending = false;
         self.revoked.store(true, Ordering::Release);
     }
 
@@ -5531,6 +5543,42 @@ mod tests {
         validator.accept_wait(&terminal_wait, completed_frame)?;
         assert!(validator.is_terminal());
         assert_eq!(validator.response_bytes(), 11);
+        let completed = ProviderProgressV2 {
+            handle,
+            sequence: 2,
+            completed: 100,
+            total: 100,
+            message: Some("Completed".to_owned()),
+        };
+        assert_eq!(
+            validator.accept_progress(&ProviderProgressV2 {
+                handle: ProviderStreamHandleV2 { slot: 99, ..handle },
+                ..completed.clone()
+            }),
+            Err(ProviderStreamingContractError::ForeignHandle)
+        );
+        assert_eq!(
+            validator.accept_progress(&ProviderProgressV2 {
+                completed: 90,
+                ..completed.clone()
+            }),
+            Err(ProviderStreamingContractError::RevokedHandle)
+        );
+        assert_eq!(
+            validator.accept_progress(&ProviderProgressV2 {
+                sequence: 3,
+                ..completed.clone()
+            }),
+            Err(ProviderStreamingContractError::InvalidProgress)
+        );
+        validator.accept_progress(&completed)?;
+        assert_eq!(
+            validator.accept_progress(&ProviderProgressV2 {
+                sequence: 3,
+                ..completed
+            }),
+            Err(ProviderStreamingContractError::RevokedHandle)
+        );
         assert_eq!(
             upload.write_chunk(&ProviderRequestChunkV2 {
                 handle: upload_handle,

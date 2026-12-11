@@ -42,6 +42,10 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "test-support")]
+#[path = "support/anthropic_private_worker.rs"]
+mod anthropic_private_worker;
+
 const KEY_ID: &str = "task434.publisher";
 const KEY: &[u8; 32] = b"task434-provider-fixture-key-01x";
 
@@ -117,6 +121,8 @@ struct PortFixture {
     direction: String,
     presence: String,
     cardinality: String,
+    #[serde(default)]
+    lazy: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2012,7 +2018,9 @@ fn port(registry: &TypeRegistry, fixture: &PortFixture) -> Result<PluginPort, Bo
             _ => return Err("invalid fixture port presence".into()),
         },
         hidden: fixture.presence == "hidden",
-        lazy: fixture.cardinality == "list" && fixture.direction == "input",
+        lazy: fixture
+            .lazy
+            .unwrap_or(fixture.cardinality == "list" && fixture.direction == "input"),
         default: None,
         serialization: match family {
             ValueFamily::Scalar => PortSerialization::Inline,
@@ -2439,15 +2447,22 @@ fn signing_key() -> Result<PluginSigningKey, sim_plugin_sdk::PluginContractError
 }
 
 fn permission_policy(manifest: &PluginManifest) -> Result<PermissionPolicy, Box<dyn Error>> {
+    permission_policy_for_profile(manifest, "task434-profile")
+}
+
+fn permission_policy_for_profile(
+    manifest: &PluginManifest,
+    profile: &str,
+) -> Result<PermissionPolicy, Box<dyn Error>> {
     let capabilities = manifest
         .capabilities
         .iter()
         .map(Capability::from_plugin_request)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(PermissionPolicy::new(
-        "task434-profile",
+        profile,
         [PermissionGrant::new(
-            "task434-profile",
+            profile,
             manifest.identifier.clone(),
             CapabilitySet::new(capabilities),
             "task434-fixture",
