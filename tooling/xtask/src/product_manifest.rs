@@ -541,17 +541,17 @@ mod tests {
     #[test]
     fn macos_package_minimum_is_product_owned() -> Result<()> {
         let manifest = ProductManifest::load()?;
+        for id in ["rust", "jvm"] {
+            assert_eq!(
+                manifest
+                    .product(id)?
+                    .macos_minimum_system_version
+                    .as_deref(),
+                Some("13.3"),
+                "{id}"
+            );
+        }
         let mut product = manifest.product("rust")?.clone();
-        assert_eq!(
-            product.macos_minimum_system_version.as_deref(),
-            Some("13.3")
-        );
-        assert!(
-            manifest
-                .product("jvm")?
-                .macos_minimum_system_version
-                .is_none()
-        );
         for version in [
             "",
             "13",
