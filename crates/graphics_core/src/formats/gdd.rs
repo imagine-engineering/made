@@ -1949,6 +1949,7 @@ pub struct GddCanvasPathSegmentSelection {
     pub segments: BTreeSet<SegmentId>,
 }
 
+#[derive(Clone, Copy)]
 pub enum GddCanvasPathSegmentMode {
     Point,
     Segment { points_enabled: bool },
@@ -5077,6 +5078,25 @@ enum CanvasPathInsertionSource<'a> {
         points: &'a [ManipulatorPointId],
         segments: &'a [SegmentId],
     },
+}
+
+pub enum GddCanvasPathPaste {
+    InLayer(GddCanvasPathInsertion),
+    NewLayers(GddCanvasPathLayerPaste),
+}
+
+pub struct GddCanvasPathLayerPaste {
+    snapshot: Arc<()>,
+    commands: VecDeque<Message>,
+    layers: BTreeMap<LayerNodeIdentifier, (Vector, DAffine2)>,
+    existing: Option<GddCanvasPathEdit>,
+    selected: (Vec<ManipulatorPointId>, Vec<SegmentId>),
+}
+
+pub struct GddPastedCanvasPathSelection {
+    pub layer_path: Vec<StorageNodeId>,
+    pub points: Vec<ManipulatorPointId>,
+    pub segments: Vec<SegmentId>,
 }
 
 pub struct GddCanvasPathInsertion {
@@ -12957,7 +12977,7 @@ impl InspectedGddV1 {
         selected_segments: &[SegmentId],
         mode: GddCanvasPathSegmentMode,
         budget: GddArchiveBudget,
-    ) -> Result<Option<GddCanvasPathInsertion>, GddArchiveError> {
+    ) -> Result<Option<GddCanvasPathPaste>, GddArchiveError> {
         let Some(encoded) = clipboard.strip_prefix("graphite: ") else {
             return Ok(None);
         };
@@ -12969,16 +12989,195 @@ impl InspectedGddV1 {
         else {
             return Ok(None);
         };
-        self.prepare_canvas_path_insertion(
-            document,
-            selection,
-            CanvasPathInsertionSource::Clipboard {
-                paths,
-                selected_segments,
+        let invalid = || GddArchiveError::UnsupportedCanvasPathPaste;
+        let (layer, _) = self
+            .canvas_path_layer(document, selection)
+            .ok_or_else(invalid)?;
+        let mut seen = BTreeSet::new();
+        if paths.is_empty()
+            || paths.len() > budget.max_entries
+            || paths.iter().any(|(source, fragment, transform)| {
+                !seen.insert(*source) || !valid_path_clipboard_fragment(fragment, *transform)
+            })
+        {
+            return Err(invalid());
+        }
+        let (matching, foreign): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|(source, _, _)| *source == layer);
+        let existing = if matching.is_empty() {
+            None
+        } else {
+            Some(self.prepare_canvas_path_insertion(
+                document,
+                selection,
+                CanvasPathInsertionSource::Clipboard {
+                    paths: matching,
+                    selected_segments,
+                },
+                mode,
+            )?)
+        };
+        if foreign.is_empty() {
+            return Ok(existing.map(GddCanvasPathPaste::InLayer));
+        }
+        self.prepare_canvas_path_layer_paste(document, layer, foreign, existing, mode)
+            .map(GddCanvasPathPaste::NewLayers)
+            .map(Some)
+    }
+
+    fn prepare_canvas_path_layer_paste(
+        &self,
+        document: &DocumentMessageHandler,
+        layer: LayerNodeIdentifier,
+        paths: Vec<ClipboardVectorEntry>,
+        existing: Option<GddCanvasPathInsertion>,
+        mode: GddCanvasPathSegmentMode,
+    ) -> Result<GddCanvasPathLayerPaste, GddArchiveError> {
+        let invalid = GddArchiveError::UnsupportedCanvasPathPaste;
+        let mut detached = detached_canvas_document(document)?;
+        detached
+            .network_interface
+            .selected_nodes_mut(&[])
+            .ok_or(GddArchiveError::UnsupportedCanvasPathPaste)?
+            .set_selected_nodes(vec![layer.to_node()]);
+        let mut shape = ShapeState::default();
+        shape.set_selected_layers(vec![layer]);
+        let expected = paths
+            .iter()
+            .map(|(_, vector, transform)| (vector.clone(), *transform))
+            .collect::<Vec<_>>();
+        let mut tool = PathTool::default();
+        let input = InputPreprocessorMessageHandler::default();
+        let viewport = ViewportMessageHandler::default();
+        if let GddCanvasPathSegmentMode::Segment { points_enabled } = mode {
+            for options in [
+                PathOptionsUpdate::PointEditingMode {
+                    enabled: points_enabled,
+                },
+                PathOptionsUpdate::SegmentEditingMode { enabled: true },
+            ] {
+                dispatch_source_path_tool(
+                    &mut tool,
+                    &mut detached,
+                    &input,
+                    &mut shape,
+                    &viewport,
+                    PathToolMessage::UpdateOptions { options },
+                )?;
+            }
+        }
+        let mut commands = dispatch_source_path_tool(
+            &mut tool,
+            &mut detached,
+            &input,
+            &mut shape,
+            &viewport,
+            PathToolMessage::Paste { paths },
+        )?;
+        let Some(Message::Defer(DeferMessage::AfterGraphRun { messages })) = commands.pop_back()
+        else {
+            return Err(invalid);
+        };
+        let [Message::Portfolio(PortfolioMessage::CenterLayers { layers })] = messages.as_slice()
+        else {
+            return Err(invalid);
+        };
+        if layers.len() != expected.len()
+            || layers.iter().copied().collect::<BTreeSet<_>>().len() != layers.len()
+        {
+            return Err(invalid);
+        }
+        let selected_layer = *layers
+            .last()
+            .ok_or(GddArchiveError::UnsupportedCanvasPathPaste)?;
+        let selected = shape
+            .selected_shape_state
+            .get(&selected_layer)
+            .ok_or(GddArchiveError::UnsupportedCanvasPathPaste)?;
+        Ok(GddCanvasPathLayerPaste {
+            snapshot: self.snapshot.clone(),
+            commands,
+            layers: layers.iter().copied().zip(expected).collect(),
+            existing: existing.map(|insertion| insertion.edit),
+            selected: (
+                selected.selected_points().collect(),
+                selected.selected_segments().collect(),
+            ),
+        })
+    }
+
+    pub async fn paste_canvas_path_layers_in_copy(
+        &self,
+        paste: GddCanvasPathLayerPaste,
+        target: GddCanvasRenderTarget<'_>,
+        camera: PTZ,
+        budget: GddArchiveBudget,
+    ) -> Result<(Self, GddPastedCanvasPathSelection), GddArchiveError> {
+        if !Arc::ptr_eq(&self.snapshot, &paste.snapshot) {
+            return Err(GddArchiveError::StaleGraphNode);
+        }
+        let existing = if let Some(edit) = paste.existing {
+            let path = self
+                .graph_nodes()
+                .await?
+                .into_iter()
+                .find(|node| edit.matches_node(node))
+                .ok_or(GddArchiveError::StaleGraphNode)?;
+            self.check_node_edit_target(&path)?;
+            Some((edit, path))
+        } else {
+            None
+        };
+        let mut document = self.canvas_snapping_defaults();
+        document.network_interface = self.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let new_layers = paste.layers.keys().copied().collect::<Vec<_>>();
+        let (points, segments) = paste.selected;
+        let (copy, selection) = self
+            .finish_root_layer_edit_with_resources(
+                &mut document,
+                async |document, resources| {
+                    if let Some((edit, path)) = existing {
+                        edit.apply(&mut document.network_interface, &path)?;
+                    }
+                    apply_canvas_path_layer_paste(document, paste.commands, &paste.layers)?;
+                    Self::center_pasted_canvas_layers(
+                        document,
+                        &new_layers,
+                        resources,
+                        target,
+                        camera,
+                    )
+                    .await
+                },
+                Vec::new(),
+                budget,
+            )
+            .await?;
+        let [selected] = selection.as_slice() else {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        };
+        document.network_interface = copy.runtime_graph().await?.into_interface()?;
+        load_root_layer_structure(&mut document.network_interface)?;
+        let storage = StorageMetadataView::new(&document.network_interface);
+        let saved_layer = document
+            .metadata()
+            .all_layers()
+            .find(|layer| storage.storage_node_id(&[], layer.to_node()) == Some(*selected))
+            .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?;
+        let layer_path = copy
+            .canvas_artwork_hit_for_layer(&document, saved_layer)
+            .ok_or(GddArchiveError::IncompleteGraphNodeEdit)?
+            .layer_path;
+        Ok((
+            copy,
+            GddPastedCanvasPathSelection {
+                layer_path,
+                points,
+                segments,
             },
-            mode,
-        )
-        .map(Some)
+        ))
     }
 
     pub fn prepare_canvas_path_duplicate(
@@ -22948,6 +23147,230 @@ fn plan_document_layer_command_with_input(
             fonts: &Default::default(),
         },
     );
+}
+
+fn apply_canvas_path_layer_paste(
+    document: &mut DocumentMessageHandler,
+    commands: VecDeque<Message>,
+    expected: &BTreeMap<LayerNodeIdentifier, (Vector, DAffine2)>,
+) -> Result<(), GddArchiveError> {
+    use graphite_editor::messages::layout::{
+        LayoutMessage, utility_types::layout_widget::LayoutTarget,
+    };
+    use graphite_std::vector::style::Stroke;
+
+    let invalid = || GddArchiveError::UnsupportedCanvasPathPaste;
+    let path_template = path_node_definition()
+        .ok_or_else(invalid)?
+        .default_node_template();
+    let mut paths = BTreeMap::<LayerNodeIdentifier, NodeId>::new();
+    let mut sources = BTreeMap::<LayerNodeIdentifier, Vec<VectorModificationType>>::new();
+    let mut chained = BTreeSet::new();
+    let mut stroked = BTreeSet::new();
+    let mut filled = BTreeSet::new();
+    let mut transformed = BTreeSet::new();
+    for command in commands {
+        match command {
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                GraphOperationMessage::NewCustomLayer {
+                    id,
+                    nodes,
+                    parent,
+                    insert_index,
+                },
+            ))) => {
+                let layer = LayerNodeIdentifier::new_unchecked(id);
+                if insert_index != 0
+                    || !expected.contains_key(&layer)
+                    || paths.contains_key(&layer)
+                    || nodes != [(NodeId(0), path_template.clone())]
+                {
+                    return Err(invalid());
+                }
+                let path = NodeId::new();
+                if path == id || expected.keys().any(|layer| layer.to_node() == path) {
+                    return Err(GddArchiveError::GraphNodeIdentityCollision);
+                }
+                let interface = &mut document.network_interface;
+                if matches!(id, NodeId(0) | NodeId(u64::MAX))
+                    || interface.document_node(&id, &[]).is_some()
+                {
+                    return Err(GddArchiveError::GraphNodeIdentityCollision);
+                }
+                let parent = if parent == LayerNodeIdentifier::ROOT_PARENT {
+                    parent
+                        .children(interface.document_metadata())
+                        .next()
+                        .filter(|artboard| interface.is_artboard(&artboard.to_node(), &[]))
+                        .unwrap_or(parent)
+                } else {
+                    parent
+                };
+                let mut responses = VecDeque::new();
+                let created = ModifyInputsContext::new(interface, &mut responses).create_layer(id);
+                if created != layer {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                apply_document_layer_commands(
+                    document,
+                    VecDeque::from([NodeGraphMessage::AddNodes {
+                        nodes,
+                        new_ids: HashMap::from([(NodeId(0), path)]),
+                    }
+                    .into()]),
+                )?;
+                document.network_interface.set_input(
+                    &InputConnector::layer_secondary_input(id),
+                    NodeInput::node(path, 0),
+                    &[],
+                );
+                if document
+                    .network_interface
+                    .upstream_output_connector(&InputConnector::layer_secondary_input(id), &[])
+                    != Some(OutputConnector::node(path, 0))
+                {
+                    return Err(GddArchiveError::IncompleteGraphNodeEdit);
+                }
+                move_source_layer(&mut document.network_interface, layer, parent, insert_index)?;
+                paths.insert(layer, path);
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                operation @ GraphOperationMessage::SetUpstreamToChain { layer },
+            ))) if paths.contains_key(&layer) && chained.insert(layer) => {
+                apply_document_layer_commands(document, VecDeque::from([operation.into()]))?;
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                GraphOperationMessage::StrokeSet {
+                    layer,
+                    color: Some(color),
+                    stroke,
+                },
+            ))) if paths.contains_key(&layer)
+                && stroked.insert(layer)
+                && color == Color::BLACK
+                && stroke == Stroke::new(graphite_editor::consts::DEFAULT_STROKE_WIDTH) =>
+            {
+                let mut responses = VecDeque::new();
+                let mut context = ModifyInputsContext::new_with_layer(
+                    layer,
+                    &mut document.network_interface,
+                    &mut responses,
+                )
+                .ok_or_else(invalid)?;
+                context.stroke_set(Some(color), stroke);
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                GraphOperationMessage::FillColorSet {
+                    layer,
+                    color: Some(color),
+                },
+            ))) if paths.contains_key(&layer) && filled.insert(layer) && color == Color::WHITE => {
+                let mut responses = VecDeque::new();
+                let mut context = ModifyInputsContext::new_with_layer(
+                    layer,
+                    &mut document.network_interface,
+                    &mut responses,
+                )
+                .ok_or_else(invalid)?;
+                context.fill_color_set(Some(color));
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                operation @ GraphOperationMessage::TransformSet {
+                    layer,
+                    transform,
+                    transform_in: TransformIn::Local,
+                    skip_rerender: false,
+                },
+            ))) if paths.contains_key(&layer)
+                && transformed.insert(layer)
+                && expected
+                    .get(&layer)
+                    .is_some_and(|(_, expected)| *expected == transform) =>
+            {
+                apply_document_layer_commands(document, VecDeque::from([operation.into()]))?;
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::GraphOperation(
+                GraphOperationMessage::Vector {
+                    layer,
+                    modification_type,
+                },
+            ))) if paths.contains_key(&layer)
+                && matches!(
+                    modification_type,
+                    VectorModificationType::InsertPoint { .. }
+                        | VectorModificationType::InsertSegment { .. }
+                        | VectorModificationType::SetG1Continuous { enabled: true, .. }
+                ) =>
+            {
+                sources.entry(layer).or_default().push(modification_type);
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::NodeGraph(
+                NodeGraphMessage::SelectedNodesSet { ref nodes },
+            ))) if nodes
+                .iter()
+                .all(|id| paths.contains_key(&LayerNodeIdentifier::new_unchecked(*id))) =>
+            {
+                apply_document_layer_commands(document, VecDeque::from([command]))?;
+            }
+            Message::Portfolio(PortfolioMessage::Document(DocumentMessage::AddTransaction))
+            | Message::Layout(LayoutMessage::SendLayout {
+                layout_target: LayoutTarget::StatusBarHints,
+                ..
+            })
+            | Message::Tool(ToolMessage::UpdateHints) => {}
+            _ => return Err(invalid()),
+        }
+    }
+    if [
+        paths.len(),
+        chained.len(),
+        filled.len(),
+        stroked.len(),
+        transformed.len(),
+        sources.len(),
+    ]
+    .into_iter()
+    .any(|count| count != expected.len())
+    {
+        return Err(invalid());
+    }
+    for (layer, path) in paths {
+        let (fragment, _) = expected.get(&layer).ok_or_else(invalid)?;
+        let changes = sources.remove(&layer).ok_or_else(invalid)?;
+        let mut modification = VectorModification::default();
+        for change in &changes {
+            modification.modify(change);
+        }
+        let inserted = apply_bounded_path_modification(&modification, Vector::default())?;
+        if inserted.point_domain.positions() != fragment.point_domain.positions()
+            || inserted
+                .point_domain
+                .ids()
+                .iter()
+                .any(|id| fragment.point_domain.ids().contains(id))
+            || inserted
+                .segment_domain
+                .ids()
+                .iter()
+                .any(|id| fragment.segment_domain.ids().contains(id))
+            || inserted.segment_domain.start_point() != fragment.segment_domain.start_point()
+            || inserted.segment_domain.end_point() != fragment.segment_domain.end_point()
+            || !inserted
+                .segment_iter()
+                .map(|(_, curve, ..)| curve)
+                .eq(fragment.segment_iter().map(|(_, curve, ..)| curve))
+            || inserted.colinear_manipulators.len() != fragment.colinear_manipulators.len()
+        {
+            return Err(invalid());
+        }
+        for change in changes {
+            document.network_interface.vector_modify(&path, change);
+        }
+        if path_handle_gesture_input(&document.network_interface, path)? != &modification {
+            return Err(GddArchiveError::IncompleteGraphNodeEdit);
+        }
+    }
+    Ok(())
 }
 
 fn apply_document_layer_commands(

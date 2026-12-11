@@ -35,10 +35,10 @@ use graphics_core::formats::{
         GddCanvasDrawingGesture, GddCanvasDrawingSettings, GddCanvasDrawingTool,
         GddCanvasDrawnLayer, GddCanvasGridResizeEdit, GddCanvasPathAnchor, GddCanvasPathDeleteMode,
         GddCanvasPathEdit, GddCanvasPathHandle, GddCanvasPathHandleEdit, GddCanvasPathHandleKey,
-        GddCanvasPathHandleModifiers, GddCanvasPathPointTarget, GddCanvasPathPointer,
-        GddCanvasPathSegmentClick, GddCanvasPathTransformStart, GddCanvasRenderTarget,
-        GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit, GddCanvasShapePaint,
-        GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
+        GddCanvasPathHandleModifiers, GddCanvasPathPaste, GddCanvasPathPointTarget,
+        GddCanvasPathPointer, GddCanvasPathSegmentClick, GddCanvasPathTransformStart,
+        GddCanvasRenderTarget, GddCanvasShape, GddCanvasShapeEndpointEdit, GddCanvasShapeGizmoEdit,
+        GddCanvasShapePaint, GddCanvasTextBoundsGesture, GddCanvasTextDraft, GddCanvasTextStyle,
         GddCanvasToolReadyStatus, GddCanvasWorkingColorAction, GddCombineVec2Input,
         GddDocumentCanvasOutput, GddEllipseAxis, GddExportContent, GddGraphGeometry,
         GddGraphInputPort, GddGraphInspection, GddGraphLayerPreview, GddGraphNetwork, GddGraphNode,
@@ -1590,6 +1590,7 @@ struct SavedScenePathSelection {
     instance: Arc<()>,
     editing_mode: CanvasPathEditingMode,
     layer_path: Vec<StorageNodeId>,
+    next_layer_path: Option<Vec<StorageNodeId>>,
     previous: Vec<graphite_std::vector::misc::ManipulatorPointId>,
     points: Vec<graphite_std::vector::misc::ManipulatorPointId>,
     segments: Option<SavedSceneSegmentSelection>,
@@ -9502,6 +9503,7 @@ impl GraphiteDocumentItem {
             instance: canvas.instance.clone(),
             editing_mode: canvas.path_editing_mode,
             layer_path: tool.layer_path.clone(),
+            next_layer_path: None,
             previous: tool.selected.clone(),
             points,
             segments: segments.map(|next| SavedSceneSegmentSelection {
@@ -10405,6 +10407,7 @@ impl GraphiteDocumentItem {
             instance: canvas.instance.clone(),
             editing_mode: canvas.path_editing_mode,
             layer_path: nudges.layer_path.clone(),
+            next_layer_path: None,
             previous: nudges.points.clone(),
             points: nudges.points.clone(),
             segments: Some(SavedSceneSegmentSelection {
@@ -17262,14 +17265,68 @@ canvas.resize_armed = !canvas.resize_armed;
                 return true;
             }
         };
-        self.stage_scene_path_selection_edit(
-            Ok(paste.edit),
-            paste.points,
-            Some(paste.segments),
-            None,
-            window,
-            cx,
-        )
+        match paste {
+            GddCanvasPathPaste::InLayer(paste) => self.stage_scene_path_selection_edit(
+                Ok(paste.edit),
+                paste.points,
+                Some(paste.segments),
+                None,
+                window,
+                cx,
+            ),
+            GddCanvasPathPaste::NewLayers(paste) => {
+                let Some((target, camera)) = canvas.placement_target() else {
+                    return false;
+                };
+                let model = self.model.read(cx);
+                let Some(archive) = model.gdd_contents().cloned() else {
+                    return false;
+                };
+                let revision = model.revision.clone();
+                let mode = self.canvas_render_mode.clone();
+                let canvas_placement = SavedScenePlacement {
+                    instance: canvas.instance.clone(),
+                    target,
+                    camera,
+                };
+                let editing_mode = canvas.path_editing_mode;
+                let layer_path = tool.layer_path.clone();
+                let previous = tool.selected.clone();
+                let previous_segments = tool.selected_segments.clone();
+                let instance = canvas.instance.clone();
+                let staged = cx.background_spawn(async move {
+                    let (contents, selection) =
+                        futures::executor::block_on(archive.paste_canvas_path_layers_in_copy(
+                            paste,
+                            mode.target(target),
+                            camera,
+                            ARCHIVE_BUDGET,
+                        ))?;
+                    let inspection = contents.graph_inspection().await?;
+                    anyhow::Ok(PreparedWorkingSnapshot {
+                        contents: Arc::new(contents),
+                        inspection,
+                        cut_clipboard: None,
+                        layer_selection: selection.layer_path.last().map(|layer| vec![*layer]),
+                        canvas_placement: Some(canvas_placement),
+                        path_selection: Some(SavedScenePathSelection {
+                            instance,
+                            editing_mode,
+                            layer_path,
+                            next_layer_path: Some(selection.layer_path),
+                            previous,
+                            points: selection.points,
+                            segments: Some(SavedSceneSegmentSelection {
+                                previous: previous_segments,
+                                next: selection.segments,
+                            }),
+                        }),
+                    })
+                });
+                self.install_working_snapshot(revision, staged, None, window, cx);
+                true
+            }
+        }
     }
 
     fn paste_scene_artwork(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -18299,6 +18356,9 @@ canvas.resize_armed = !canvas.resize_armed;
                     if let Some(selection) = staged.path_selection
                         && let Some(tool) = item.scene_canvas.as_mut().and_then(|canvas| canvas.path_tool.as_mut())
                     {
+                        if let Some(layer_path) = selection.next_layer_path {
+                            tool.layer_path = layer_path;
+                        }
                         tool.selected = selection.points;
                         if let Some(segments) = selection.segments {
                             tool.selected_segments = segments.next;
@@ -45343,6 +45403,14 @@ pub(crate) mod tests {
 
     #[gpui::test]
     #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
+    async fn at_gra_path_021_2_workspace_pastes_a_mixed_path_clipboard_into_existing_and_new_layers(
+        cx: &mut TestAppContext,
+    ) {
+        check_native_path_topology_edit(cx, NativePathTopologyTest::PasteAcrossLayers).await;
+    }
+
+    #[gpui::test]
+    #[ignore = "The source Graphite editor initializes macOS system proxy configuration"]
     async fn at_gra_path_022_2_workspace_duplicates_a_selected_saved_segment(
         cx: &mut TestAppContext,
     ) {
@@ -51435,6 +51503,7 @@ pub(crate) mod tests {
         CutAndPaste,
         SegmentCutAndPaste,
         Paste,
+        PasteAcrossLayers,
         Slide {
             outgoing: bool,
         },
@@ -52222,6 +52291,230 @@ pub(crate) mod tests {
                 assert!(!item.is_dirty(cx));
             });
             assert_eq!(saved_vector(window), before);
+            return;
+        }
+        if matches!(edit, NativePathTopologyTest::PasteAcrossLayers) {
+            use graphite_document_graph_storage::NodeMetadataSource;
+            use graphite_editor::messages::{
+                clipboard::utility_types::ClipboardItem as SourceClipboardItem,
+                portfolio::document::{
+                    node_graph::document_node_definitions::DefinitionIdentifier,
+                    utility_types::{
+                        document_metadata::LayerNodeIdentifier,
+                        network_interface::storage_metadata::StorageMetadataView,
+                    },
+                },
+                tool::common_functionality::graph_modification_utils::NodeGraphLayer,
+            };
+            use graphite_graph_craft::document::NodeId;
+            use graphite_std::{Vector, vector_types::glam::DAffine2};
+            use std::collections::BTreeMap;
+
+            let inspect = |document: &DocumentMessageHandler| {
+                let interface = &document.network_interface;
+                let metadata = document.metadata();
+                let storage = StorageMetadataView::new(interface);
+                let path = DefinitionIdentifier::Network("Path".into());
+                metadata
+                    .all_layers()
+                    .filter_map(|layer| {
+                        NodeGraphLayer::new(layer, interface)
+                            .upstream_visible_node_id_from_name_in_layer(&path)?;
+                        let id = storage.storage_node_id(&[], layer.to_node())?;
+                        let vector = interface.compute_modified_vector(layer)?;
+                        Some((id, (vector, metadata.transform_to_document(layer))))
+                    })
+                    .collect::<BTreeMap<StorageNodeId, (Vector, DAffine2)>>()
+            };
+            let inspect_canvas = |window: &gpui::VisualTestContext| {
+                item.read_with(window, |item, _| {
+                    let document = item
+                        .scene_canvas
+                        .as_ref()
+                        .and_then(|canvas| canvas.snapping_document.as_deref())
+                        .expect("evaluated Canvas");
+                    inspect(document)
+                })
+            };
+            let original_paths = inspect_canvas(window);
+            let (active, original_camera) = item.read_with(window, |item, cx| {
+                let (_, _, artwork) = item.scene_path_context(cx).expect("active Path");
+                let camera = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.navigation)
+                    .expect("original Canvas camera")
+                    .camera;
+                (
+                    *artwork.layer_path().last().expect("active storage ID"),
+                    camera,
+                )
+            });
+            let expected_geometry = before.segment_iter().next().expect("source cubic").1;
+            select_segment(window);
+            saved_graph_shortcut(window, "c");
+            let copied = item.read_with(window, |_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|clipboard| clipboard.text())
+                    .expect("pinned Path clipboard")
+            });
+            let [SourceClipboardItem::Vector(entries)] =
+                serde_json::from_str::<[SourceClipboardItem; 1]>(
+                    copied
+                        .strip_prefix("graphite: ")
+                        .expect("Graphite envelope"),
+                )
+                .expect("editable Path fragment")
+            else {
+                panic!("vector clipboard item");
+            };
+            let [entry] = entries.as_slice() else {
+                panic!("one copied editable source layer");
+            };
+            let mut foreign = entry.clone();
+            foreign.0 = LayerNodeIdentifier::new_unchecked(NodeId(u64::MAX - 17));
+            foreign.2 = DAffine2::from_translation(DVec2::splat(20_000.));
+            let mixed = format!(
+                "graphite: {}",
+                serde_json::to_string(&[SourceClipboardItem::Vector(vec![entry.clone(), foreign])])
+                    .expect("cross-layer Path clipboard")
+            );
+            window.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(mixed.clone())));
+            saved_graph_shortcut(window, "v");
+            window.run_until_parked();
+            paint(window);
+
+            item.read_with(window, |item, _| {
+                assert!(
+                    item.copy_feedback.is_none(),
+                    "paste failed: {:?}",
+                    item.copy_feedback.as_ref().map(|(message, _)| message),
+                );
+            });
+            let pasted = inspect_canvas(window);
+            assert_eq!(pasted.len(), original_paths.len() + 1);
+            let (active_before, active_transform) =
+                original_paths.get(&active).expect("source Path");
+            let (active_after, saved_transform) =
+                pasted.get(&active).expect("active Path after paste");
+            assert_eq!(saved_transform, active_transform);
+            assert_eq!(
+                active_after.segment_domain.ids().len(),
+                active_before.segment_domain.ids().len() + 1
+            );
+            for (id, curve, start, end) in active_before.segment_iter() {
+                assert_eq!(
+                    active_after.segment_points_from_id(id),
+                    Some((start, end, curve))
+                );
+            }
+            for (id, state) in &original_paths {
+                if *id != active {
+                    assert_eq!(pasted.get(id), Some(state));
+                }
+            }
+            let (new_id, (added, _)) = pasted
+                .iter()
+                .find(|(id, _)| !original_paths.contains_key(id))
+                .expect("new pasted layer");
+            assert_eq!(added.point_domain.ids().len(), 2);
+            let [added_segment] = added.segment_domain.ids() else {
+                panic!("one curve in the new Path layer");
+            };
+            assert!(!before.segment_domain.ids().contains(added_segment));
+            assert!(
+                added
+                    .point_domain
+                    .ids()
+                    .iter()
+                    .all(|point| !before.point_domain.ids().contains(point))
+            );
+            assert_eq!(
+                added.segment_from_id(*added_segment),
+                Some(expected_geometry)
+            );
+
+            let (target, camera, mode, pasted_archive) = item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                let contents = model.gdd_contents().expect("pasted graph");
+                assert!(contents.history_len() > baseline.1);
+                assert_eq!(contents.hot_log_len(), 0);
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                let target = canvas.target.expect("viewport");
+                let tool = canvas.path_tool.as_ref().expect("Path tool remains active");
+                assert_eq!(tool.layer_path.last(), Some(new_id));
+                assert!(tool.selected.is_empty());
+                assert_eq!(tool.selected_segments, [*added_segment]);
+                assert_eq!(
+                    canvas.navigation.expect("Canvas camera").camera,
+                    original_camera
+                );
+                let document = canvas.snapping_document.as_deref().expect("rendered paste");
+                let metadata = document.metadata();
+                let storage = StorageMetadataView::new(&document.network_interface);
+                let new_layer = metadata
+                    .all_layers()
+                    .find(|layer| {
+                        storage.storage_node_id(&[], layer.to_node()).as_ref() == Some(new_id)
+                    })
+                    .expect("created editable Path layer");
+                let [minimum, maximum] = metadata
+                    .bounding_box_document(new_layer)
+                    .expect("new layer bounds");
+                let center = metadata
+                    .document_to_viewport
+                    .transform_point2((minimum + maximum) / 2.);
+                assert!(
+                    center.distance(target.logical_size() / 2.) <= 1.,
+                    "new Path layer center is {center:?}"
+                );
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|value| value.text())
+                        .as_deref(),
+                    Some(mixed.as_str())
+                );
+                (
+                    target,
+                    canvas.navigation.expect("Canvas camera").camera,
+                    item.canvas_render_mode.clone(),
+                    contents.clone(),
+                )
+            });
+            window.dispatch_action(editor::actions::Undo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(inspect_canvas(window), original_paths);
+            window.dispatch_action(editor::actions::Redo);
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(inspect_canvas(window), pasted);
+            click(window, "GRAPHITE-GDD-CANVAS-BACK");
+            click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+            let destination = PathBuf::from("/project/pasted-path-layers.gdd");
+            window.simulate_new_path_selection(|_| Some(destination.clone()));
+            window.run_until_parked();
+            let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+                .await
+                .expect("reopen pasted layers");
+            assert!(pasted_archive.matches_saved_history(&reopened));
+            let output = reopened
+                .render_document_canvas(mode.target(target), Some(camera))
+                .await
+                .expect("render saved pasted layers");
+            assert_eq!(
+                inspect(
+                    output
+                        .snapping_document
+                        .as_deref()
+                        .expect("saved Path graph")
+                ),
+                pasted
+            );
+            assert_eq!(
+                filesystem.load_bytes(&source).await.expect("original ZIP"),
+                original.as_ref()
+            );
             return;
         }
         let segment_clipboard = matches!(edit, NativePathTopologyTest::SegmentCutAndPaste);
