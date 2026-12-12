@@ -55,6 +55,7 @@ native_task_helper = { path = "../native_task_helper", optional = true }
 native_task_helper = { path = "../native_task_helper", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+native_task_helper = { path = "../native_task_helper", optional = true }
 windows.workspace = true
 
 [dev-dependencies]

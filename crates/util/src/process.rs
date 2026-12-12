@@ -121,6 +121,11 @@ impl Child {
     }
 
     #[cfg(windows)]
+    pub fn has_process_job(&self) -> bool {
+        self.job.is_some()
+    }
+
+    #[cfg(windows)]
     pub fn kill(&mut self) -> Result<()> {
         if let Some(job) = &self.job {
             job.terminate()
