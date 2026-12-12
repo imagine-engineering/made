@@ -21330,6 +21330,7 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
     drop(project);
     drop(client);
     cx.run_until_parked();
+    wait_for_proxy_release(&identity_path, cx).await;
     let (incoming, incoming_receiver) = futures::channel::mpsc::unbounded();
     let (outgoing, outgoing_receiver) = futures::channel::mpsc::unbounded();
     let (activity, _activity_receiver) = futures::channel::mpsc::channel(1);
@@ -21646,6 +21647,28 @@ async fn rust_tools_headless_runtime_coverage_task_capture_legacy_host(cx: &mut 
     feature = "rust-tools-process-test",
     any(target_os = "linux", target_os = "macos")
 ))]
+async fn wait_for_proxy_release(identity_path: &Path, cx: &mut TestAppContext) {
+    // Dropping the multiplex task requests proxy shutdown before the OS releases its lease.
+    let lease = std::fs::File::open(identity_path.with_file_name("proxy.lock"))
+        .expect("open the original proxy lease");
+    for _ in 0..200 {
+        match lease.try_lock() {
+            Ok(()) => return,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                cx.background_executor
+                    .timer(std::time::Duration::from_millis(10))
+                    .await;
+            }
+            Err(error) => panic!("check the original proxy lease: {error}"),
+        }
+    }
+    panic!("the original proxy did not release its lease");
+}
+
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 async fn wait_for_coverage_workload(marker: &Path, cx: &mut TestAppContext) -> u32 {
     let mut child = None;
     for _ in 0..500 {
@@ -21955,7 +21978,11 @@ async fn rust_tools_headless_runtime_imports_real_linux_profile_on_host(cx: &mut
     connection.kill().await.expect("stop the owned host");
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    feature = "test-support",
+    target_os = "linux"
+))]
 #[gpui::test]
 #[ignore = "requires a separately built Linux host with its observer, installed Cargo and perf"]
 async fn linux_remote_cargo_profile_requires_review_and_imports_the_sealed_capture(
@@ -22242,6 +22269,7 @@ async fn linux_remote_cargo_profile_requires_review_and_imports_the_sealed_captu
         .await;
     drop(interrupted);
     drop(transport);
+    wait_for_proxy_release(&identity_path, cx).await;
 
     let (incoming, incoming_receiver) = futures::channel::mpsc::unbounded();
     let (outgoing, outgoing_receiver) = futures::channel::mpsc::unbounded();
@@ -22331,7 +22359,11 @@ async fn linux_remote_cargo_profile_requires_review_and_imports_the_sealed_captu
     connection.kill().await.expect("stop the owned host");
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    feature = "test-support",
+    target_os = "linux"
+))]
 async fn exercise_native_cargo_panel_profile(
     project: &Entity<Project>,
     root: &Path,

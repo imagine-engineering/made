@@ -15,6 +15,27 @@ import sys
 import tempfile
 
 
+PRESET_TESTS = [
+    'cargo_preset::tests::cargo_preset_compiler_preserves_argv_env_and_dap_shape',
+    'cargo_preset::tests::cargo_preset_native_profiler_is_explicit_and_exclusive',
+    'cargo_preset::tests::cargo_preset_project_precedence_and_invalid_entry_isolation',
+    'cargo_preset::tests::cargo_preset_v2_migrates_v1_and_compiles_toolchain_and_pre_launch_reference',
+    'cargo_preset::tests::cargo_preset_workspace_state_falls_back_without_serializing_values',
+]
+
+
+def complete_ui_suite(log):
+    # Five of the original 99 cases now live in Project. Metadata recovery adds one UI case.
+    summary = re.search(r'^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out;', log, re.MULTILINE)
+    if not summary or int(summary[1]) < 95:
+        return False
+    optional = 'cargo_actions::tests::cargo_coverage_action_publishes_authenticated_macos_task'
+    if summary[2] != '0' and (summary[2] != '1' or f'test {optional} ... ignored' not in log):
+        return False
+    native = re.findall(r'^test cargo_panel::tests::cargo_native_profile_selected_(\w+) \.\.\.', log, re.MULTILINE)
+    return len(set(native)) >= 11
+
+
 def digest(path):
     with path.open('rb') as source:
         return hashlib.file_digest(source, 'sha256').hexdigest()
@@ -142,12 +163,22 @@ def main():
         value = runtime_environment.pop(name, None)
         if value is not None:
             receipt['removed_runtime_build_overrides'][name] = value
-    code = run([str(directory / 'cargo-ui-tests'), '--nocapture', '--test-threads=1'], 'tests', runtime_environment)
-    summaries = re.findall(r'^test result:.*$', (output / 'tests.log').read_text(), re.MULTILINE)
-    receipt['test_summaries'] = summaries
-    if code == 0 and not any(re.search(r'test result: ok\. (?:99|[1-9]\d\d+) passed;', summary) for summary in summaries):
+    arguments = ['cargo', 'test', '--locked', '-p', 'project', '--lib', '--features', 'cargo-workspace',
+                 '--', '--test-threads=1', '--exact', *PRESET_TESTS]
+    code = run(arguments, 'preset-tests')
+    preset_log = (output / 'preset-tests.log').read_text()
+    receipt['preset_test_summaries'] = re.findall(r'^test result:.*$', preset_log, re.MULTILINE)
+    if code == 0 and not all(f'test {name} ... ok' in preset_log for name in PRESET_TESTS):
         code = 97
-        receipt['qualification_error'] = 'The complete 99-case target did not pass'
+        receipt['qualification_error'] = 'The five Project preset cases did not all pass'
+    if code == 0:
+        code = run([str(directory / 'cargo-ui-tests'), '--nocapture', '--test-threads=1'], 'tests', runtime_environment)
+    ui_log = (output / 'tests.log').read_text() if (output / 'tests.log').exists() else ''
+    summaries = re.findall(r'^test result:.*$', ui_log, re.MULTILINE)
+    receipt['test_summaries'] = summaries
+    if code == 0 and not complete_ui_suite(ui_log):
+        code = 97
+        receipt['qualification_error'] = 'Expected at least 95 Cargo UI passes including all eleven native profiling scenarios'
     receipt['source_after'] = source_state(repository)
     if receipt['source_after'] != receipt['source']:
         code = code or 98
@@ -155,7 +186,7 @@ def main():
     receipt['finished_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     receipt['exit_code'] = code
     (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
-    print('\n'.join(summaries), flush=True)
+    print('\n'.join(receipt['preset_test_summaries'] + summaries), flush=True)
     return code
 
 
