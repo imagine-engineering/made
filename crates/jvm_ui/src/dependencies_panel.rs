@@ -16715,6 +16715,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum MavenGraphOutcome {
+        OwnershipChange,
         Success,
         PanelControls,
         LargeGraphSearch,
@@ -18454,6 +18455,16 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn gradle_graph_rejects_provider_change_during_configuration(cx: &mut TestAppContext) {
+        graph_lifecycle(
+            cx,
+            GraphFixtureProvider::Gradle,
+            MavenGraphOutcome::OwnershipChange,
+        )
+        .await;
+    }
+
+    #[gpui::test]
     async fn gradle_graph_unavailable_command_preserves_metadata(cx: &mut TestAppContext) {
         graph_lifecycle(
             cx,
@@ -18642,9 +18653,11 @@ mod tests {
             }, initializer:Some(Box::new({
                 let commands=commands.clone();let fail=fail.clone();let version=version.clone();let gate=gate.clone();
                 move |server| {
+                    let configured = Arc::new(AtomicBool::new(false));
                     server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
                         let commands=commands.clone();let fail=fail.clone();let version=version.clone();let gate=gate.clone();
                         move |parameters, _| {
+                            let configured = configured.clone();
                             let commands=commands.clone();let fail=fail.clone();let version=version.clone();let gate=gate.clone();
                             async move {
                                 match parameters.command.as_str() {
@@ -18652,11 +18665,14 @@ mod tests {
                                     "java.project.getSettings" => Ok(Some(serde_json::json!({"org.eclipse.jdt.ls.core.sourcePaths":[],"org.eclipse.jdt.ls.core.classpathEntries":[]}))),
                                     "groovy.maven.importedProjects" | "groovy.gradle.importedProjects" => {
                                         assert_eq!(parameters.arguments,[serde_json::json!({"rootUri":"file:///groovy-graph/","cachedOnly":true})]);
-                                        Ok(Some(serde_json::json!({"version":1,"rootUri":"file:///groovy-graph/","projects":if parameters.command == if provider == GraphFixtureProvider::Maven { "groovy.maven.importedProjects" } else { "groovy.gradle.importedProjects" } {vec![serde_json::json!({"projectUri":"file:///groovy-graph/application/","javaNature":true})]} else {vec![]},"partial":false,"fullSynchronizationKnown":false})))
+                                        let maven_owned = provider == GraphFixtureProvider::Maven
+                                            || (outcome == MavenGraphOutcome::OwnershipChange && configured.load(Ordering::SeqCst));
+                                        Ok(Some(serde_json::json!({"version":1,"rootUri":"file:///groovy-graph/","projects":if parameters.command == if maven_owned { "groovy.maven.importedProjects" } else { "groovy.gradle.importedProjects" } {vec![serde_json::json!({"projectUri":"file:///groovy-graph/application/","javaNature":true})]} else {vec![]},"partial":false,"fullSynchronizationKnown":false})))
                                     }
                                     "groovy.maven.projects" => Ok(Some(serde_json::json!({"version":1,"rootUri":"file:///groovy-graph/","cachedOnly":true,"unavailablePomUris":[],"lifecycles":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"id":"default","phases":["verify"]})]}else{vec![]},"reactorOrderKnown":false,
                                         "projects": if provider == GraphFixtureProvider::Maven {vec![serde_json::json!({"pomUri":"file:///groovy-graph/application/pom.xml","groupId":"dev.made.groovy.fixture.graph","artifactId":"application","version":version.load(Ordering::SeqCst).to_string(),"packaging":"pom","moduleUris":[],"profiles":{"ci":false,"legacy":true},"inheritedProfileDefinitionsKnown":false,"plugins":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"groupId":"org.apache.maven.plugins","artifactId":"maven-surefire-plugin","version":if version.load(Ordering::SeqCst)==2 {None}else{Some("3.5.2")},"managedOnly":false,"goalsKnown":true,"goals":[{"name":"test","phase":"test","description":null}]})]}else{vec![]}})]} else {vec![]}}))),
                                     "groovy.gradle.projectDetails" => {
+                                        configured.store(true, Ordering::SeqCst);
                                         let details = serde_json::json!({"javaSourceSetsKnown":true,"sourceSets":[],"tasks":if matches!(outcome, MavenGraphOutcome::OperationControls | MavenGraphOutcome::OrderedOperationControls) {vec![serde_json::json!({"path":":application:verify","optionsComplete":true,"options":[
                                             {"name":"project-dir","description":"Fixture option","declaredType":"java.lang.String"},
                                             {"name":"probe","description":"Fixture switch","declaredType":"boolean"},
@@ -18758,22 +18774,27 @@ mod tests {
                     })
                     .expect("explicit Gradle metadata synchronization");
                 pump(cx);
-                let error = lsp_store
-                    .update(cx, |store, cx| {
-                        store.query_local_gradle_dependency_graph(
-                            worktree_id,
-                            path(worktree_id, "application"),
-                            "parityGraph".into(),
-                            cx,
-                        )
-                    })
-                    .expect_err("configuration requires a fresh ownership read");
-                assert!(error.to_string().contains("ownership"));
-                lsp_store.update(cx, |store, cx| store.refresh_jdtls_project(worktree_id, cx));
-                pump(cx);
             }
         };
         refresh(cx);
+        if outcome == MavenGraphOutcome::OwnershipChange {
+            assert!(
+                lsp_store.read_with(cx, |store, _| store.jdtls_project_query_failed(worktree_id))
+            );
+            assert!(
+                lsp_store
+                    .update(cx, |store, cx| store.query_local_gradle_dependency_graph(
+                        worktree_id,
+                        selected_project,
+                        "parityGraph".into(),
+                        cx,
+                    ))
+                    .is_err()
+            );
+            pump(cx);
+            assert_eq!(commands.load(Ordering::SeqCst), 0);
+            return;
+        }
         if provider == GraphFixtureProvider::Maven && outcome == MavenGraphOutcome::Success {
             lsp_store
                 .update(cx, |store, cx| {

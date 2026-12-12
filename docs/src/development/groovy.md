@@ -399,6 +399,12 @@ If Java startup times out, open **Details** in Gradle or Dependencies. Check
 **Synchronize Gradle metadata** in Details to retry. Opening Details does
 not run Gradle.
 
+After configuration, Groovy checks the imported modules and their build providers
+again. If they still match, select a resolvable configuration and choose
+**Collect offline graph**. Synchronization alone never resolves dependencies.
+If the imported projects changed, choose **Refresh Dependencies** and check the
+selected module before collecting.
+
 On a trusted direct connection, **Synchronize Gradle metadata** reports when cached
 Gradle topology is unavailable on the project host. Use **Reimport Gradle
 projects** to apply the host's effective Gradle selection in offline mode, then

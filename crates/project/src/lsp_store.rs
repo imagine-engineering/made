@@ -20258,8 +20258,9 @@ impl LspStore {
                     } else {
                         query.projects = jvm_project::query_gradle_project_metadata(server.clone(), request_timeout, query.projects, gradle_root.clone()).await?;
                     }
-                    query.ownership.complete = false;
-                    query.ownership.namespace_complete = false;
+                    this.update(cx, |store, cx| authorize_metadata(metadata_plan.as_ref(), store, cx))
+                        .map_err(|_| anyhow!("Gradle project closed before confirming imported ownership"))??;
+                    query.recheck_gradle_imports(&server, request_timeout).await?;
                     Ok(query)
                 }.await,
                 (result, _) => result,

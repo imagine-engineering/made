@@ -6416,15 +6416,18 @@ fn imported_ownership_scope_folders(
     Ok(folders.into_iter().collect())
 }
 
-pub(crate) async fn query_jdtls_projects(
-    server: Arc<LanguageServer>,
+enum ImportRead {
+    ProjectSettings { pinned_companion: bool },
+    OwnershipOnly,
+}
+
+async fn query_jdtls_imports(
+    server: &Arc<LanguageServer>,
     request_timeout: Duration,
-    background_executor: BackgroundExecutor,
     worktree_root: &Path,
-    maven_root: Option<PathBuf>,
     imported_build_root: Option<PathBuf>,
-    pinned_companion: bool,
-) -> Result<JdtlsProjectQuery> {
+    read: ImportRead,
+) -> Result<(JdtlsProjectQuery, BTreeSet<PathBuf>)> {
     // The installed Java proxy answered these read-only commands in a direct
     // probe, while Groovy's capability snapshot omitted them. Validate the
     // responses rather than relying on that snapshot.
@@ -6441,9 +6444,13 @@ pub(crate) async fn query_jdtls_projects(
         .context("query JDTLS projects")?
         .context("JDTLS returned no project list")?;
     let (project_uris, mut partial) = worktree_imported_project_uris(projects, worktree_root)?;
-    if pinned_companion
-        && let Some(root) = imported_build_root.as_ref()
-        && crate::lsp_store::recover_pinned_companion_commands(&server, root, request_timeout).await
+    if matches!(
+        read,
+        ImportRead::ProjectSettings {
+            pinned_companion: true
+        }
+    ) && let Some(root) = imported_build_root.as_ref()
+        && crate::lsp_store::recover_pinned_companion_commands(server, root, request_timeout).await
     {
         log::info!("Recovered the pinned JDTLS companion command set after its cached probe");
     }
@@ -6497,30 +6504,34 @@ pub(crate) async fn query_jdtls_projects(
     }
     let mut result = Vec::with_capacity(project_uris.len());
     for project_uri in project_uris {
-        let settings = server
-            .request::<lsp::request::ExecuteCommand>(
-                lsp::ExecuteCommandParams {
-                    command: "java.project.getSettings".to_string(),
-                    arguments: vec![
-                        json!(project_uri),
-                        json!([
-                            "org.eclipse.jdt.ls.core.sourcePaths",
-                            "org.eclipse.jdt.ls.core.classpathEntries",
-                            "org.eclipse.jdt.ls.core.vm.location",
-                            "org.eclipse.jdt.core.compiler.source",
-                            "org.eclipse.jdt.core.compiler.codegen.targetPlatform"
-                        ]),
-                    ],
-                    ..Default::default()
-                },
-                request_timeout,
-            )
-            .await
-            .into_response()
-            .context("query JDTLS project settings")?
-            .context("JDTLS returned no project settings")?;
-        let mut settings: JdtlsProjectSettings =
-            serde_json::from_value(settings).context("JDTLS returned invalid project settings")?;
+        let mut settings = if matches!(read, ImportRead::ProjectSettings { .. }) {
+            let settings = server
+                .request::<lsp::request::ExecuteCommand>(
+                    lsp::ExecuteCommandParams {
+                        command: "java.project.getSettings".to_string(),
+                        arguments: vec![
+                            json!(project_uri),
+                            json!([
+                                "org.eclipse.jdt.ls.core.sourcePaths",
+                                "org.eclipse.jdt.ls.core.classpathEntries",
+                                "org.eclipse.jdt.ls.core.vm.location",
+                                "org.eclipse.jdt.core.compiler.source",
+                                "org.eclipse.jdt.core.compiler.codegen.targetPlatform"
+                            ]),
+                        ],
+                        ..Default::default()
+                    },
+                    request_timeout,
+                )
+                .await
+                .into_response()
+                .context("query JDTLS project settings")?
+                .context("JDTLS returned no project settings")?;
+            serde_json::from_value::<JdtlsProjectSettings>(settings)
+                .context("JDTLS returned invalid project settings")?
+        } else {
+            JdtlsProjectSettings::default()
+        };
         settings.membership = JdtlsProjectMembership::ImportedJava;
         settings.imported_resources_incomplete = resources.is_none();
         result.push((project_uri, settings));
@@ -6539,7 +6550,7 @@ pub(crate) async fn query_jdtls_projects(
         }
     }
     check_module_count(result.len())?;
-    let mut maven_roots = maven_root.into_iter().collect::<BTreeSet<_>>();
+    let mut maven_roots = BTreeSet::new();
     let initialized_folders = server.workspace_folders();
     if let Some(root) = imported_build_root {
         let folders = imported_ownership_scope_folders(
@@ -6549,7 +6560,7 @@ pub(crate) async fn query_jdtls_projects(
             &root,
         )?;
         let (namespace_kinds_complete, kinds_complete) =
-            query_imported_build_kinds(&server, request_timeout, &root, &mut result).await?;
+            query_imported_build_kinds(server, request_timeout, &root, &mut result).await?;
         let provider_roots = imported_build_read_roots(
             initialized_folders
                 .iter()
@@ -6591,6 +6602,106 @@ pub(crate) async fn query_jdtls_projects(
             imported_count,
         };
     }
+    Ok((
+        JdtlsProjectQuery {
+            projects: result,
+            ownership,
+            partial,
+        },
+        maven_roots,
+    ))
+}
+
+impl JdtlsProjectQuery {
+    fn imported_identities(
+        &self,
+    ) -> Result<BTreeMap<PathBuf, (JdtlsProjectMembership, JdtlsImportedBuildKind)>> {
+        self.projects
+            .iter()
+            .filter(|(_, settings)| settings.membership.is_imported())
+            .map(|(uri, settings)| {
+                Ok((
+                    file_uri_path(uri)?,
+                    (settings.membership, settings.imported_build_kind),
+                ))
+            })
+            .collect()
+    }
+
+    fn confirm_imports(&mut self, current: Self) -> Result<()> {
+        ensure!(
+            current.ownership.complete
+                && current.ownership.namespace_complete
+                && current.ownership.root == self.ownership.root
+                && current.ownership.initialized_folders == self.ownership.initialized_folders
+                && current.ownership.imported_count == self.ownership.imported_count
+                && current.imported_identities()? == self.imported_identities()?,
+            "Imported project ownership changed during Gradle configuration; refresh before collecting dependencies"
+        );
+        self.ownership = current.ownership;
+        self.partial |= current.partial;
+        Ok(())
+    }
+
+    pub(crate) async fn recheck_gradle_imports(
+        &mut self,
+        server: &Arc<LanguageServer>,
+        request_timeout: Duration,
+    ) -> Result<()> {
+        // Gradle configuration can change the imported projects even when their count is unchanged.
+        let was_complete = self.ownership.complete && self.ownership.namespace_complete;
+        self.ownership.complete = false;
+        self.ownership.namespace_complete = false;
+        if !was_complete || self.ownership.imported_count == 0 {
+            return Ok(());
+        }
+        let root = self
+            .ownership
+            .root
+            .as_deref()
+            .context("Missing imported project root")?;
+        ensure!(
+            self.ownership.scope_is_current(root, server),
+            "Initialized JVM folders changed during Gradle configuration; refresh again"
+        );
+        let (current, _) = query_jdtls_imports(
+            server,
+            request_timeout,
+            root,
+            Some(root.to_path_buf()),
+            ImportRead::OwnershipOnly,
+        )
+        .await?;
+        self.confirm_imports(current)
+    }
+}
+
+pub(crate) async fn query_jdtls_projects(
+    server: Arc<LanguageServer>,
+    request_timeout: Duration,
+    background_executor: BackgroundExecutor,
+    worktree_root: &Path,
+    maven_root: Option<PathBuf>,
+    imported_build_root: Option<PathBuf>,
+    pinned_companion: bool,
+) -> Result<JdtlsProjectQuery> {
+    let (
+        JdtlsProjectQuery {
+            projects: mut result,
+            ownership,
+            partial,
+        },
+        mut maven_roots,
+    ) = query_jdtls_imports(
+        &server,
+        request_timeout,
+        worktree_root,
+        imported_build_root,
+        ImportRead::ProjectSettings { pinned_companion },
+    )
+    .await?;
+    maven_roots.extend(maven_root);
+    let initialized_folders = server.workspace_folders();
     let maven_command = server
         .capabilities()
         .execute_command_provider
@@ -19702,6 +19813,66 @@ mod tests {
                 .expect("no foreign query")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn post_configuration_ownership_requires_the_same_complete_inventory() {
+        let inventory = || JdtlsProjectQuery {
+            projects: vec![
+                (
+                    "file:///fixture/app/".into(),
+                    JdtlsProjectSettings {
+                        membership: JdtlsProjectMembership::ImportedJava,
+                        imported_build_kind: JdtlsImportedBuildKind::Gradle,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "file:///fixture/".into(),
+                    JdtlsProjectSettings {
+                        membership: JdtlsProjectMembership::ImportedNonJava,
+                        imported_build_kind: JdtlsImportedBuildKind::Gradle,
+                        ..Default::default()
+                    },
+                ),
+            ],
+            ownership: ImportedOwnershipCoverage {
+                root: Some(PathBuf::from("/fixture")),
+                initialized_folders: vec!["file:///fixture/".into()],
+                complete: true,
+                namespace_complete: true,
+                imported_count: 2,
+            },
+            partial: false,
+        };
+        let mut configured = inventory();
+        configured.projects.push((
+            "file:///fixture/model/".into(),
+            JdtlsProjectSettings {
+                membership: JdtlsProjectMembership::MetadataOnly,
+                ..Default::default()
+            },
+        ));
+        let mut current = inventory();
+        current.projects.reverse();
+        configured
+            .confirm_imports(current)
+            .expect("same imports in a different order");
+        let mut current = inventory();
+        current.projects[0].0 = "file:///fixture/replacement/".into();
+        assert!(configured.confirm_imports(current).is_err());
+        let mut current = inventory();
+        current.projects[1].1.membership = JdtlsProjectMembership::ImportedJava;
+        assert!(configured.confirm_imports(current).is_err());
+        let mut current = inventory();
+        current.ownership.initialized_folders.clear();
+        assert!(configured.confirm_imports(current).is_err());
+        let mut current = inventory();
+        current.ownership.namespace_complete = false;
+        assert!(configured.confirm_imports(current).is_err());
+        let mut current = inventory();
+        current.ownership.complete = false;
+        assert!(configured.confirm_imports(current).is_err());
     }
 
     #[test]
