@@ -2323,14 +2323,20 @@ mod jvm_tools_runtime_tests {
                     .expect("numeric PID"),
                 pid
             );
-            assert!(
-                util::command::new_command("kill")
-                    .args(["-0", &pid.to_string()])
-                    .status()
-                    .await
-                    .expect("probe admitted process")
-                    .success()
-            );
+            let process_id = libc::pid_t::try_from(pid).expect("valid provider PID");
+            let process_exists = || {
+                if unsafe { libc::kill(process_id, 0) } == 0 {
+                    return true;
+                }
+                let error = std::io::Error::last_os_error();
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(libc::ESRCH),
+                    "probe {pid}: {error}"
+                );
+                false
+            };
+            assert!(process_exists(), "admitted provider {pid} already exited");
             println!(
                 "{name}: generation={generation}, server={id}, pid={pid}, version={:?}, admitted after trust",
                 server.version()
@@ -2353,28 +2359,19 @@ mod jvm_tools_runtime_tests {
                 })
                 .await
                 .expect("restrict through existing host RPC");
+            // LanguageServer takes the child out of its slot before awaiting its exit.
             let deadline = Instant::now() + Duration::from_secs(30);
-            while server.process_id().is_some() && Instant::now() < deadline {
+            while server.process_id().is_some() || process_exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "restricted {name} provider {pid} did not shut down"
+                );
                 cx.run_until_parked();
                 server_cx.run_until_parked();
                 cx.background_executor
                     .timer(Duration::from_millis(100))
                     .await;
             }
-            assert!(
-                server.process_id().is_none(),
-                "restricted provider process did not shut down"
-            );
-            assert!(
-                !util::command::new_command("kill")
-                    .args(["-0", &pid.to_string()])
-                    .stderr(util::command::Stdio::null())
-                    .status()
-                    .await
-                    .expect("probe stopped process")
-                    .success(),
-                "restricted provider PID remains alive"
-            );
             assert!(lsp_store.read_with(server_cx, |store, _| {
                 store.language_server_for_id(id).is_none()
             }));
