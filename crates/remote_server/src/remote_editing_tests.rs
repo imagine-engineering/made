@@ -4270,6 +4270,25 @@ mod jvm_tools_runtime_tests {
                 workspace.set_terminal_provider(TaskTerminal { pending })
             });
 
+            for poll_before_reply in [true, false] {
+                let launch = workspace
+                    .update_in(view_cx, |workspace, window, cx| {
+                        workspace.run_jvm_operation_with_handle(receipt.clone(), window, cx)
+                    })
+                    .expect("request a remote operation plan");
+                if poll_before_reply {
+                    assert!(launch.handle().now_or_never().is_none());
+                } else {
+                    view_cx.run_until_parked();
+                    drop(launch);
+                }
+                view_cx.run_until_parked();
+                assert!(
+                    tasks.is_empty(),
+                    "cancelling the host plan must not submit the Task to the terminal"
+                );
+            }
+
             for invalidate in [false, true] {
                 workspace
                     .update_in(view_cx, |workspace, window, cx| {

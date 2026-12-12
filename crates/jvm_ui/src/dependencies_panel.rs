@@ -41,7 +41,7 @@ use workspace::{
     Panel, Workspace,
     dock::{DockMode, DockPosition, PanelEvent},
     notifications::DetachAndPromptErr as _,
-    tasks::ScheduledTaskResult,
+    tasks::{JvmOperationLaunch, ScheduledTaskResult},
     workspace_scoped_state_key,
 };
 
@@ -4492,7 +4492,7 @@ impl DependenciesPanel {
             return;
         }
         let is_queue_row = id == ordered_operation_root_id();
-        let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let cancel_ordered = self.can_cancel_ordered_operations();
         let cancel_operation = Self::cancellable_operation(&self.running_operations, &id).cloned();
         let operation = self.operation_selections.get(&id);
         let is_operation_row = operation.is_some() || cancel_operation.is_some();
@@ -5759,7 +5759,7 @@ impl DependenciesPanel {
         self.operation_notice = Some(match result {
             Ok((row, launch)) => {
                 cx.spawn(async move |panel, cx| {
-                    let result = launch.await;
+                    let result = launch.handle().await;
                     panel
                         .update(cx, |panel, cx| {
                             match result {
@@ -6322,8 +6322,7 @@ impl DependenciesPanel {
     }
 
     fn can_run_ordered_operations(&self, cx: &App) -> bool {
-        self.ordered_launch.is_none()
-            && self.cancellable_ordered_task().is_none()
+        !self.can_cancel_ordered_operations()
             && !self.ordered_operations.is_empty()
             && self
                 .current_ordered_operation(&self.ordered_operations, cx)
@@ -6331,7 +6330,7 @@ impl DependenciesPanel {
     }
 
     fn run_ordered_offline_operations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ordered_launch.is_some() || self.cancellable_ordered_task().is_some() {
+        if self.can_cancel_ordered_operations() {
             return;
         }
         let result = (|| {
@@ -6361,36 +6360,57 @@ impl DependenciesPanel {
                 return;
             }
         };
+        self.track_ordered_launch(launch, cx);
+    }
+
+    fn track_ordered_launch(&mut self, launch: JvmOperationLaunch, cx: &mut Context<Self>) {
         self.ordered_task = None;
         self.operation_notice = None;
-        self.ordered_launch = Some(cx.spawn(async move |panel, cx| {
-            let result = launch.await;
-            panel
-                .update(cx, |panel, cx| {
-                    panel.ordered_launch = None;
-                    match result {
-                        Ok(handle) => {
-                            Self::observe_build_task(&handle, cx);
-                            panel.ordered_task = Some(handle);
-                        }
-                        Err(error) => panel.operation_notice = Some(error.to_string()),
-                    }
-                    cx.notify();
-                })
-                .log_err();
-        }));
+        match launch {
+            JvmOperationLaunch::Submitted(handle) => {
+                Self::observe_build_task(&handle, cx);
+                self.ordered_task = Some(handle);
+            }
+            JvmOperationLaunch::Pending(launch) => {
+                self.ordered_launch = Some(cx.spawn(async move |panel, cx| {
+                    let result = launch.await;
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.ordered_launch = None;
+                            match result {
+                                Ok(handle) => {
+                                    Self::observe_build_task(&handle, cx);
+                                    panel.ordered_task = Some(handle);
+                                }
+                                Err(error) => panel.operation_notice = Some(error.to_string()),
+                            }
+                            cx.notify();
+                        })
+                        .log_err();
+                }));
+            }
+        }
         cx.notify();
     }
 
-    fn cancellable_ordered_task(&self) -> Option<&task::StructuredTaskHandle> {
-        self.ordered_task
-            .as_ref()
-            .filter(|handle| !handle.state().is_terminal())
+    fn can_cancel_ordered_operations(&self) -> bool {
+        self.ordered_launch.is_some()
+            || self
+                .ordered_task
+                .as_ref()
+                .is_some_and(|handle| !handle.state().is_terminal())
     }
 
-    fn cancel_ordered_operations(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.cancellable_ordered_task() {
-            self.focus_handle.focus(window, cx);
+    fn cancel_ordered_operations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_cancel_ordered_operations() {
+            return;
+        }
+        self.focus_handle.focus(window, cx);
+        if self.ordered_launch.take().is_some() {
+            self.operation_notice =
+                Some("Ordered operations cancelled before the Task started.".into());
+            cx.notify();
+        } else if let Some(handle) = self.ordered_task.as_ref() {
             handle.cancel(cx);
         }
     }
@@ -10403,13 +10423,9 @@ impl DependenciesPanel {
         let state = self.host.status();
         let cancel_graph = self.graph_query_is_pending(cx);
         let cancel_import = self.cancellable_import_worktree(cx).is_some();
-        let cancel_ordered = self.cancellable_ordered_task().is_some();
+        let cancel_ordered = self.can_cancel_ordered_operations();
         let operation_active = !self.running_operations.is_empty();
-        let has_activity = cancel_graph
-            || cancel_import
-            || cancel_ordered
-            || self.ordered_launch.is_some()
-            || operation_active;
+        let has_activity = cancel_graph || cancel_import || cancel_ordered || operation_active;
         let ordered_status = self.ordered_task_status();
         let project = self.project.read(cx);
         let can_recover_gradle = self.view == BuildToolView::Gradle
@@ -10470,9 +10486,7 @@ impl DependenciesPanel {
         let label = match state {
             _ if cancel_graph => "Collecting dependency graph…",
             _ if cancel_import => "Importing build…",
-            _ if cancel_ordered || self.ordered_launch.is_some() => {
-                ordered_status.map_or("Ordered operations", |(label, _)| label)
-            }
+            _ if cancel_ordered => ordered_status.map_or("Ordered operations", |(label, _)| label),
             _ if operation_active => "Build operation in progress…",
             LanguageToolTreeStatus::Dormant => "Waiting for project data",
             LanguageToolTreeStatus::Loading => "Loading dependencies…",
@@ -17478,6 +17492,40 @@ mod tests {
                 events.lock().expect("events").is_empty(),
                 "composition is input state, not execution"
             );
+            for use_button in [true, false] {
+                let (release, wait) = oneshot::channel();
+                panel.update(cx, |panel, cx| {
+                    panel.track_ordered_launch(
+                        JvmOperationLaunch::Pending(
+                            async move {
+                                wait.await?;
+                                panic!("cancelled plan reached submission")
+                            }
+                            .boxed_local(),
+                        ),
+                        cx,
+                    );
+                    assert!(!panel.can_run_ordered_operations(cx));
+                });
+                cx.run_until_parked();
+                if use_button {
+                    focus_tree_control(cx, "Cancel ordered operations");
+                    press_tree_key(cx, "enter");
+                } else {
+                    invoke_selected_row_command(&panel, cx, "Cancel ordered operations");
+                }
+                cx.run_until_parked();
+                assert!(
+                    release.send(()).is_err(),
+                    "the pending host request was dropped"
+                );
+                panel.read_with(cx, |panel, cx| {
+                    assert!(panel.ordered_launch.is_none());
+                    assert!(panel.can_run_ordered_operations(cx));
+                    assert_eq!(panel.ordered_operations.len(), 3);
+                });
+                assert!(events.lock().expect("events").is_empty());
+            }
             focus_tree_control(cx, "Queue actions (3)");
             press_tree_key(cx, "space");
             settle_tool_menu(cx);
