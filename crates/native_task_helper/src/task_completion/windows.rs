@@ -8,7 +8,8 @@ use std::{
     io::{self, Read as _, Write as _},
     os::windows::{
         fs::OpenOptionsExt as _,
-        io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+        io::{AsHandle as _, AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+        process::ExitStatusExt as _,
     },
     process::{Child, Command, ExitStatus},
     ptr::{null, null_mut},
@@ -17,7 +18,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
-        WAIT_TIMEOUT,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
@@ -33,8 +34,9 @@ use windows_sys::Win32::{
             SetNamedPipeHandleState,
         },
         Threading::{
-            GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+            GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+            WaitForSingleObject,
         },
     },
 };
@@ -89,20 +91,25 @@ fn require_live(process: HANDLE) -> io::Result<()> {
     Ok(())
 }
 
-fn authenticate_parent(pipe: &File) -> io::Result<OwnedHandle> {
-    let mut server = 0;
-    checked(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) })?;
+fn open_process(id: u32) -> io::Result<OwnedHandle> {
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             0,
-            server,
+            id,
         )
     };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let parent = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn authenticate_parent(pipe: &File) -> io::Result<OwnedHandle> {
+    let mut server = 0;
+    checked(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) })?;
+    let parent = open_process(server)?;
+    let handle = parent.as_raw_handle();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -231,6 +238,62 @@ impl Pipe {
     }
 }
 
+pub struct WindowsTaskActor {
+    id: u32,
+    process: OwnedHandle,
+}
+
+impl WindowsTaskActor {
+    fn from_std_child(child: &Child) -> io::Result<Self> {
+        Ok(Self {
+            id: child.id(),
+            process: child.as_handle().try_clone_to_owned()?,
+        })
+    }
+
+    pub fn from_smol_child(child: &mut smol::process::Child) -> io::Result<Self> {
+        // smol does not expose a borrowed Windows process handle. Check the
+        // original child after opening the PID so a reused PID cannot qualify.
+        let id = child.id();
+        let process = open_process(id)?;
+        if child.try_status()?.is_some() {
+            return Err(rejected());
+        }
+        require_live(process.as_raw_handle())?;
+        Ok(Self { id, process })
+    }
+
+    fn try_exit(&self) -> io::Result<Option<ExitStatus>> {
+        let handle = self.process.as_raw_handle();
+        match unsafe { WaitForSingleObject(handle, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                checked(unsafe { GetExitCodeProcess(handle, &mut code) })?;
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+pub struct WindowsCoverageTaskReceipt {
+    status: ExitStatus,
+    output: Option<SealedCoverageTaskReport>,
+}
+
+impl WindowsCoverageTaskReceipt {
+    pub fn verify_exit(
+        self,
+        actual: ExitStatus,
+    ) -> io::Result<(ExitStatus, Option<SealedCoverageTaskReport>)> {
+        if self.status != actual {
+            return Err(rejected());
+        }
+        Ok((actual, self.output))
+    }
+}
+
 pub struct WindowsCoverageTaskCompletion {
     pipe: Pipe,
     id: String,
@@ -271,9 +334,9 @@ impl WindowsCoverageTaskCompletion {
         &self.token
     }
 
-    async fn register(&mut self, child: &Child, deadline: Instant) -> io::Result<()> {
+    async fn register(&mut self, child: &WindowsTaskActor, deadline: Instant) -> io::Result<()> {
         loop {
-            require_live(child.as_raw_handle())?;
+            require_live(child.process.as_raw_handle())?;
             if unsafe { ConnectNamedPipe(self.pipe.0.as_raw_handle(), null_mut()) } == 0 {
                 let error = io::Error::last_os_error();
                 match error.raw_os_error().map(|code| code as u32) {
@@ -286,8 +349,8 @@ impl WindowsCoverageTaskCompletion {
         }
         let mut client = 0;
         checked(unsafe { GetNamedPipeClientProcessId(self.pipe.0.as_raw_handle(), &mut client) })?;
-        if client != child.id()
-            || image(child.as_raw_handle())? != image(unsafe { GetCurrentProcess() })?
+        if client != child.id
+            || image(child.process.as_raw_handle())? != image(unsafe { GetCurrentProcess() })?
         {
             return Err(rejected());
         }
@@ -298,7 +361,7 @@ impl WindowsCoverageTaskCompletion {
         if &mode != REGISTRATION || token != self.token.as_bytes() || self.pipe.available()? != 0 {
             return Err(rejected());
         }
-        require_live(child.as_raw_handle())
+        require_live(child.process.as_raw_handle())
     }
 
     pub async fn observe(
@@ -307,19 +370,30 @@ impl WindowsCoverageTaskCompletion {
         invocation: &TaskBuildInvocation,
         report: CoverageTaskReportReservation,
     ) -> io::Result<(ExitStatus, Option<SealedCoverageTaskReport>)> {
+        let actor = WindowsTaskActor::from_std_child(child)?;
+        let receipt = self.observe_terminal(actor, invocation, report).await?;
+        receipt.verify_exit(child.try_wait()?.ok_or_else(rejected)?)
+    }
+
+    pub async fn observe_terminal(
+        self,
+        actor: WindowsTaskActor,
+        invocation: &TaskBuildInvocation,
+        report: CoverageTaskReportReservation,
+    ) -> io::Result<WindowsCoverageTaskReceipt> {
         report.validate_invocation(invocation)?;
-        let status = self.wait_for_exit(child, invocation).await?;
+        let status = self.wait_for_exit(&actor, invocation).await?;
         let output = if status.success() {
             Some(smol::unblock(move || report.seal()).await?)
         } else {
             None
         };
-        Ok((status, output))
+        Ok(WindowsCoverageTaskReceipt { status, output })
     }
 
     async fn wait_for_exit(
         mut self,
-        child: &mut Child,
+        child: &WindowsTaskActor,
         invocation: &TaskBuildInvocation,
     ) -> io::Result<ExitStatus> {
         let request = invocation.encode_helper_environment()?;
@@ -338,11 +412,11 @@ impl WindowsCoverageTaskCompletion {
         if token != self.token.as_bytes() || self.pipe.available()? != 0 {
             return Err(rejected());
         }
-        require_live(child.as_raw_handle())?;
+        require_live(child.process.as_raw_handle())?;
         let deadline = Instant::now() + REGISTRATION_LIMIT;
         self.pipe.send(&[ACKNOWLEDGED], deadline).await?;
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = child.try_exit()? {
                 self.pipe.require_closed()?;
                 if status.code() != Some(i32::from_be_bytes(code)) {
                     return Err(rejected());
@@ -510,11 +584,11 @@ mod tests {
         )
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "The pipe observer must borrow the original std Child from its spawn owner"
-    )]
-    fn spawn_image(image: &Path, session: &WindowsCoverageTaskCompletion, role: &str) -> Child {
+    fn helper_command(
+        image: &Path,
+        session: &WindowsCoverageTaskCompletion,
+        role: &str,
+    ) -> Command {
         let mut command = Command::new(image);
         command
             .args(["--exact", FIXTURE, "--nocapture"])
@@ -527,13 +601,23 @@ mod tests {
                 },
             )
             .env(ENDPOINT, &session.id)
-            .env(TASK_COMPLETION_TOKEN_ENV, session.helper_token())
-            .stdout(Stdio::null());
+            .env(TASK_COMPLETION_TOKEN_ENV, session.helper_token());
         if role == "wrong_token" {
             let expired = WindowsCoverageTaskCompletion::bind().expect("prior session");
             command.env(TASK_COMPLETION_TOKEN_ENV, expired.helper_token());
         }
-        command.spawn().expect("spawn helper")
+        command
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The pipe observer must borrow the original std Child from its spawn owner"
+    )]
+    fn spawn_image(image: &Path, session: &WindowsCoverageTaskCompletion, role: &str) -> Child {
+        helper_command(image, session, role)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn helper")
     }
 
     fn invocation(cwd: &Path, code: i32) -> TaskBuildInvocation {
@@ -588,6 +672,50 @@ mod tests {
                 .try_exists()
                 .expect("directory cleanup")
         );
+    }
+
+    #[test]
+    fn coverage_task_completion_binds_the_async_terminal_child_and_cross_checks_its_exit()
+    -> io::Result<()> {
+        smol::block_on(async {
+            for (code, mismatch) in [(0, false), (7, false), (0, true)] {
+                let directory = tempfile::tempdir()?;
+                let session = WindowsCoverageTaskCompletion::bind()?;
+                let report = CoverageTaskReportReservation::new(2)?;
+                let path = report.path();
+                let mut request = invocation(directory.path(), code);
+                request
+                    .arguments
+                    .push(path.to_str().expect("report path").to_owned());
+                let command = helper_command(&std::env::current_exe()?, &session, "helper");
+                let mut child = smol::process::Command::from(command)
+                    .stdout(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let actor = WindowsTaskActor::from_smol_child(&mut child)?;
+                let (receipt, actual) = futures_lite::future::zip(
+                    session.observe_terminal(actor, &request, report),
+                    child.status(),
+                )
+                .await;
+                let actual = actual?;
+                assert_eq!(actual.code(), Some(code));
+                assert!(WindowsTaskActor::from_smol_child(&mut child).is_err());
+                if mismatch {
+                    assert!(
+                        matches!(receipt?.verify_exit(ExitStatus::from_raw(7)), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+                    );
+                } else {
+                    let (_, output) = receipt?.verify_exit(actual)?;
+                    assert_eq!(
+                        output.map(|report| report.read()).transpose()?,
+                        (code == 0).then(|| b"{}".to_vec())
+                    );
+                }
+                assert_report_removed(&path);
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -702,7 +830,10 @@ mod tests {
                 > PIPE_BUFFER_BYTES as usize
         );
         let mut child = helper(&session, "helper");
-        let result = smol::block_on(session.wait_for_exit(&mut child, &request));
+        let result = smol::block_on(session.wait_for_exit(
+            &WindowsTaskActor::from_std_child(&child).expect("child handle"),
+            &request,
+        ));
         let actual = child.wait().expect("helper exit");
         assert!(result.expect("complete request").success());
         assert!(actual.success());
@@ -727,8 +858,10 @@ mod tests {
         std::fs::copy(std::env::current_exe().expect("image"), &copy).expect("copy fixture image");
         let session = WindowsCoverageTaskCompletion::bind().expect("bind");
         let mut child = spawn_image(&copy, &session, "helper");
-        let result =
-            smol::block_on(session.wait_for_exit(&mut child, &invocation(directory.path(), 0)));
+        let result = smol::block_on(session.wait_for_exit(
+            &WindowsTaskActor::from_std_child(&child).expect("child handle"),
+            &invocation(directory.path(), 0),
+        ));
         assert_eq!(child.wait().expect("helper exit").code(), Some(91));
         assert!(result.is_err());
         assert!(!directory.path().join("started").exists());
@@ -793,9 +926,10 @@ mod tests {
             let directory = tempfile::tempdir().expect("selected cwd");
             let session = WindowsCoverageTaskCompletion::bind().expect("bind");
             let mut child = helper(&session, "helper");
-            let result = smol::block_on(
-                session.wait_for_exit(&mut child, &invocation(directory.path(), code)),
-            );
+            let result = smol::block_on(session.wait_for_exit(
+                &WindowsTaskActor::from_std_child(&child).expect("child handle"),
+                &invocation(directory.path(), code),
+            ));
             let actual = child.wait().expect("reap helper");
             assert_eq!(result.expect("actual coverage receipt"), actual);
             assert_eq!(actual.code(), Some(code));
@@ -815,8 +949,10 @@ mod tests {
             let directory = tempfile::tempdir().expect("selected cwd");
             let session = WindowsCoverageTaskCompletion::bind().expect("bind");
             let mut child = helper(&session, role);
-            let result =
-                smol::block_on(session.wait_for_exit(&mut child, &invocation(directory.path(), 0)));
+            let result = smol::block_on(session.wait_for_exit(
+                &WindowsTaskActor::from_std_child(&child).expect("child handle"),
+                &invocation(directory.path(), 0),
+            ));
             let actual = child.wait().expect("reap helper");
             assert_eq!(
                 result.expect_err(role).kind(),
@@ -843,8 +979,10 @@ mod tests {
         let other = WindowsCoverageTaskCompletion::bind().expect("other endpoint");
         let mut expected = helper(&other, "helper");
         let mut wrong = helper(&session, "helper");
-        let result =
-            smol::block_on(session.wait_for_exit(&mut expected, &invocation(directory.path(), 0)));
+        let result = smol::block_on(session.wait_for_exit(
+            &WindowsTaskActor::from_std_child(&expected).expect("child handle"),
+            &invocation(directory.path(), 0),
+        ));
         drop(other);
         assert_eq!(wrong.wait().expect("wrong child exit").code(), Some(91));
         assert_eq!(
