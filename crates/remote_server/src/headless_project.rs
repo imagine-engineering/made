@@ -221,6 +221,61 @@ struct ActiveCoverageTask {
     cancellation: Option<futures::channel::oneshot::Sender<()>>,
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "rust-tools"
+))]
+#[derive(Debug, thiserror::Error)]
+enum CoveragePreparationError {
+    #[error("Starting the coverage pre-launch task")]
+    Unavailable,
+    #[error("Running the coverage pre-launch task")]
+    Failed,
+}
+
+#[cfg(rust_coverage_transport)]
+fn coverage_task_failure(error: anyhow::Error) -> CoverageFailure {
+    if error.is::<project::source_coverage::SourceCoverageSourceChanged>() {
+        return CoverageFailure::Stale;
+    }
+    if error.is::<project::cargo_workspace_store::HostCoveragePresetUnavailable>() {
+        log::debug!("Could not resolve the selected Coverage preset: {error:#}");
+        return CoverageFailure::PresetUnavailable;
+    }
+    log::warn!("Selected Coverage Task failed on its producing host: {error:#}");
+    // Only the failure category may cross the connection. The error chain can
+    // contain private task labels, arguments and absolute paths.
+    if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+        cause.kind() == std::io::ErrorKind::Interrupted && cause.raw_os_error().is_some()
+    }) {
+        return CoverageFailure::Interrupted;
+    }
+    match error.downcast_ref::<CoveragePreparationError>() {
+        Some(CoveragePreparationError::Unavailable) => CoverageFailure::PreLaunchUnavailable,
+        Some(CoveragePreparationError::Failed) => CoverageFailure::PreLaunchFailed,
+        None => CoverageFailure::HostFailed,
+    }
+}
+
+#[cfg(all(test, rust_coverage_transport, unix))]
+#[test]
+fn coverage_task_failure_distinguishes_host_interruption_from_observer_shutdown() {
+    let interrupted = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EINTR))
+        .context("Reading the report");
+    assert_eq!(
+        coverage_task_failure(interrupted),
+        CoverageFailure::Interrupted
+    );
+    let shutdown = std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "Task observer disconnected",
+    );
+    assert_eq!(
+        coverage_task_failure(shutdown.into()),
+        CoverageFailure::HostFailed
+    );
+}
+
 pub struct HeadlessAppState {
     pub session: AnyProtoClient,
     pub fs: Arc<dyn Fs>,
@@ -437,17 +492,7 @@ impl HeadlessProject {
             let Some(completed) = completed.filter(|_| active.cancellation.is_some()) else {
                 return Ok(CoverageOutcome::Cancelled(true));
             };
-            let completed = completed.map_err(|error| {
-                if error.is::<project::source_coverage::SourceCoverageSourceChanged>() {
-                    CoverageFailure::Stale
-                } else if error.is::<HostCoveragePresetUnavailable>() {
-                    log::debug!("Could not resolve the selected Coverage preset: {error:#}");
-                    CoverageFailure::PresetUnavailable
-                } else {
-                    log::warn!("Selected Coverage Task failed on its producing host: {error:#}");
-                    CoverageFailure::HostFailed
-                }
-            })?;
+            let completed = completed.map_err(coverage_task_failure)?;
             let response = host
                 .source_coverage_store
                 .read(cx)
@@ -555,8 +600,10 @@ impl HeadlessProject {
                     host.task_store.update(cx, |store, cx| {
                         store.run_host_coverage_prerequisite(&prerequisite, cx)
                     })
-                })??
-                .await?;
+                })?
+                .context(CoveragePreparationError::Unavailable)?
+                .await
+                .context(CoveragePreparationError::Failed)?;
                 prerequisite.revalidate().await?;
             }
             this.update(cx, |host, cx| {

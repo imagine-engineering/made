@@ -21092,7 +21092,8 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
                     "subcommand":"run",
                     "pre_launch_task":"This client Task must never run",
                     "environment":{"COVERAGE_PRESET_OWNER":"client"}
-                }}}
+                }, "failed-preparation":{"subcommand":"run"},
+                   "missing-preparation":{"subcommand":"run"}}}
             }"#,
                     cx,
                 )
@@ -21162,13 +21163,24 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
         preset_id: Some(preset.into()),
         ..run(operation_id, "fixture-bin")
     };
-    for (operation, preset) in [(93, "failed-preparation"), (94, "missing-preparation")] {
+    for (operation, preset, failure) in [
+        (
+            93,
+            "failed-preparation",
+            proto::RustCoverageTaskFailure::PreLaunchFailed,
+        ),
+        (
+            94,
+            "missing-preparation",
+            proto::RustCoverageTaskFailure::PreLaunchUnavailable,
+        ),
+    ] {
         require_failure(
             transport
                 .request(run_with_preset(operation, preset))
                 .await
                 .expect("before-launch failure response"),
-            proto::RustCoverageTaskFailure::HostFailed as i32,
+            failure as i32,
         );
     }
     let preparing =
@@ -21416,12 +21428,6 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
     any(target_os = "linux", target_os = "macos")
 ))]
 async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mut TestAppContext) {
-    use language_tools::language_tool_tree::{
-        ExpandAll, SelectFirst, SelectFirstChild, SelectNext,
-    };
-    use project::source_coverage::SourceCoverageStatus;
-    use std::time::Duration;
-
     cx.update(|cx| {
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         editor::init(cx);
@@ -21429,18 +21435,53 @@ async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mu
     });
     let (workspace, visual) = cx
         .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+    visual.update(|window, _| window.activate_a11y_for_test());
+    for (preset, diagnostic) in [
+        (
+            "missing-preparation",
+            Some(
+                "Run with Coverage failed: The host could not start the pre-launch task. Check the preset and task definition on the host.",
+            ),
+        ),
+        (
+            "failed-preparation",
+            Some(
+                "Run with Coverage failed: The pre-launch task failed on the host. Run that task separately to check its output.",
+            ),
+        ),
+        ("host-coverage", None),
+    ] {
+        run_native_cargo_panel_coverage(&workspace, preset, diagnostic, visual).await;
+    }
+    visual.deactivate_window();
+    workspace.update_in(visual, |_, window, _| window.remove_window());
+}
+
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
+async fn run_native_cargo_panel_coverage(
+    workspace: &Entity<workspace::Workspace>,
+    preset: &str,
+    diagnostic: Option<&str>,
+    visual: &mut gpui::VisualTestContext,
+) {
+    use language_tools::language_tool_tree::{
+        ExpandAll, SelectFirst, SelectFirstChild, SelectNext,
+    };
+    use project::source_coverage::SourceCoverageStatus;
+    use std::time::Duration;
+
     let async_window = visual.update(|window, cx| window.to_async(cx));
     let panel = cargo_ui::CargoPanel::load(workspace.downgrade(), async_window)
         .await
         .expect("load selected Cargo action panel");
-    visual.update(|_, cx| {
-        panel.update(cx, |panel, cx| {
-            panel.set_active_preset(Some("host-coverage".into()), Default::default(), cx);
-        });
+    panel.update(visual, |panel, cx| {
+        panel.set_active_preset(Some(preset.into()), Default::default(), cx);
     });
     workspace.update_in(visual, |workspace, window, cx| {
-        window.activate_a11y_for_test();
-        workspace.add_panel(panel, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
         workspace.toggle_panel_focus::<cargo_ui::CargoPanel>(window, cx);
     });
     let mut visible = false;
@@ -21494,7 +21535,9 @@ async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mu
         Some("Cargo target bin fixture-bin"),
         "keyboard navigation must select the executable"
     );
-    let coverage = project.read_with(visual, |project, _| project.source_coverage_store().clone());
+    let coverage = workspace.read_with(visual, |workspace, cx| {
+        workspace.project().read(cx).source_coverage_store().clone()
+    });
     let mut events = visual.events(&coverage);
     visual.dispatch_action(cargo_ui::RunWithCoverageSelected);
     let deadline = visual.background_executor.timer(Duration::from_secs(10));
@@ -21505,6 +21548,12 @@ async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mu
             if let Some(snapshot) = snapshot
                 && snapshot.status != SourceCoverageStatus::Loading
             {
+                if let Some(expected) = diagnostic {
+                    assert_eq!(snapshot.status, SourceCoverageStatus::Error);
+                    assert_eq!(snapshot.diagnostic.as_deref(), Some(expected));
+                    assert!(snapshot.files.is_empty());
+                    break;
+                }
                 assert_eq!(
                     snapshot.status,
                     SourceCoverageStatus::Current,
@@ -21535,10 +21584,11 @@ async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mu
             window.draw(cx).clear(cx);
             window.debug_a11y_tree_json().unwrap_or_default()
         });
-        panic!("the normal Cargo action did not publish coverage: {tree}");
+        panic!("the normal Cargo action did not publish coverage for {preset}: {tree}");
     }
-    visual.deactivate_window();
-    workspace.update_in(visual, |_, window, _| window.remove_window());
+    workspace.update_in(visual, |workspace, window, cx| {
+        workspace.remove_panel(&panel, window, cx)
+    });
 }
 
 #[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]

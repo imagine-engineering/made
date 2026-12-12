@@ -2410,6 +2410,15 @@ fn native_coverage_task_failure(failure: i32) -> anyhow::Error {
                 "The Coverage preset is unavailable on the producing host. Check its Cargo settings and named preset opt-in."
             )
         }
+        Some(RustCoverageTaskFailure::PreLaunchUnavailable) => anyhow::anyhow!(
+            "The host could not start the pre-launch task. Check the preset and task definition on the host."
+        ),
+        Some(RustCoverageTaskFailure::PreLaunchFailed) => anyhow::anyhow!(
+            "The pre-launch task failed on the host. Run that task separately to check its output."
+        ),
+        Some(RustCoverageTaskFailure::Interrupted) => anyhow::anyhow!(
+            "The host was interrupted. Check whether the task is still running before starting coverage again."
+        ),
         _ => anyhow::anyhow!("Coverage host reported an unknown Task failure"),
     }
 }
@@ -2422,6 +2431,20 @@ mod tests {
     use util::rel_path::RelPath;
 
     use super::*;
+
+    #[cfg(feature = "cargo-workspace")]
+    #[test]
+    fn rust_coverage_provider_interrupted_host_and_unknown_failures_are_distinct() {
+        assert_eq!(
+            native_coverage_task_failure(proto::RustCoverageTaskFailure::Interrupted as i32)
+                .to_string(),
+            "The host was interrupted. Check whether the task is still running before starting coverage again."
+        );
+        assert_eq!(
+            native_coverage_task_failure(i32::MAX).to_string(),
+            "Coverage host reported an unknown Task failure"
+        );
+    }
 
     fn resolve(path: &Path) -> Option<ProjectPath> {
         let relative = path.strip_prefix("/workspace").ok()?;
