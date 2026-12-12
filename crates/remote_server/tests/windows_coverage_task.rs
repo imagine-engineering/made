@@ -57,6 +57,28 @@ mod windows {
         let directory = tempfile::tempdir()?;
         fs::create_dir_all(directory.path().join("src/bin"))?;
         fs::create_dir(directory.path().join("target"))?;
+        // Only the explicit toolchain run needs a real Cargo installation and cargo-llvm-cov.
+        let selected =
+            env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--selected-cargo"));
+        if selected {
+            fs::write(
+                directory.path().join("Cargo.toml"),
+                include_bytes!(
+                    "../../project/test_data/rust_test_provider/physical-workspace/Cargo.toml"
+                ),
+            )?;
+            fs::write(
+                directory.path().join("Cargo.lock"),
+                include_bytes!(
+                    "../../project/test_data/rust_test_provider/physical-workspace/Cargo.lock"
+                ),
+            )?;
+            fs::write(directory.path().join(".gitignore"), "/target/\n")?;
+            fs::write(
+                directory.path().join("src/bin/second.rs"),
+                "compile_error!(\"Unselected binary\");\n",
+            )?;
+        }
         fs::write(
             directory.path().join(SOURCE),
             include_bytes!(
@@ -115,6 +137,7 @@ mod windows {
         let result = cx.foreground_executor().block_test(check_host(
             &host,
             directory.path(),
+            selected,
             &mut cx.to_async(),
         ));
         cx.quit();
@@ -124,6 +147,7 @@ mod windows {
     async fn check_host(
         host: &gpui::Entity<HeadlessProject>,
         root: &Path,
+        selected: bool,
         cx: &mut gpui::AsyncApp,
     ) -> Result<()> {
         let worktrees = host.read_with(cx, |host, _| host.worktree_store.clone());
@@ -139,6 +163,10 @@ mod windows {
                     .map(|tree| tree.scan_complete())
             })?
             .await;
+        if selected {
+            let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
+            return check_selected_cargo(host, worktree_id, cx).await;
+        }
         let mut generation = None;
         for (scenario, expected) in [
             ("failed", SourceCoverageStatus::Error),
@@ -234,6 +262,98 @@ mod windows {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn check_selected_cargo(
+        host: &gpui::Entity<HeadlessProject>,
+        worktree_id: project::WorktreeId,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<()> {
+        use project::ProjectPath;
+        use project::cargo_workspace::{CargoTargetKind, CargoWorkspaceKey};
+        use project::cargo_workspace_store::{
+            CargoCoverageSelection, HostCoveragePresetUnavailable,
+        };
+        use util::rel_path::RelPath;
+
+        let mut selection = CargoCoverageSelection {
+            workspace: CargoWorkspaceKey {
+                root: ProjectPath {
+                    worktree_id,
+                    path: RelPath::empty_arc(),
+                },
+            },
+            package_manifest: ProjectPath {
+                worktree_id,
+                path: RelPath::from_unix_str("Cargo.toml")?.into_arc(),
+            },
+            target_kind: CargoTargetKind::Binary,
+            target_name: "--output-path".into(),
+            preset_id: None,
+        };
+        let rejected = host
+            .update(cx, |host, cx| {
+                host.run_selected_host_coverage_task(selection.clone(), cx)
+            })?
+            .await
+            .err()
+            .context("Accepted an absent target")?;
+        ensure!(
+            rejected
+                .to_string()
+                .contains("Coverage target is no longer available"),
+            "Unexpected selector error: {rejected:#}. Cargo diagnostics: {:?}",
+            host.read_with(cx, |host, cx| {
+                host.cargo_workspace_store
+                    .read(cx)
+                    .cached_snapshot(cx)
+                    .map(|(snapshot, _)| snapshot.failures.clone())
+            })
+        );
+        selection.target_name = "fixture-bin".into();
+        selection.preset_id = Some("named".into());
+        let rejected = host
+            .update(cx, |host, cx| {
+                host.run_selected_host_coverage_task(selection.clone(), cx)
+            })
+            .err()
+            .context("Accepted a preset without confined settings reads")?;
+        ensure!(
+            rejected.is::<HostCoveragePresetUnavailable>(),
+            "Unexpected preset error: {rejected:#}"
+        );
+        ensure!(host.read_with(cx, |host, cx| {
+            host.source_coverage_store
+                .read(cx)
+                .cached_snapshots()
+                .next()
+                .is_none()
+        }));
+        selection.preset_id = None;
+        let snapshot = host
+            .update(cx, |host, cx| {
+                host.run_selected_host_coverage_task(selection, cx)
+            })?
+            .await?;
+        ensure!(
+            snapshot.status == SourceCoverageStatus::Current,
+            "Unexpected coverage: {snapshot:?}"
+        );
+        let [file] = snapshot.files.as_slice() else {
+            anyhow::bail!("Expected only the selected binary")
+        };
+        ensure!(
+            file.path.worktree_id == worktree_id
+                && file.path.path.as_std_path() == Path::new(SOURCE)
+        );
+        ensure!(file.covered_lines == 3 && file.uncovered_lines == 0);
+        ensure!(host.read_with(cx, |host, cx| {
+            host.source_coverage_store
+                .read(cx)
+                .cached_snapshots()
+                .any(|cached| cached == &snapshot)
+        }));
         Ok(())
     }
 }

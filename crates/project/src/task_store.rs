@@ -1477,7 +1477,7 @@ fn admit_coverage_task_sources(
     )
 ))]
 impl TaskStore {
-    #[cfg(all(unix, feature = "cargo-workspace"))]
+    #[cfg(feature = "cargo-workspace")]
     async fn refresh_coverage_output_directory(
         worktrees: &Entity<WorktreeStore>,
         directory: &Path,
@@ -1510,7 +1510,7 @@ impl TaskStore {
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "cargo-workspace"))]
+    #[cfg(feature = "cargo-workspace")]
     pub fn run_host_coverage_prerequisite(
         &self,
         prerequisite: &crate::cargo_workspace_store::HostCoveragePrerequisite,
@@ -1576,6 +1576,9 @@ impl TaskStore {
             .worktree_for_id(path.worktree_id, cx)
             .filter(|worktree| worktree.read(cx).is_visible() && worktree.read(cx).is_local())
             .context("Coverage before-launch Task requires a visible local worktree")?;
+        let filesystem = worktrees
+            .fs()
+            .context("Coverage host filesystem is unavailable")?;
         let root = worktree.read(cx).abs_path().to_path_buf();
         anyhow::ensure!(
             directory.starts_with(&root),
@@ -1613,7 +1616,7 @@ impl TaskStore {
             let (_trust, _feature) = (trust, feature);
             let result = async {
                 anyhow::ensure!(
-                    smol::fs::canonicalize(&directory).await? == directory,
+                    filesystem.canonicalize(&directory).await? == directory,
                     "Coverage before-launch Task directory changed before launch"
                 );
                 let builder = cx.update(|cx| {
@@ -1663,7 +1666,7 @@ impl TaskStore {
                         Some(completed),
                         cx,
                         Vec::new(),
-                        util::paths::PathStyle::Unix,
+                        util::paths::PathStyle::local(),
                     ))
                 })?;
                 let builder = builder.await?;
