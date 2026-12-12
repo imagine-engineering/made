@@ -7,7 +7,7 @@ use feature_flags::{
 };
 use gpui::{
     Action, Anchor, App, AsyncWindowContext, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, Pixels, Point, Render, ScrollStrategy, Subscription,
+    FocusHandle, Focusable, IntoElement, Pixels, Point, Render, Role, ScrollStrategy, Subscription,
     TaskExt as _, WeakEntity, Window, actions, anchored, deferred, div,
 };
 use language_tools::language_tool_tree::{
@@ -25,7 +25,7 @@ use project::{
     cargo_workspace_store::{CargoWorkspaceRemoteError, CargoWorkspaceRemoteErrorKind},
 };
 use settings::{DockSide, Settings, SettingsLocation, SettingsStore};
-use ui::{ContextMenu, IconName, Tooltip, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, IconName, Tooltip, prelude::*};
 use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
     Panel, Workspace,
@@ -1961,45 +1961,36 @@ impl CargoPanel {
             return;
         }
         let panel = cx.entity();
-        let presets = self
-            .preset_settings(cx)
-            .presets
-            .values()
-            .map(|preset| (preset.id.clone(), preset.label.clone()))
+        let active_preset = self.preset_state.active_preset_id.as_deref();
+        let presets = self.preset_settings(cx).presets.values();
+        let choices = std::iter::once((None, "Cargo default".to_string()))
+            .chain(presets.map(|preset| {
+                (
+                    Some(preset.id.clone()),
+                    format!("{} ({})", preset.label, preset.id),
+                )
+            }))
             .collect::<Vec<_>>();
         let menu = ContextMenu::build(window, cx, |mut menu, window, _| {
             menu = menu
                 .context(self.focus_handle.clone())
-                .header("Cargo preset")
-                .entry(
-                    "Cargo default",
-                    None,
-                    window.handler_for(&panel, |panel, _, cx| {
-                        panel.set_active_preset(None, CargoSafeSelectionState::default(), cx);
-                    }),
-                );
-            for (identifier, label) in presets {
-                menu = menu.entry(
-                    format!("{label} ({identifier})"),
-                    None,
-                    window.handler_for(&panel, move |panel, _, cx| {
-                        panel.set_active_preset(
-                            Some(identifier.clone()),
-                            CargoSafeSelectionState::default(),
-                            cx,
-                        );
-                    }),
+                .header("Cargo preset");
+            for (identifier, label) in choices {
+                menu = menu.item(
+                    ContextMenuEntry::new(label)
+                        .radio(IconPosition::Start, identifier.as_deref() == active_preset)
+                        .handler(window.handler_for(&panel, move |panel, _, cx| {
+                            panel.set_active_preset(
+                                identifier.clone(),
+                                CargoSafeSelectionState::default(),
+                                cx,
+                            );
+                        })),
                 );
             }
             menu
         });
-        window.focus(&menu.focus_handle(cx), cx);
-        let subscription = cx.subscribe(&menu, |panel, _, _: &DismissEvent, cx| {
-            panel.context_menu.take();
-            cx.notify();
-        });
-        self.context_menu = Some((menu, window.mouse_position(), subscription));
-        cx.notify();
+        self.show_menu(menu, window.mouse_position(), window, cx);
     }
 
     fn deploy_context_menu(
@@ -2126,11 +2117,28 @@ impl CargoPanel {
             .action("Expand All", Box::new(language_tool_tree::ExpandAll))
             .action("Collapse All", Box::new(language_tool_tree::CollapseAll))
         });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    fn show_menu(
+        &mut self,
+        menu: Entity<ContextMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&menu.focus_handle(cx), cx);
-        let subscription = cx.subscribe(&menu, |panel, _, _: &DismissEvent, cx| {
-            panel.context_menu.take();
-            cx.notify();
-        });
+        let subscription = cx.subscribe_in(
+            &menu,
+            window,
+            |panel, menu, _: &DismissEvent, window, cx| {
+                if menu.focus_handle(cx).contains_focused(window, cx) {
+                    window.focus(&panel.focus_handle, cx);
+                }
+                panel.context_menu.take();
+                cx.notify();
+            },
+        );
         self.context_menu = Some((menu, position, subscription));
         cx.notify();
     }
@@ -2243,6 +2251,8 @@ impl Render for CargoPanel {
         let context_panel = cx.weak_entity();
         v_flex()
             .id("cargo-panel")
+            .role(Role::Group)
+            .aria_label("Cargo")
             .key_context("CargoPanel")
             .track_focus(&self.focus_handle)
             .size_full()
@@ -3197,14 +3207,40 @@ mod tests {
             panel.input_snapshot = Some(source.clone());
             panel.last_snapshot = Some(source);
         });
-        let menu = panel.update_in(cx, |panel, window, cx| {
-            panel.deploy_preset_menu(window, cx);
-            panel.context_menu.as_ref().expect("preset menu").0.clone()
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.activate_a11y_for_test();
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<CargoPanel>(window, cx);
         });
+        let open_menu = |cx: &mut gpui::VisualTestContext, default_selected: bool| {
+            let menu = panel.update_in(cx, |panel, window, cx| {
+                panel.deploy_preset_menu(window, cx);
+                panel.context_menu.as_ref().expect("preset menu").0.clone()
+            });
+            menu.read_with(cx, |menu, _| {
+                let entries = menu.accessibility_contracts();
+                assert_eq!(entries.len(), 2);
+                assert!(entries.iter().all(|entry| entry.role == "menu-item-radio"));
+                let checked = entries
+                    .iter()
+                    .map(|entry| entry.checked)
+                    .collect::<Vec<_>>();
+                assert_eq!(checked, [Some(default_selected), Some(!default_selected)]);
+            });
+            menu
+        };
+        let menu = open_menu(cx, true);
         menu.update_in(cx, |menu, window, cx| {
+            assert!(menu.focus_handle(cx).is_focused(window));
             menu.select_first(&menu::SelectFirst, window, cx);
             menu.select_next(&menu::SelectNext, window, cx);
             menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.update(|window, cx| {
+            assert!(
+                panel.focus_handle(cx).is_focused(window),
+                "preset confirmation should return keyboard focus to Cargo"
+            );
         });
         panel.read_with(cx, |panel, cx| {
             assert_eq!(
@@ -3286,10 +3322,32 @@ mod tests {
                 Some("release")
             );
         });
-        let menu = panel.update_in(cx, |panel, window, cx| {
-            panel.deploy_preset_menu(window, cx);
-            panel.context_menu.as_ref().expect("preset menu").0.clone()
+        let menu = open_menu(cx, false);
+        menu.update_in(cx, |menu, window, cx| {
+            menu.cancel(&menu::Cancel, window, cx)
         });
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).is_focused(window));
+            window.draw(cx).clear(cx);
+            let data = window.debug_a11y_tree_json().expect("active tree");
+            let tree: serde_json::Value = serde_json::from_str(&data).expect("valid tree");
+            let focused = tree["active_descendant_focus"]
+                .as_str()
+                .expect("focus returns to selected Cargo row");
+            let row = &tree["nodes"][focused]["aria"];
+            assert_eq!(row["role"], "TreeItem");
+            assert_eq!(row["label"], "Cargo workspace fixture");
+        });
+
+        let menu = open_menu(cx, false);
+        let elsewhere = cx.update(|_, cx| workspace.read(cx).active_pane().focus_handle(cx));
+        menu.update_in(cx, |menu, window, cx| {
+            window.focus(&elsewhere, cx);
+            menu.cancel(&menu::Cancel, window, cx);
+        });
+        cx.update(|window, cx| assert!(elsewhere.contains_focused(window, cx)));
+
+        let menu = open_menu(cx, false);
         menu.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx);
             menu.confirm(&menu::Confirm, window, cx);
@@ -5404,6 +5462,38 @@ fn main() {
                 .expect("actual indexed output parent");
             assert!(entry.is_dir() && entry.is_ignored && !entry.is_private && !entry.is_external);
         });
+        let (discovery, filesystem, worktree) = project.read_with(cx, |project, cx| {
+            (
+                project.rust_test_provider_store().clone(),
+                project.fs().clone(),
+                project
+                    .worktrees(cx)
+                    .find(|tree| tree.read(cx).id() == worktree_id)
+                    .expect("original selected Worktree"),
+            )
+        });
+        // Trust schedules discovery on the same Cargo store. Its refresh can supersede
+        // the fixture's metadata generation before that result enters the cache.
+        {
+            let deadline = cx.background_executor.timer(Duration::from_secs(10));
+            let initial_index = async {
+                while !discovery.read_with(cx, |store, _| store.discovery_idle_for_test())
+                    || worktree.read_with(cx, |tree, _| tree.scan_id() != tree.completed_scan_id())
+                {
+                    cx.background_executor
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+            };
+            futures::pin_mut!(initial_index);
+            assert!(
+                matches!(
+                    futures::future::select(initial_index, deadline).await,
+                    futures::future::Either::Left(_)
+                ),
+                "Initial discovery and worktree scan did not settle before Cargo metadata"
+            );
+        }
         let manifest = ProjectPath {
             worktree_id,
             path: Arc::from(RelPath::from_unix_str("Cargo.toml").expect("manifest")),
@@ -5509,16 +5599,6 @@ fn main() {
             panel.accept_snapshot(panel.host.refresh_generation(), snapshot, cx)
         });
         cx.run_until_parked();
-        let (discovery, filesystem, worktree) = project.read_with(cx, |project, cx| {
-            (
-                project.rust_test_provider_store().clone(),
-                project.fs().clone(),
-                project
-                    .worktrees(cx)
-                    .find(|tree| tree.read(cx).id() == worktree_id)
-                    .expect("original selected Worktree"),
-            )
-        });
         workspace.update_in(cx, |workspace, window, cx| {
             workspace
                 .focus_panel::<CargoPanel>(window, cx)
