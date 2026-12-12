@@ -650,12 +650,12 @@ impl CanvasScrollbar {
             return None;
         }
         let bar = |vertical, span: f64, fraction: f64, position: f64, multiplier| {
-            let track = span;
+            let track = span - 2. * SCROLLBAR_WIDTH;
             let length = (track * fraction).max(1.);
             let travel = track - length;
             Self {
                 vertical,
-                start: position.clamp(0., 1.) * travel,
+                start: SCROLLBAR_WIDTH + position.clamp(0., 1.) * travel,
                 length,
                 travel,
                 multiplier,
@@ -669,6 +669,23 @@ impl CanvasScrollbar {
 
     fn direction(&self) -> DVec2 {
         if self.vertical { DVec2::Y } else { DVec2::X }
+    }
+
+    pub fn arrow(&self, pointer: DVec2, size: DVec2) -> Option<DVec2> {
+        let axis = self.direction();
+        let across = DVec2::ONE - axis;
+        let offset = (pointer - size).dot(across);
+        let along = pointer.dot(axis);
+        let span = size.dot(axis);
+        if !(0. ..=SCROLLBAR_WIDTH).contains(&offset) || !(0. ..=span).contains(&along) {
+            None
+        } else if along < SCROLLBAR_WIDTH {
+            Some(axis * size)
+        } else if along >= span - SCROLLBAR_WIDTH {
+            Some(-axis * size)
+        } else {
+            None
+        }
     }
 
     pub fn page(&self, pointer: DVec2, size: DVec2) -> Option<DVec2> {
@@ -685,7 +702,8 @@ impl CanvasScrollbar {
 
     pub fn pan_delta(&self, delta: DVec2) -> DVec2 {
         let axis = self.direction();
-        let movement = delta.dot(axis).clamp(-self.start, self.travel - self.start);
+        let position = self.start - SCROLLBAR_WIDTH;
+        let movement = delta.dot(axis).clamp(-position, self.travel - position);
         -axis * movement / self.travel * self.multiplier
     }
 }

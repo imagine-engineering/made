@@ -1741,8 +1741,15 @@ enum SavedScenePick {
 }
 
 enum CameraGesture {
-    Scrollbar(CanvasScrollbar),
-    Page,
+    Scrollbar {
+        bar: CanvasScrollbar,
+        camera: DocumentNavigation,
+    },
+    ScrollPress {
+        bar: CanvasScrollbar,
+        arrow: Option<DVec2>,
+        _repeat: Task<()>,
+    },
     Pan,
     Tilt,
     Zoom {
@@ -4486,17 +4493,49 @@ impl GraphiteDocumentItem {
         canvas.gradient_drag = None;
         canvas.gradient_stop_selection = None;
         canvas.gradient_stop_form = None;
-        let page = scrollbar.and_then(|bar| {
-            bar.page(
-                logical_vector(event.position - pane.origin),
-                canvas.target?.logical_size(),
-            )
-        });
+        let mut shift = None;
         let gesture = if let Some(bar) = scrollbar {
-            if page.is_some() {
-                CameraGesture::Page
+            let Some(target) = canvas.target else {
+                return;
+            };
+            let size = target.logical_size();
+            let pointer = logical_vector(event.position - pane.origin);
+            let arrow = bar.arrow(pointer, size);
+            shift = arrow
+                .map(|page| page * 0.05)
+                .or_else(|| bar.page(pointer, size));
+            if shift.is_some() {
+                let interval = if arrow.is_some() { 10 } else { 72 };
+                let repeat = cx.spawn_in(window, async move |item, cx| {
+                    let mut delay = 400;
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(delay))
+                            .await;
+                        match item
+                            .update_in(cx, |item, window, cx| item.repeat_scene_scroll(window, cx))
+                        {
+                            Ok(true) => delay = interval,
+                            Ok(false) => break,
+                            Err(error) => {
+                                log::debug!(
+                                    "Stopped repeating Canvas scroll after window closed: {error}"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                });
+                CameraGesture::ScrollPress {
+                    bar,
+                    arrow,
+                    _repeat: repeat,
+                }
             } else {
-                CameraGesture::Scrollbar(bar)
+                CameraGesture::Scrollbar {
+                    bar,
+                    camera: navigation,
+                }
             }
         } else if event.button == gpui::MouseButton::Middle || canvas.navigate_space {
             CameraGesture::Pan
@@ -4516,7 +4555,7 @@ impl GraphiteDocumentItem {
             original_camera: navigation,
             original_override: canvas.camera_override,
         });
-        if let Some((delta, target)) = page.zip(canvas.target)
+        if let Some((delta, target)) = shift.zip(canvas.target)
             && let Some(camera) = navigation.pan_by(target.logical_size(), delta)
         {
             canvas.camera_override = Some(camera);
@@ -4528,6 +4567,65 @@ impl GraphiteDocumentItem {
         self.focus_handle.focus(window, cx);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn repeat_scene_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(canvas) = &mut self.scene_canvas else {
+            return false;
+        };
+        let Some((target, navigation)) = canvas.target.zip(canvas.navigation) else {
+            return false;
+        };
+        let Some(pan) = canvas.pan.as_mut() else {
+            return false;
+        };
+        let CameraGesture::ScrollPress { bar, arrow, .. } = &pan.gesture else {
+            return false;
+        };
+        if !Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
+            || canvas.pane_bounds.get() != Some(pan.pane)
+            || SavedSceneTarget::measure(pan.pane.size, window.scale_factor()) != Some(target)
+        {
+            self.finish_scene_pan(true, window, cx);
+            return false;
+        }
+        // Replacing an unfinished render on every 10 ms tick can starve the
+        // preview and let page repeats pass the pointer using a stale thumb.
+        match canvas.frame {
+            SavedSceneFrame::Pending { .. } => return true,
+            SavedSceneFrame::Ready(_) => {}
+            _ => return false,
+        }
+        let size = target.logical_size();
+        let delta = if let Some(page) = arrow {
+            *page * 0.01
+        } else {
+            let Some([horizontal, vertical]) = canvas
+                .snapping_document
+                .as_deref()
+                .and_then(|document| CanvasScrollbar::pair(document, size))
+            else {
+                return false;
+            };
+            let bar = if bar.vertical { vertical } else { horizontal };
+            let Some(delta) = bar.page(logical_vector(pan.start - pan.pane.origin), size) else {
+                pan.gesture = CameraGesture::Scrollbar {
+                    bar,
+                    camera: navigation,
+                };
+                return false;
+            };
+            delta
+        };
+        let Some(camera) = navigation.pan_by(size, delta) else {
+            return false;
+        };
+        canvas.camera_override = Some(camera);
+        if let Some(view) = &mut canvas.navigation {
+            view.camera = camera;
+        }
+        self.update_scene_canvas(Some(target), true, window, cx);
+        true
     }
 
     fn move_scene_pan(
@@ -4555,8 +4653,16 @@ impl GraphiteDocumentItem {
         let viewport = target.logical_size();
         let navigation = pan.original_camera;
         let camera = match &mut pan.gesture {
-            CameraGesture::Page => None,
-            CameraGesture::Scrollbar(bar) => navigation.pan_by(
+            CameraGesture::ScrollPress { bar, arrow, .. } => {
+                if arrow.is_some()
+                    && bar.arrow(logical_vector(event.position - pan.pane.origin), viewport)
+                        != *arrow
+                {
+                    self.finish_scene_pan(false, window, cx);
+                }
+                return;
+            }
+            CameraGesture::Scrollbar { bar, camera } => camera.pan_by(
                 viewport,
                 bar.pan_delta(logical_vector(event.position - pan.start)),
             ),
@@ -13891,6 +13997,25 @@ impl GraphiteDocumentItem {
                         .bottom(px(2.))
                         .debug_selector(|| "GRAPHITE-GDD-THUMB-X".into()),
                 )
+        };
+        let arrow = |icon| {
+            div()
+                .absolute()
+                .size(width)
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|style| style.bg(colors.element_hover))
+                .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
+        };
+        let track = if bar.vertical {
+            track
+                .child(arrow(IconName::ChevronUp).top_0())
+                .child(arrow(IconName::ChevronDown).bottom_0())
+        } else {
+            track
+                .child(arrow(IconName::ChevronLeft).left_0())
+                .child(arrow(IconName::ChevronRight).right_0())
         };
         track.on_mouse_down(
             gpui::MouseButton::Left,
@@ -61435,14 +61560,47 @@ pub(crate) mod tests {
             assert_eq!(before.tilt(), after.tilt());
         }
         let track = window.debug_bounds("GRAPHITE-GDD-SCROLL-X").expect("track");
+        let arrow = gpui::point(track.left() + px(6.), track.center().y);
+        let before = view(window);
+        window.simulate_mouse_down(arrow, left, Default::default());
+        let clicked = view(window);
+        assert!(clicked.pan.x > before.pan.x);
+        let advance = |window: &mut gpui::VisualTestContext, millis| {
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(millis));
+            view(window)
+        };
+        assert_eq!(advance(window, 399), clicked);
+        let repeated = advance(window, 1);
+        assert!(
+            ((repeated.pan.x - clicked.pan.x) / (clicked.pan.x - before.pan.x) - 0.2).abs() < 1e-6
+        );
+        let held = advance(window, 10);
+        assert!(held.pan.x > repeated.pan.x);
+        window.simulate_mouse_up(arrow, left, Default::default());
+        assert_eq!(advance(window, 400), held);
+        let other = gpui::point(track.right() - px(6.), track.center().y);
+        window.simulate_mouse_down(other, left, Default::default());
+        let reversed = view(window);
+        assert!(reversed.pan.x < held.pan.x);
+        window.simulate_mouse_move(track.center(), Some(left), Default::default());
+        assert_eq!(advance(window, 400), reversed);
+        window.simulate_mouse_up(track.center(), left, Default::default());
         let start = gpui::point(track.left() + px(24.), track.center().y);
         let before = view(window);
         window.simulate_mouse_down(start, left, Default::default());
         let paged = view(window);
         assert!(paged.pan.x > before.pan.x);
+        assert_eq!(advance(window, 399), paged);
+        let repeated = advance(window, 1);
+        assert!(repeated.pan.x > paged.pan.x);
+        assert_eq!(advance(window, 71), repeated);
+        assert!(advance(window, 1).pan.x > repeated.pan.x);
         window.simulate_keystrokes("escape");
         window.simulate_mouse_up(start, left, Default::default());
         assert_eq!(view(window), before);
+        assert_eq!(advance(window, 400), before);
         assert_eq!(
             filesystem
                 .load_bytes(&path)
