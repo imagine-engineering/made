@@ -339,6 +339,184 @@ fn mix_color_gamma_srgb_boundary_matches_original_channels_and_mode_opacity() {
 }
 
 #[test]
+fn at_gra_node_181_184_185_186_187_189_192_193_nc23_string_operations() {
+    use crate::evaluate::StringOperation;
+    use graphite_graph_craft::document::{
+        DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+    };
+    use graphite_std::text_nodes::{
+        string_find_index, string_occurrences, string_pad, string_repeat, string_replace,
+        string_slice, string_to_number, string_truncate,
+    };
+    let text = |s: &str| NodeInput::value(TaggedValue::String(s.into()), false);
+    let flag = |v| NodeInput::value(TaggedValue::Bool(v), false);
+    let integer = |v| NodeInput::value(TaggedValue::Integer(v), false);
+    let number = |v| NodeInput::value(TaggedValue::Number(v), false);
+    let evaluate = |identifier, inputs| {
+        let node = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(identifier),
+            inputs,
+            ..Default::default()
+        };
+        let operation = StringOperation::from_node(&node).expect("pinned identifier");
+        futures::executor::block_on(operation.evaluate(&node, 64))
+    };
+    for (substring, from_end, expected) in [
+        ("界", false, 1.),
+        ("界", true, 3.),
+        ("", true, 4.),
+        ("", false, 0.),
+        ("absent", false, -1.),
+    ] {
+        assert_eq!(
+            evaluate(
+                string_find_index::IDENTIFIER,
+                vec![text("👩‍💻界e\u{301}界"), text(substring), flag(from_end)]
+            ),
+            Ok(TaggedValue::Number(expected))
+        );
+    }
+    for (substring, overlap, expected) in [
+        ("ππ", true, 3.),
+        ("ππ", false, 2.),
+        ("ππx", true, 0.),
+        ("", true, 0.),
+    ] {
+        assert_eq!(
+            evaluate(
+                string_occurrences::IDENTIFIER,
+                vec![text("ππππ"), text(substring), flag(overlap)]
+            ),
+            Ok(TaggedValue::Number(expected))
+        );
+    }
+    for (length, pad, delimiter, end, result) in [
+        (4, "ab", ".", false, "aba7.25"),
+        (4, "0", ".", true, "7.2500"),
+        (4, "#", "", false, "7.25"),
+        (5, "", "", true, "7.25"),
+    ] {
+        assert_eq!(
+            evaluate(
+                string_pad::IDENTIFIER,
+                vec![
+                    text("7.25"),
+                    integer(length),
+                    text(pad),
+                    text(delimiter),
+                    flag(end)
+                ]
+            ),
+            Ok(TaggedValue::String(result.into()))
+        );
+    }
+    for (escaping, expected) in [(true, "x\nx"), (false, r"x\nx")] {
+        assert_eq!(
+            evaluate(
+                string_repeat::IDENTIFIER,
+                vec![text("x"), integer(2), text(r"\n"), flag(escaping)]
+            ),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for (from, to, expected) in [("π", "界", "界界"), ("", "-", "-π-π-"), ("ππ", "", "")] {
+        assert_eq!(
+            evaluate(
+                string_replace::IDENTIFIER,
+                vec![text("ππ"), text(from), text(to)]
+            ),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for (start, end, expected) in [
+        (1, 0, "👩‍💻π"),
+        (-2, -1, "👩‍💻"),
+        (3, 2, ""),
+        (i64::MIN, i64::MAX, "e\u{301}👩‍💻π"),
+    ] {
+        assert_eq!(
+            evaluate(
+                string_slice::IDENTIFIER,
+                vec![text("e\u{301}👩‍💻π"), integer(start), integer(end)]
+            ),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for (length, expected) in [(0, ""), (1, "."), (2, ".."), (3, "👩‍💻.."), (4, "👩‍💻πab")]
+    {
+        assert_eq!(
+            evaluate(
+                string_truncate::IDENTIFIER,
+                vec![text("👩‍💻πab"), integer(length), text("..")]
+            ),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for (input, expected) in [("  1e-3 ", 0.001), ("∞", f64::INFINITY), ("bad", -4.5)] {
+        assert_eq!(
+            evaluate(
+                string_to_number::IDENTIFIER,
+                vec![text(input), number(-4.5)]
+            ),
+            Ok(TaggedValue::Number(expected))
+        );
+    }
+    for count in [0, -1, 65, i64::MAX] {
+        assert!(
+            evaluate(
+                string_repeat::IDENTIFIER,
+                vec![text(""), integer(count), text(""), flag(false)]
+            )
+            .is_err()
+        );
+    }
+    for length in [-1, i64::MAX] {
+        assert!(
+            evaluate(
+                string_pad::IDENTIFIER,
+                vec![text("x"), integer(length), text("#"), text(""), flag(false)]
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        evaluate(
+            string_truncate::IDENTIFIER,
+            vec![text("x"), integer(-1), text("")]
+        )
+        .is_err()
+    );
+    assert!(
+        evaluate(
+            string_slice::IDENTIFIER,
+            vec![text("x"), number(1.), integer(1)]
+        )
+        .is_err()
+    );
+    assert!(
+        evaluate(
+            string_to_number::IDENTIFIER,
+            vec![text("x"), number(f64::NAN)]
+        )
+        .is_err()
+    );
+    assert!(
+        evaluate(
+            string_replace::IDENTIFIER,
+            vec![text(&"a".repeat(30)), text(""), text(&"b".repeat(30))]
+        )
+        .is_err()
+    );
+    assert!(
+        evaluate(
+            string_find_index::IDENTIFIER,
+            vec![NodeInput::node(NodeId(9), 0), text(""), flag(true)]
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn at_gra_node_178_179_180_183_188_191_nc23_literal_string_outputs() {
     use crate::evaluate::StringOperation;
     use graphite_graph_craft::document::{

@@ -555,6 +555,8 @@ pub enum GddArchiveError {
     GraphStringPreview(&'static str),
     #[error("String inputs must total at most {MAX_PREVIEW_VALUES} UTF-8 bytes.")]
     GraphStringInputTooLong,
+    #[error("Invalid Graphite string input. {0}")]
+    InvalidGraphStringInput(&'static str),
     #[error("Graphite preview requires a supported numeric graph with literal inputs.")]
     UnsupportedGraphNumericPreview,
     #[error("The selected Graphite numeric graph has a cycle.")]
@@ -7055,14 +7057,16 @@ pub struct GddGraphInputPort {
     pub source: Option<GddGraphPortSource>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum GddStringValue {
+    Integer(i64),
+    Number(f64),
     DefaultText,
     Text(String),
     Flag(bool),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GddStringInput {
     pub name: &'static str,
     pub value: GddStringValue,
@@ -7076,6 +7080,8 @@ impl GddStringInput {
             GddStringValue::DefaultText => {
                 return NodeInput::type_default(graphite_core_types::list!(String), self.exposed);
             }
+            GddStringValue::Integer(value) => TaggedValue::Integer(*value),
+            GddStringValue::Number(value) => TaggedValue::Number(*value),
             GddStringValue::Text(value) => TaggedValue::String(value.clone()),
             GddStringValue::Flag(value) => TaggedValue::Bool(*value),
         };
@@ -7124,6 +7130,12 @@ fn string_inputs(document: &DocumentNode) -> Option<Vec<GddStringInput>> {
                 ) => {
                     remaining = remaining.checked_sub(value.len())?;
                     GddStringValue::Text(value.clone())
+                }
+                (TaggedValue::Integer(_), TaggedValue::Integer(value)) => {
+                    GddStringValue::Integer(*value)
+                }
+                (TaggedValue::Number(_), TaggedValue::Number(value)) if value.is_finite() => {
+                    GddStringValue::Number(*value)
                 }
                 (TaggedValue::Bool(_), TaggedValue::Bool(value)) => GddStringValue::Flag(*value),
                 _ => return None,
@@ -20511,6 +20523,9 @@ impl InspectedGddV1 {
         budget: GddArchiveBudget,
     ) -> Result<Self, GddArchiveError> {
         self.check_node_edit_target(node)?;
+        let operation = node
+            .string_operation
+            .ok_or(GddArchiveError::StaleGraphNode)?;
         let original = node.string_inputs();
         let path = &node.network_path;
         let mut interface = self.runtime_graph().await?.into_interface()?;
@@ -20529,6 +20544,17 @@ impl InspectedGddV1 {
         let mut expected = BTreeSet::new();
         let mut remaining = MAX_PREVIEW_VALUES;
         for (index, (old, new)) in original.iter().zip(&inputs).enumerate() {
+            match &new.value {
+                GddStringValue::Integer(value) => operation
+                    .validate_integer(*value, MAX_PREVIEW_VALUES)
+                    .map_err(GddArchiveError::InvalidGraphStringInput)?,
+                GddStringValue::Number(value) if !value.is_finite() => {
+                    return Err(GddArchiveError::InvalidGraphStringInput(
+                        "Use a finite fallback number.",
+                    ));
+                }
+                _ => {}
+            }
             if let GddStringValue::Text(value) = &new.value {
                 remaining = remaining
                     .checked_sub(value.len())
@@ -20546,6 +20572,8 @@ impl InspectedGddV1 {
                         GddStringValue::DefaultText | GddStringValue::Text(_)
                     ) | (GddStringValue::Text(_), GddStringValue::Text(_))
                         | (GddStringValue::Flag(_), GddStringValue::Flag(_))
+                        | (GddStringValue::Integer(_), GddStringValue::Integer(_))
+                        | (GddStringValue::Number(_), GddStringValue::Number(_))
                 )
             {
                 return Err(GddArchiveError::GraphInputTypeChanged);
@@ -45426,10 +45454,14 @@ mod tests {
 
     #[test]
     fn at_gra_node_178_179_180_183_188_191_reopens_atomic_string_edits() {
-        use GddStringValue::{DefaultText, Flag, Text};
+        use GddStringValue::{DefaultText, Flag, Integer, Number, Text};
         use graphite_std::text_nodes::{
             string_concatenate, string_contains, string_escape, string_length, string_reverse,
             string_trim,
+        };
+        use graphite_std::text_nodes::{
+            string_find_index, string_occurrences, string_pad, string_repeat, string_replace,
+            string_slice, string_to_number, string_truncate,
         };
         futures::executor::block_on(async {
             let cases = [
@@ -45467,6 +45499,52 @@ mod tests {
                     string_trim::IDENTIFIER,
                     vec![Text(" 界\t".into()), Flag(false), Flag(true)],
                     TaggedValue::String(" 界".into()),
+                ),
+                (
+                    string_find_index::IDENTIFIER,
+                    vec![Text("e\u{301}界π界".into()), Text("界".into()), Flag(true)],
+                    TaggedValue::Number(3.),
+                ),
+                (
+                    string_occurrences::IDENTIFIER,
+                    vec![Text("aaaa".into()), Text("aa".into()), Flag(true)],
+                    TaggedValue::Number(3.),
+                ),
+                (
+                    string_pad::IDENTIFIER,
+                    vec![
+                        Text("7.25".into()),
+                        Integer(3),
+                        Text("0".into()),
+                        Text(".".into()),
+                        Flag(false),
+                    ],
+                    TaggedValue::String("007.25".into()),
+                ),
+                (
+                    string_repeat::IDENTIFIER,
+                    vec![Text("α".into()), Integer(3), Text(r"\t".into()), Flag(true)],
+                    TaggedValue::String("α\tα\tα".into()),
+                ),
+                (
+                    string_replace::IDENTIFIER,
+                    vec![Text("a\na".into()), Text("a".into()), Text("b\n".into())],
+                    TaggedValue::String("b\n\nb\n".into()),
+                ),
+                (
+                    string_slice::IDENTIFIER,
+                    vec![Text("Ae\u{301}界π".into()), Integer(-3), Integer(-1)],
+                    TaggedValue::String("e\u{301}界".into()),
+                ),
+                (
+                    string_truncate::IDENTIFIER,
+                    vec![Text("👩‍💻界π".into()), Integer(2), Text("…".into())],
+                    TaggedValue::String("👩‍💻…".into()),
+                ),
+                (
+                    string_to_number::IDENTIFIER,
+                    vec![Text("invalid".into()), Number(-2.5)],
+                    TaggedValue::Number(-2.5),
                 ),
             ];
             let graph = NodeNetwork {

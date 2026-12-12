@@ -300,6 +300,14 @@ fn evaluate_source_node<'node, Output, Evaluation: Future<Output = Output>>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringOperation {
+    FindIndex,
+    Occurrences,
+    Pad,
+    Repeat,
+    Replace,
+    Slice,
+    Truncate,
+    ToNumber,
     Concatenate,
     Contains,
     Escape,
@@ -311,14 +319,23 @@ pub(crate) enum StringOperation {
 impl StringOperation {
     pub(crate) fn from_node(node: &DocumentNode) -> Option<Self> {
         use graphite_std::text_nodes::{
-            string_concatenate, string_contains, string_escape, string_length, string_reverse,
-            string_trim,
+            string_concatenate, string_contains, string_escape, string_find_index, string_length,
+            string_occurrences, string_pad, string_repeat, string_replace, string_reverse,
+            string_slice, string_to_number, string_trim, string_truncate,
         };
 
         let DocumentNodeImplementation::ProtoNode(identifier) = &node.implementation else {
             return None;
         };
         [
+            (string_find_index::IDENTIFIER, Self::FindIndex),
+            (string_occurrences::IDENTIFIER, Self::Occurrences),
+            (string_pad::IDENTIFIER, Self::Pad),
+            (string_repeat::IDENTIFIER, Self::Repeat),
+            (string_replace::IDENTIFIER, Self::Replace),
+            (string_slice::IDENTIFIER, Self::Slice),
+            (string_truncate::IDENTIFIER, Self::Truncate),
+            (string_to_number::IDENTIFIER, Self::ToNumber),
             (string_concatenate::IDENTIFIER, Self::Concatenate),
             (string_contains::IDENTIFIER, Self::Contains),
             (string_escape::IDENTIFIER, Self::Escape),
@@ -330,14 +347,27 @@ impl StringOperation {
         .find_map(|(source, operation)| (&source == identifier).then_some(operation))
     }
 
+    pub(crate) fn validate_integer(self, value: i64, limit: usize) -> Result<(), &'static str> {
+        match self {
+            Self::Repeat if value < 1 => Err("Count must be at least 1."),
+            Self::Truncate | Self::Pad if value < 0 => Err("Length cannot be negative."),
+            Self::Repeat | Self::Pad if !usize::try_from(value).is_ok_and(|size| size <= limit) => {
+                Err("The requested expansion exceeds the string preview limit.")
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) async fn evaluate(
         self,
         node: &DocumentNode,
         byte_limit: usize,
     ) -> Result<TaggedValue, &'static str> {
         use graphite_std::text_nodes::{
-            StringConcatenateNode, StringContainsNode, StringEscapeNode, StringLengthNode,
-            StringReverseNode, StringTrimNode,
+            StringConcatenateNode, StringContainsNode, StringEscapeNode, StringFindIndexNode,
+            StringLengthNode, StringOccurrencesNode, StringPadNode, StringRepeatNode,
+            StringReplaceNode, StringReverseNode, StringSliceNode, StringToNumberNode,
+            StringTrimNode, StringTruncateNode,
         };
 
         if Self::from_node(node) != Some(self)
@@ -363,7 +393,84 @@ impl StringOperation {
             };
             Ok(Input(Item::new_from_element(*value)))
         };
-        match (self, node.inputs.as_slice()) {
+        let integer = |input: &NodeInput| {
+            let Some(TaggedValue::Integer(value)) = input.as_value() else {
+                return Err("This preview requires literal integer inputs.");
+            };
+            self.validate_integer(*value, byte_limit)?;
+            Ok(Input(Item::new_from_element(*value)))
+        };
+        let number = |input: &NodeInput| {
+            let Some(TaggedValue::Number(value)) = input.as_value() else {
+                return Err("This preview requires a literal number.");
+            };
+            if !value.is_finite() {
+                return Err("Use a finite fallback number.");
+            }
+            Ok(Input(Item::new_from_element(*value)))
+        };
+        let result = match (self, node.inputs.as_slice()) {
+            (Self::FindIndex, [string, substring, from_end]) => {
+                let node =
+                    StringFindIndexNode::new(text(string)?, text(substring)?, flag(from_end)?);
+                Ok(TaggedValue::Number(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Occurrences, [string, substring, overlapping]) => {
+                let node =
+                    StringOccurrencesNode::new(text(string)?, text(substring)?, flag(overlapping)?);
+                Ok(TaggedValue::Number(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Pad, [string, length, padding, up_to, from_end]) => {
+                let node = StringPadNode::new(
+                    text(string)?,
+                    integer(length)?,
+                    text(padding)?,
+                    text(up_to)?,
+                    flag(from_end)?,
+                );
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Repeat, [string, count, separator, separator_escaping]) => {
+                let node = StringRepeatNode::new(
+                    text(string)?,
+                    integer(count)?,
+                    text(separator)?,
+                    flag(separator_escaping)?,
+                );
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Replace, [string, from, to]) => {
+                let node = StringReplaceNode::new(text(string)?, text(from)?, text(to)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Slice, [string, start, end]) => {
+                let node = StringSliceNode::new(text(string)?, integer(start)?, integer(end)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Truncate, [string, length, suffix]) => {
+                let node = StringTruncateNode::new(text(string)?, integer(length)?, text(suffix)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::ToNumber, [string, fallback]) => {
+                let node = StringToNumberNode::new(text(string)?, number(fallback)?);
+                Ok(TaggedValue::Number(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
             (Self::Concatenate, [first, second]) => {
                 let node = StringConcatenateNode::new(text(first)?, text(second)?);
                 Ok(TaggedValue::String(
@@ -406,7 +513,12 @@ impl StringOperation {
                 ))
             }
             _ => Err("The saved ports do not match this Graphite string node."),
+        }?;
+        if matches!(&result,TaggedValue::String(value) if value.len()>byte_limit.saturating_mul(4))
+        {
+            return Err("The result exceeds the string preview limit.");
         }
+        Ok(result)
     }
 }
 

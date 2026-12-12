@@ -2570,8 +2570,10 @@ impl StringDraft {
         let mut editors = BTreeMap::new();
         for (index, input) in inputs.iter().enumerate() {
             let value = match &input.value {
-                GddStringValue::Text(text) => text.as_str(),
-                GddStringValue::DefaultText => "",
+                GddStringValue::Text(text) => text.clone(),
+                GddStringValue::Integer(value) => value.to_string(),
+                GddStringValue::Number(value) => value.to_string(),
+                GddStringValue::DefaultText => String::new(),
                 GddStringValue::Flag(_) => continue,
             };
             let editor = cx.new(|cx| {
@@ -2580,7 +2582,7 @@ impl StringDraft {
                 } else {
                     Editor::single_line(window, cx)
                 };
-                editor.set_text(value.to_owned(), window, cx);
+                editor.set_text(value, window, cx);
                 if input.value == GddStringValue::DefaultText {
                     editor.set_placeholder_text("Type to replace the graph default", window, cx);
                 }
@@ -2597,17 +2599,34 @@ impl StringDraft {
         }
     }
 
-    fn values(&self, cx: &App) -> Vec<GddStringInput> {
+    fn values(&self, cx: &App) -> Result<Vec<GddStringInput>, String> {
         let mut inputs = self.inputs.clone();
         for (index, (editor, initial)) in &self.editors {
             let text = editor.read(cx).text(cx);
             if &text != initial
                 && let Some(input) = inputs.get_mut(*index)
             {
-                input.value = GddStringValue::Text(text);
+                input.value = match &input.value {
+                    GddStringValue::Integer(_) => GddStringValue::Integer(
+                        text.trim()
+                            .parse()
+                            .map_err(|_| format!("{} must be a whole number.", input.name))?,
+                    ),
+                    GddStringValue::Number(_) => GddStringValue::Number(
+                        text.trim()
+                            .parse()
+                            .map_err(|_| format!("{} must be a number.", input.name))?,
+                    ),
+                    GddStringValue::DefaultText | GddStringValue::Text(_) => {
+                        GddStringValue::Text(text)
+                    }
+                    GddStringValue::Flag(_) => {
+                        return Err(format!("{} must be a checkbox.", input.name));
+                    }
+                };
             }
         }
-        inputs
+        Ok(inputs)
     }
 }
 
@@ -19563,7 +19582,14 @@ canvas.resize_armed = !canvas.resize_armed;
         {
             return;
         }
-        let inputs = draft.values(cx);
+        let inputs = match draft.values(cx) {
+            Ok(inputs) => inputs,
+            Err(message) => {
+                self.copy_feedback = Some((message.into(), Color::Error));
+                cx.notify();
+                return;
+            }
+        };
         let node = node.clone();
         let snapshot = form.snapshot.clone();
         self.stage_working_snapshot(
@@ -21543,7 +21569,10 @@ canvas.resize_armed = !canvas.resize_armed;
                 continue;
             }
             match &input.value {
-                GddStringValue::DefaultText | GddStringValue::Text(_) => {
+                GddStringValue::DefaultText
+                | GddStringValue::Text(_)
+                | GddStringValue::Integer(_)
+                | GddStringValue::Number(_) => {
                     if let Some((editor, _)) = draft.editors.get(&index) {
                         let id = format!("GRAPHITE-GDD-STRING-TEXT-{index}");
                         panel = panel.child(
@@ -26957,6 +26986,102 @@ pub(crate) mod tests {
                 TaggedValue::Bool(expected)
             );
         }
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_186_workspace_corrects_an_invalid_repeat_count(cx: &mut TestAppContext) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::text_nodes::string_repeat;
+        let original = string_graph_archive(DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(string_repeat::IDENTIFIER),
+            inputs: vec![
+                NodeInput::value(TaggedValue::String("π".into()), true),
+                NodeInput::value(TaggedValue::Integer(2), false),
+                NodeInput::value(TaggedValue::String(r"\n".into()), false),
+                NodeInput::value(TaggedValue::Bool(true), false),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/f-text-repeat.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("save source");
+        window.run_until_parked();
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        window.run_until_parked();
+        paint(window);
+        let baseline = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+
+        paint(window);
+
+        for (count, expected) in [
+            ("2.5", Some("whole number")),
+            ("0", Some("at least 1")),
+            ("9223372036854775807", Some("limit")),
+            ("3", None),
+        ] {
+            item.update_in(window, |item, window, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("String Repeat")
+                };
+                let draft = form.string_draft.as_ref().expect("draft");
+                draft
+                    .editors
+                    .get(&1)
+                    .expect("Count")
+                    .0
+                    .update(cx, |editor, cx| {
+                        editor.set_text(count.to_owned(), window, cx)
+                    });
+            });
+            click(window, "GRAPHITE-GDD-APPLY-STRING");
+            window.run_until_parked();
+            paint(window);
+            if let Some(expected) = expected {
+                item.read_with(window, |item, cx| {
+                    assert!(
+                        item.copy_feedback
+                            .as_ref()
+                            .is_some_and(|(message, _)| message.contains(expected))
+                    );
+                    assert!(Arc::ptr_eq(&baseline, &item.model.read(cx).revision));
+                    assert!(!item.is_dirty(cx));
+                });
+            }
+        }
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
+                panic!("repeat output")
+            };
+            assert_eq!(text, r#""π\nπ\nπ""#);
+            assert!(item.is_dirty(cx));
+        });
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
             original.as_slice()

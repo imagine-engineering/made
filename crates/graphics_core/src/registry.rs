@@ -2344,6 +2344,221 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_181_184_185_186_187_189_192_193_1_checks_string_operations() {
+        use graphite_std::text_nodes::{
+            string_find_index, string_occurrences, string_pad, string_repeat, string_replace,
+            string_slice, string_to_number, string_truncate,
+        };
+        let string = |exposed| NodeInput::value(TaggedValue::String(String::new()), exposed);
+        let flag = |value| NodeInput::value(TaggedValue::Bool(value), false);
+        let integer = |value| NodeInput::value(TaggedValue::Integer(value), false);
+        let text = |value: &str| NodeInput::value(TaggedValue::String(value.to_owned()), false);
+        for (identifier, name) in [
+            (
+                string_find_index::IDENTIFIER,
+                "text_nodes::StringFindIndexNode",
+            ),
+            (
+                string_occurrences::IDENTIFIER,
+                "text_nodes::StringOccurrencesNode",
+            ),
+            (string_pad::IDENTIFIER, "text_nodes::StringPadNode"),
+            (string_repeat::IDENTIFIER, "text_nodes::StringRepeatNode"),
+            (string_replace::IDENTIFIER, "text_nodes::StringReplaceNode"),
+            (string_slice::IDENTIFIER, "text_nodes::StringSliceNode"),
+            (
+                string_truncate::IDENTIFIER,
+                "text_nodes::StringTruncateNode",
+            ),
+            (
+                string_to_number::IDENTIFIER,
+                "text_nodes::StringToNumberNode",
+            ),
+        ] {
+            assert_eq!(identifier.as_str(), name);
+            let metadata = registered_node(name).expect("string metadata").metadata;
+            assert!(
+                metadata.context_features.is_empty() && !metadata.inject_scope && !metadata.memoize
+            );
+            assert!(metadata.properties.is_none());
+            for (index, field) in metadata.fields.iter().enumerate() {
+                assert!(!field.hidden && !field.exposed);
+                assert!(matches!(
+                    field.widget_override,
+                    RegistryWidgetOverride::None
+                ));
+                assert_eq!(
+                    field.multiline,
+                    identifier == string_replace::IDENTIFIER && index > 0
+                );
+                let minimum = if index == 1 && identifier == string_repeat::IDENTIFIER {
+                    Some(1.)
+                } else if index == 1
+                    && (identifier == string_pad::IDENTIFIER
+                        || identifier == string_truncate::IDENTIFIER)
+                {
+                    Some(0.)
+                } else {
+                    None
+                };
+                assert_eq!(field.number_hard_min, minimum);
+                assert_eq!(field.number_hard_max, None);
+            }
+        }
+        check_registered_proto_node(
+            string_find_index::IDENTIFIER,
+            "String Find Index",
+            "Text",
+            &["String", "Substring", "From End"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(String), item!(bool)],
+                    concrete!(Item<f64>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(String), list!(bool)],
+                    concrete!(List<f64>),
+                ),
+            ],
+            &[string(true), string(false), flag(false)],
+        );
+        check_registered_proto_node(
+            string_occurrences::IDENTIFIER,
+            "String Occurrences",
+            "Text",
+            &["String", "Substring", "Overlapping"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(String), item!(bool)],
+                    concrete!(Item<f64>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(String), list!(bool)],
+                    concrete!(List<f64>),
+                ),
+            ],
+            &[string(true), string(false), flag(false)],
+        );
+        check_registered_proto_node(
+            string_pad::IDENTIFIER,
+            "String Pad",
+            "Text",
+            &["String", "Length", "Padding", "Up To", "From End"],
+            &[
+                ranked_signature(
+                    [
+                        item!(String),
+                        item!(i64),
+                        item!(String),
+                        item!(String),
+                        item!(bool),
+                    ],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [
+                        list!(String),
+                        list!(i64),
+                        list!(String),
+                        list!(String),
+                        list!(bool),
+                    ],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[
+                string(true),
+                integer(10),
+                text("#"),
+                string(false),
+                flag(false),
+            ],
+        );
+        check_registered_proto_node(
+            string_repeat::IDENTIFIER,
+            "String Repeat",
+            "Text",
+            &["String", "Count", "Separator", "Separator Escaping"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(i64), item!(String), item!(bool)],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(i64), list!(String), list!(bool)],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[string(true), integer(2), text("\\n"), flag(true)],
+        );
+        check_registered_proto_node(
+            string_replace::IDENTIFIER,
+            "String Replace",
+            "Text",
+            &["String", "From", "To"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(String), item!(String)],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(String), list!(String)],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[string(true), string(false), string(false)],
+        );
+        check_registered_proto_node(
+            string_slice::IDENTIFIER,
+            "String Slice",
+            "Text",
+            &["String", "Start", "End"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(i64), item!(i64)],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(i64), list!(i64)],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[string(true), integer(0), integer(0)],
+        );
+        check_registered_proto_node(
+            string_truncate::IDENTIFIER,
+            "String Truncate",
+            "Text",
+            &["String", "Length", "Suffix"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(i64), item!(String)],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(i64), list!(String)],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[string(true), integer(80), text("…")],
+        );
+        check_registered_proto_node(
+            string_to_number::IDENTIFIER,
+            "String to Number",
+            "Text",
+            &["String", "Fallback"],
+            &[
+                ranked_signature([item!(String), item!(f64)], concrete!(Item<f64>)),
+                ranked_signature([list!(String), list!(f64)], concrete!(List<f64>)),
+            ],
+            &[
+                string(true),
+                NodeInput::value(TaggedValue::Number(0.), false),
+            ],
+        );
+    }
+
+    #[test]
     fn at_gra_node_178_179_180_183_188_191_1_matches_the_pinned_text_contracts() {
         use graphite_std::text_nodes::{
             string_concatenate, string_contains, string_escape, string_length, string_reverse,
