@@ -3,19 +3,22 @@ use crate::{
     NativeNodeContractError, NativeNodeFailure, NativeNodeOutcome, NativePrimitive,
     NativeStoredPayload, NativeValue,
     generated_image_transform_02::{
-        bounded_number, check_cancellation, invalid_inputs, required_exact_handle,
+        bounded_number, bounded_unsigned, check_cancellation, invalid_inputs, required_exact_handle,
     },
 };
 use futures::future::BoxFuture;
 use sim_media::{
-    NativeFile3DFormat, merge_splats, splat_from_file, splat_to_file, transform_splat,
+    NativeFile3DFormat, SplatRenderOptions, SplatRenderStyle, merge_splats, render_splats,
+    splat_from_file, splat_to_file, transform_splat,
 };
+use sim_tensor::{NativeTensorPayload, NativeTensorRole};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "File3DToSplat",
     "GetSplatCount",
     "MergeSplat",
+    "RenderSplat",
     "SplatToFile3D",
     "TransformSplat",
 ];
@@ -78,6 +81,13 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
                 "gaussian transform",
             ],
         )?,
+        NativeNodeBinding::mapped_pure(
+            SplatNode::Render,
+            "Render Splat",
+            "3d/splat",
+            &["image", "mask"],
+            &["splat to image", "render splat", "gaussian turntable"],
+        )?,
     ])
 }
 
@@ -87,12 +97,14 @@ enum SplatNode {
     Merge,
     Encode,
     Transform,
+    Render,
 }
 
 impl NativeNode for SplatNode {
     fn class_type(&self) -> &str {
         match self {
             Self::Transform => "TransformSplat",
+            Self::Render => "RenderSplat",
             Self::Count => "GetSplatCount",
             Self::Merge => "MergeSplat",
             Self::Decode => "File3DToSplat",
@@ -175,6 +187,10 @@ impl NativeNode for SplatNode {
                 return publish(NativeStoredPayload::Splat(Arc::new(merged)));
             }
             let expected = match self {
+                Self::Render => {
+                    10 + usize::from(inputs.contains_key("camera_info"))
+                        + usize::from(inputs.contains_key("bg_image"))
+                }
                 Self::Transform => 10,
                 Self::Encode => 2,
                 _ => 1,
@@ -214,6 +230,9 @@ impl NativeNode for SplatNode {
             let NativeStoredPayload::Splat(splat) = resolved.as_ref() else {
                 return Err(invalid_inputs("Expected SPLAT storage"));
             };
+            if matches!(self, Self::Render) {
+                return render(&context, inputs, splat);
+            }
             if matches!(self, Self::Transform) {
                 let parameters = |prefix: &str, minimum, maximum| {
                     let component = |axis| {
@@ -273,4 +292,114 @@ impl NativeNode for SplatNode {
             })
         })
     }
+}
+
+fn render(
+    context: &NativeNodeContext,
+    inputs: BTreeMap<String, NativeValue>,
+    splat: &sim_media::NativeSplatPayload,
+) -> Result<NativeNodeOutcome, NativeNodeFailure> {
+    let fail = |message: String| {
+        check_cancellation(context, "RenderSplat")
+            .err()
+            .unwrap_or_else(|| invalid_inputs(message))
+    };
+    let resolve = |name: &str, kind, source: &str| {
+        let Some(input) = inputs.get(name) else {
+            return Ok(None);
+        };
+        let handle = required_exact_handle(Some(input), name, kind, source)?;
+        context
+            .handle_store()
+            .resolve(handle, handle.handle_type(), &context.cancellation)
+            .map(Some)
+            .map_err(|error| fail(error.to_string()))
+    };
+    let camera = resolve("camera_info", NativeHandleKind::ThreeD, "LOAD3D_CAMERA")?;
+    let plate = resolve("bg_image", NativeHandleKind::Image, "IMAGE")?;
+    let camera = match camera.as_deref() {
+        Some(NativeStoredPayload::Camera(value)) => Some(value.as_ref()),
+        Some(_) => return Err(invalid_inputs("Expected a viewer camera")),
+        None => None,
+    };
+    let plate = match plate.as_deref() {
+        Some(NativeStoredPayload::Tensor(value)) if value.role() == NativeTensorRole::Image => {
+            Some(
+                value
+                    .image()
+                    .ok_or_else(|| invalid_inputs("Missing background tensor"))?,
+            )
+        }
+        Some(_) => return Err(invalid_inputs("Expected a background image")),
+        None => None,
+    };
+    let string = |name: &str| match inputs.get(name) {
+        Some(NativeValue::Primitive {
+            value: NativePrimitive::String(value),
+        }) => Ok(value.as_str()),
+        _ => Err(invalid_inputs(format!("Missing {name}"))),
+    };
+    let style = match string("render_style")? {
+        "color" => SplatRenderStyle::Color,
+        "clay" => SplatRenderStyle::Clay,
+        "normal" => SplatRenderStyle::Normal,
+        "depth" => SplatRenderStyle::Depth,
+        _ => return Err(invalid_inputs("Unknown splat render style")),
+    };
+    let hex = string("background")?.trim_start_matches('#');
+    let background = if hex.len() != 6 {
+        0
+    } else {
+        crate::generated_utilities_01::parse_color(&format!("#{hex}"))
+            .ok_or_else(|| invalid_inputs("Invalid background color"))?
+    };
+    let frames = match inputs.get("frames") {
+        Some(NativeValue::Primitive {
+            value: NativePrimitive::Integer(value @ -240..=240),
+        }) => *value as i32,
+        Some(NativeValue::Primitive {
+            value: NativePrimitive::UnsignedInteger(value @ 0..=240),
+        }) => *value as i32,
+        _ => return Err(invalid_inputs("Expected frame count between -240 and 240")),
+    };
+    let dimension =
+        |name: &str| bounded_unsigned(inputs.get(name), name, 64, 2048).map(|value| value as usize);
+    let number = |name: &str, minimum, maximum| {
+        bounded_number(inputs.get(name), name, minimum, maximum).map(|value| value as f32)
+    };
+    let options = SplatRenderOptions {
+        width: dimension("width")?,
+        height: dimension("height")?,
+        frames,
+        scale: number("splat_scale", 0.1, 5.)?,
+        sharpen: number("sharpen", 1., 8.)?,
+        headlight: number("headlight_shading", 0., 3.)?,
+        opacity_threshold: number("opacity_threshold", 0., 1.)?,
+        style,
+        background: [16, 8, 0].map(|shift| ((background >> shift) & 255) as f32 / 255.),
+        plate,
+        camera,
+    };
+    let compute = context
+        .compute_session()
+        .map_err(|error| fail(error.to_string()))?;
+    let execution = compute
+        .execution_context(context)
+        .map_err(|error| fail(error.to_string()))?;
+    let (image, mask) = render_splats(splat, &options, compute.backend(), &execution)
+        .map_err(|error| fail(error.to_string()))?;
+    let image = NativeTensorPayload::from_image(NativeTensorRole::Image, image)
+        .map_err(|error| fail(error.to_string()))?;
+    let mask = NativeTensorPayload::from_tensor(NativeTensorRole::Mask, mask)
+        .map_err(|error| fail(error.to_string()))?;
+    let outputs = context.publish_pair(
+        NativeStoredPayload::Tensor(Arc::new(image)),
+        NativeStoredPayload::Tensor(Arc::new(mask)),
+        fail,
+    )?;
+    Ok(NativeNodeOutcome::Values {
+        outputs,
+        ui: None,
+        effects: Vec::new(),
+    })
 }

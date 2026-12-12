@@ -11922,3 +11922,485 @@ fn task584_camera_modes_match_source_and_reject_inactive_fields() -> Result<(), 
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct RenderReference {
+    source: SplatBatch,
+    plate: Vec<f32>,
+    cases: Vec<RenderCase>,
+}
+
+#[derive(Deserialize)]
+struct RenderCase {
+    inputs: BTreeMap<String, Value>,
+    projection: String,
+    use_plate: bool,
+    probes: Vec<f32>,
+}
+
+#[test]
+fn task585_render_splat_outputs_match_color_clay_depth_normals_and_turntables()
+-> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "RenderSplat";
+    let descriptor = registry
+        .descriptor(name)
+        .ok_or("missing render descriptor")?;
+    descriptor.validate_exact_schema_v2()?;
+    assert_eq!(descriptor.inputs.len(), 12);
+    for port in &descriptor.inputs {
+        assert_eq!(
+            port.required,
+            !matches!(port.name.as_str(), "camera_info" | "bg_image")
+        );
+        assert_eq!(
+            port.allows_literal,
+            !matches!(port.name.as_str(), "splat" | "camera_info" | "bg_image")
+        );
+        assert!(!port.lazy);
+    }
+    let implementation = registry.node(name).ok_or("missing RenderSplat")?;
+    let reference: RenderReference = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-splat-comfy-node-0172/splat-render.json"
+    ))?;
+    let expected = sim_media::decode_png(
+        include_bytes!("../fixtures/nodes/three-d-splat-comfy-node-0172/splat-render.png"),
+        PngLimits::default(),
+    )?;
+    assert_eq!(reference.cases.len(), 7);
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(memory_limit)?,
+        &token,
+    );
+    let source = Arc::new(reference.source.materialize(&backend, &execution)?);
+    let plate = Arc::new(NativeTensorPayload::from_image(
+        NativeTensorRole::Image,
+        ImageTensor::from_f32(&backend, &execution, 2, 2, 3, 3, &reference.plate)?,
+    )?);
+    let mut offset = 0;
+    let mut differences = Vec::new();
+    for (index, case) in reference.cases.iter().enumerate() {
+        let attempt = AttemptId(Uuid::from_u128(0x58560 + index as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(5, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let mut inputs = case
+            .inputs
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), numeric_fixture_value(value)?)))
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+        let publish = |payload| {
+            store
+                .publish(payload, &token)
+                .map(|value| NativeValue::Handle { value })
+        };
+        inputs.insert(
+            "splat".into(),
+            publish(NativeStoredPayload::Splat(source.clone()))?,
+        );
+        if case.projection != "auto" {
+            let camera = sim_media::NativeCameraPayload::from_view(
+                sim_media::NativeCameraPose::LookAt {
+                    position: [0., 0., 3.],
+                },
+                [0.; 3],
+                0.,
+                40.,
+                1.1,
+                case.projection == "orthographic",
+            )?;
+            inputs.insert(
+                "camera_info".into(),
+                publish(NativeStoredPayload::Camera(Arc::new(camera)))?,
+            );
+        }
+        if case.use_plate {
+            inputs.insert(
+                "bg_image".into(),
+                publish(NativeStoredPayload::Tensor(plate.clone()))?,
+            );
+        }
+        let invoke = |inputs, token| -> Result<_, Box<dyn Error>> {
+            let context =
+                image_test_context(name, token, attempt, &backend, &authority, &generation)?;
+            let scratch = context.scratch.clone();
+            let result = smol::block_on(implementation.execute(context, inputs));
+            assert_eq!(scratch.in_use_bytes(), 0);
+            Ok(result)
+        };
+        let initial = generation.resident_bytes();
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            invoke(inputs.clone(), cancelled)?,
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        for (key, value) in [
+            ("frames", json!(-241)),
+            ("width", json!(63)),
+            ("render_style", json!("other")),
+            ("sharpen", json!(9.0)),
+        ] {
+            let mut invalid = inputs.clone();
+            invalid.insert(key.into(), numeric_fixture_value(&value)?);
+            assert!(invoke(invalid, token.clone())?.is_err());
+        }
+        assert_eq!(generation.resident_bytes(), initial);
+        if index == 0 {
+            let constrained =
+                NativeHandleStoreGeneration::with_capacities(2, memory_limit as usize)?;
+            let store = constrained.handle_store_for_attempt(attempt);
+            let mut limited = inputs.clone();
+            let value = store.publish(NativeStoredPayload::Splat(source.clone()), &token)?;
+            limited.insert("splat".into(), NativeValue::Handle { value });
+            let before = constrained.resident_bytes();
+            let context = image_test_context(
+                name,
+                token.clone(),
+                attempt,
+                &backend,
+                &authority,
+                &constrained,
+            )?;
+            assert!(smol::block_on(implementation.execute(context, limited)).is_err());
+            assert_eq!(constrained.resident_bytes(), before);
+        }
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = invoke(inputs, token.clone())??
+        else {
+            return Err("missing render result".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        let [
+            NativeValue::Handle {
+                value: image_handle,
+            },
+            NativeValue::Handle { value: mask_handle },
+        ] = outputs.as_slice()
+        else {
+            return Err("missing render handles".into());
+        };
+        let image = store.resolve(image_handle, image_handle.handle_type(), &token)?;
+        let mask = store.resolve(mask_handle, mask_handle.handle_type(), &token)?;
+        let (NativeStoredPayload::Tensor(image), NativeStoredPayload::Tensor(mask)) =
+            (image.as_ref(), mask.as_ref())
+        else {
+            return Err("expected render tensors".into());
+        };
+        assert_eq!(image.role(), NativeTensorRole::Image);
+        assert_eq!(mask.role(), NativeTensorRole::Mask);
+        let frames = case
+            .inputs
+            .get("frames")
+            .and_then(Value::as_i64)
+            .ok_or("frames")?
+            .unsigned_abs()
+            .max(1);
+        assert_eq!(image.tensor().descriptor().shape(), &[frames, 64, 72, 3]);
+        assert_eq!(mask.tensor().descriptor().shape(), &[frames, 64, 72]);
+        let image = image.image().ok_or("missing image")?.as_f32_slice()?;
+        let mask = tensor_to_f32_with_context_exact_native(&backend, mask.tensor(), &execution)?;
+        let mut probes = case.probes.iter();
+        let mut max_probe = 0_f32;
+        let mut max_channel = 0_f32;
+        let mut max_mask = 0_f32;
+        for (pixel, (rgb, coverage)) in image.chunks_exact(3).zip(&mask).enumerate() {
+            let target = expected
+                .pixels_bhwc
+                .get(offset * 3..offset * 3 + 3)
+                .ok_or("missing RGB reference")?;
+            for (value, reference) in rgb.iter().zip(target) {
+                assert!((0.0..=1.0).contains(value));
+                max_channel = max_channel.max((value - reference).abs());
+            }
+            assert!((0.0..=1.0).contains(coverage));
+            max_mask = max_mask.max(
+                (coverage
+                    - (1.
+                        - expected
+                            .mask_bhw
+                            .get(offset)
+                            .ok_or("missing coverage reference")?))
+                .abs(),
+            );
+            if (pixel / 72 % 64) % 13 == 8 && (pixel % 72) % 11 == 6 {
+                for value in rgb.iter().chain([coverage]) {
+                    max_probe =
+                        max_probe.max((value - probes.next().ok_or("missing probe")?).abs());
+                }
+            }
+            offset += 1;
+        }
+        assert!(probes.next().is_none());
+        differences.push((max_channel, max_mask, max_probe));
+    }
+    assert_eq!(offset, expected.mask_bhw.len());
+    assert!(
+        differences
+            .iter()
+            .all(|(rgb, mask, probe)| *rgb < 0.003 && *mask < 0.003 && *probe < 0.001),
+        "{differences:?}"
+    );
+    Ok(())
+}
+
+struct SplatFileFixture(Arc<sim_media::NativeFile3DPayload>);
+
+impl sim_nodes::NativeNode for SplatFileFixture {
+    fn class_type(&self) -> &str {
+        "SplatFileFixture"
+    }
+    fn implementation_version(&self) -> &str {
+        "splat-fixture-v1"
+    }
+
+    fn execute<'a>(
+        &'a self,
+        context: sim_nodes::NativeNodeContext,
+        _inputs: BTreeMap<String, NativeValue>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<NativeNodeOutcome, NativeNodeFailure>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let value = context
+                .handle_store()
+                .publish(
+                    NativeStoredPayload::File3D(self.0.clone()),
+                    &context.cancellation,
+                )
+                .map_err(|error| NativeNodeFailure {
+                    kind: NativeNodeFailureKind::Failure,
+                    code: "fixture".into(),
+                    message: error.to_string(),
+                    retryable: false,
+                })?;
+            Ok(NativeNodeOutcome::Values {
+                outputs: vec![NativeValue::Handle { value }],
+                ui: None,
+                effects: Vec::new(),
+            })
+        })
+    }
+}
+
+#[test]
+fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn Error>> {
+    use sim_nodes::NativeNode;
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(memory_limit)?,
+        &token,
+    );
+    let reference: RenderReference = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-splat-comfy-node-0172/splat-render.json"
+    ))?;
+    let source = reference.source.materialize(&backend, &execution)?;
+    let file = sim_media::splat_to_file(
+        &source,
+        sim_media::NativeFile3DFormat::Ply,
+        &backend,
+        &execution,
+    )?;
+    let fixture = Arc::new(SplatFileFixture(Arc::new(file)));
+    let mut registry = generated_native_node_registry_projection(None)?;
+    let mut producer = registry
+        .descriptor("SplatToFile3D")
+        .cloned()
+        .ok_or("file descriptor")?;
+    producer.schema_version = sim_nodes::LEGACY_NATIVE_NODE_CONTRACT_SCHEMA_VERSION;
+    producer.source_schema = None;
+    producer.inputs.clear();
+    producer.class_type = fixture.class_type().into();
+    producer.implementation_version = fixture.implementation_version().into();
+    let register = |registry: &mut sim_runtime::NativeNodeRegistry| {
+        registry
+            .register_bound_batch_with_presentations([(
+                producer.clone(),
+                fixture.clone() as Arc<dyn NativeNode>,
+                sim_nodes::NativeNodePresentation {
+                    display_name: "Splat file fixture".into(),
+                    category: "test".into(),
+                    description: String::new(),
+                    output_names: vec!["model_3d".into()],
+                    search_aliases: Vec::new(),
+                    is_deprecated: false,
+                    is_experimental: false,
+                },
+            )])
+            .map_err(|error| sim_runtime::NativeImageRuntimeError::Registry(error.to_string()))
+    };
+    register(&mut registry)?;
+    let compile = |angle: f64| -> Result<CompiledPlan, Box<dyn Error>> {
+        let submission = serde_json::from_value(json!({"prompt":{
+            "1":{"class_type":"SplatFileFixture","inputs":{}},
+            "2":{"class_type":"File3DToSplat","inputs":{"model_3d":["1",0]}},
+            "3":{"class_type":"TransformSplat","inputs":{"splat":["2",0],"translate_x":0.2,"translate_y":0,"translate_z":0,
+                "rotate_x":0,"rotate_y":angle,"rotate_z":0,"scale_x":0.5,"scale_y":1,"scale_z":1}},
+            "4":{"class_type":"MergeSplat","inputs":{"splats.splat0":["2",0],"splats.splat1":["3",0]}},
+            "5":{"class_type":"GetSplatCount","inputs":{"splat":["4",0]}},
+            "6":{"class_type":"SplatToFile3D","inputs":{"splat":["5",0],"format":"ply"}},
+            "7":{"class_type":"File3DToSplat","inputs":{"model_3d":["6",0]}},
+            "8":{"class_type":"PreviewAny","inputs":{"source":["5",1]}},
+            "9":{"class_type":"CreateCameraInfo","inputs":{"mode":"orbit","mode.yaw":35,"mode.pitch":30,"mode.distance":3,
+                "target_x":0,"target_y":0,"target_z":0,"fov":40,"zoom":1,"roll":0,"camera_type":"perspective"}},
+            "10":{"class_type":"RenderSplat","inputs":{"splat":["7",0],"camera_info":["9",0],"width":96,"height":64,
+                "frames":1,"splat_scale":1,"sharpen":2,"headlight_shading":0.5,"opacity_threshold":0,
+                "render_style":"color","background":"#103050"}},
+            "11":{"class_type":"SaveImage","inputs":{"images":["10",0],"filename_prefix":"render"}}
+        }}))?;
+        Ok(sim_runtime::PromptCompiler::new(&registry).compile(submission)?)
+    };
+    let plan = compile(25.)?;
+    let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    persisted.validate_integrity()?;
+    let executor = || {
+        NativeImageExecutor::new_with_generated_registry_and_registration(
+            PROFILE_ID,
+            BTreeMap::new(),
+            true,
+            backend.clone(),
+            register,
+        )
+    };
+    let run = |executor: &NativeImageExecutor,
+               plan: &CompiledPlan,
+               attempt|
+     -> Result<_, Box<dyn Error>> {
+        let result = executor.execute_blocking(
+            plan,
+            AttemptId(Uuid::from_u128(attempt)),
+            CancellationToken::default(),
+            0,
+            authority.authorize_workspace(memory_limit)?,
+        )?;
+        assert_eq!(
+            result.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            result.report.error
+        );
+        assert_eq!(
+            result.report.ui_outputs.get(&NodeId::from("8")),
+            Some(&json!({"text":["8"]}))
+        );
+        let [output] = result.output_proposals.as_slice() else {
+            return Err("expected one rendered PNG".into());
+        };
+        let png = sim_media::decode_png(output.output().content(), PngLimits::default())?;
+        assert_eq!((png.width, png.height), (96, 64));
+        Ok((preview_digest(&png.pixels_bhwc), result.report.cache_hits))
+    };
+    let original = executor()?;
+    let first = run(&original, &plan, 0x58580)?;
+    let cached = run(&original, &persisted, 0x58581)?;
+    assert_eq!(first.0, cached.0);
+    assert!(cached.1 > first.1);
+    let changed = run(&original, &compile(-60.)?, 0x58582)?;
+    assert_ne!(changed.0, first.0);
+    assert!(changed.1 < cached.1);
+    let restored = run(&executor()?, &persisted, 0x58583)?;
+    assert_eq!(first.0, restored.0);
+    Ok(())
+}
+
+#[test]
+fn task585_render_depth_slabs_compose_near_first_and_bound_workspace() -> Result<(), Box<dyn Error>>
+{
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let (other, _) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(limit)?,
+        &token,
+    );
+    let mut batch = SplatBatch {
+        batch: 2,
+        width: 2000,
+        coefficients: 1,
+        counts: Some(vec![2000, 0]),
+        fields: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+    };
+    let [positions, scales, rotations, opacity, harmonics] = &mut batch.fields;
+    for index in 0..2000 {
+        let far = index < 1000;
+        positions.extend([0., 0., if far { 1. } else { 0. }]);
+        scales.extend([0.01, 0.01, 0.005]);
+        rotations.extend([1., 0., 0., 0.]);
+        opacity.push(0.8);
+        harmonics.extend(if far { [-2., -2., 2.] } else { [2., -2., -2.] });
+    }
+    for field in &mut batch.fields {
+        field.resize(field.len() * 2, 0.);
+    }
+    let splat = batch.materialize(&backend, &execution)?;
+    let camera = sim_media::NativeCameraPayload::from_view(
+        sim_media::NativeCameraPose::LookAt {
+            position: [0., 0., 3.],
+        },
+        [0.; 3],
+        0.,
+        40.,
+        1.,
+        false,
+    )?;
+    let options = sim_media::SplatRenderOptions {
+        width: 64,
+        height: 64,
+        frames: 1,
+        scale: 1.,
+        sharpen: 1.,
+        headlight: 0.,
+        opacity_threshold: 0.,
+        style: sim_media::SplatRenderStyle::Color,
+        background: [0., 1., 0.],
+        plate: None,
+        camera: Some(&camera),
+    };
+    assert!(sim_media::render_splats(&splat, &options, &other, &execution).is_err());
+    let limited = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(132_000)?,
+        &token,
+    );
+    assert!(sim_media::render_splats(&splat, &options, &backend, &limited).is_err());
+    assert_eq!(limited.scratch.in_use_bytes(), 0);
+    let (image, mask) = sim_media::render_splats(&splat, &options, &backend, &execution)?;
+    let colors = image.as_f32_slice()?;
+    let center = 32 * 64 + 32;
+    let target = colors
+        .get(center * 3..center * 3 + 3)
+        .ok_or("center pixel")?;
+    assert!(target.first().is_some_and(|value| *value > 0.999));
+    assert_eq!(target.get(1..), Some([0., 0.].as_slice()));
+    assert!(
+        colors
+            .chunks_exact(3)
+            .skip(64 * 64)
+            .all(|rgb| rgb == [0., 1., 0.])
+    );
+    let mask = tensor_to_f32_with_context_exact_native(&backend, &mask, &execution)?;
+    assert_eq!(mask.get(center), Some(&1.));
+    assert!(mask.iter().skip(64 * 64).all(|alpha| *alpha == 0.));
+    assert_eq!(execution.scratch.in_use_bytes(), 0);
+    Ok(())
+}

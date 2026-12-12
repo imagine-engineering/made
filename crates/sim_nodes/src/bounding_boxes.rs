@@ -201,40 +201,11 @@ pub(crate) fn execute(
     .map_err(|error| failure(error.to_string()))?;
     let preview = NativeTensorPayload::from_image(NativeTensorRole::Image, preview)
         .map_err(|error| failure(error.to_string()))?;
-    let mut outputs = Vec::new();
-    let publish = || {
-        for payload in [
-            NativeStoredPayload::Tensor(Arc::new(preview)),
-            NativeStoredPayload::BoundingBox(Arc::new(boxes)),
-        ] {
-            let value = context
-                .handle_store()
-                .publish(payload, &context.cancellation)
-                .map_err(|error| failure(error.to_string()))?;
-            outputs.push(NativeValue::Handle { value });
-        }
-        context
-            .cancellation
-            .check()
-            .map_err(|_| interrupted("CreateBoundingBoxes"))
-    };
-    if let Err(error) = publish() {
-        let cleanup = sim_types::CancellationToken::default();
-        for output in outputs.iter().rev() {
-            if let NativeValue::Handle { value } = output {
-                context
-                    .handle_store()
-                    .revoke(value, &cleanup)
-                    .map_err(|cleanup| {
-                        invalid(format!(
-                            "{}; preview cleanup failed: {cleanup}",
-                            error.message
-                        ))
-                    })?;
-            }
-        }
-        return Err(error);
-    }
+    let mut outputs = context.publish_pair(
+        NativeStoredPayload::Tensor(Arc::new(preview)),
+        NativeStoredPayload::BoundingBox(Arc::new(boxes)),
+        failure,
+    )?;
     outputs.push(elements);
     Ok(NativeNodeOutcome::Values {
         outputs,

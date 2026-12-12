@@ -1,15 +1,24 @@
 use crate::three_d::{
-    Matrix3, axes_to_rotation, dot, normalize_quaternion, quaternion_product, rotation_matrix,
+    Matrix3, axes_to_rotation, difference, dot, look_at_rotation, normalize_quaternion, normalized,
+    quaternion_product, rotation_matrix,
 };
 use crate::{
     GaussianSplatCodecError, GaussianSplatCodecLimits, GaussianSplatData, GaussianSplatRecord,
-    NativeFile3DFormat, NativeFile3DPayload, NativeFile3DRole, NativeMediaPayloadError,
-    NativeSplatPayload, encode_gaussian_ksplat, encode_gaussian_ply, encode_gaussian_spz,
+    NativeCameraPayload, NativeCameraProjection, NativeCameraRole, NativeFile3DFormat,
+    NativeFile3DPayload, NativeFile3DRole, NativeMediaPayloadError, NativeSplatPayload,
+    encode_gaussian_ksplat, encode_gaussian_ply, encode_gaussian_spz,
     gaussian_splat::decode_gaussian_splat_as,
 };
 use sim_tensor::{
-    CpuBackend, DType, ExecutionContext, Tensor, TensorBackend, TensorError,
-    generated_linear_algebra_01::{LinearAlgebraPartOneError, eigh_with_context_exact_native},
+    CpuBackend, CpuWorkspaceVec, DType, ExecutionContext, ImageTensor, ResizeCrop, ResizeMode,
+    Tensor, TensorBackend, TensorError,
+    generated_elementwise_or_runtime_operation_13::{
+        ElementwiseRuntimePartThirteenError, quantile_with_context_exact_native,
+    },
+    generated_linear_algebra_01::{
+        LinearAlgebraPartOneError, eigh_with_context_exact_native,
+        inverse_with_context_exact_native,
+    },
     generated_sim_operator_indirection_01::{
         OperatorIndirectionError, tensor_from_f32_with_context_exact_native,
     },
@@ -28,8 +37,12 @@ pub enum GaussianSplatComputeError {
     Payload(#[from] NativeMediaPayloadError),
     #[error(transparent)]
     LinearAlgebra(#[from] LinearAlgebraPartOneError),
+    #[error(transparent)]
+    Quantile(#[from] ElementwiseRuntimePartThirteenError),
     #[error("Invalid splat transform")]
     InvalidTransform,
+    #[error("Invalid splat render parameters or projection")]
+    InvalidRender,
     #[error("Splat tensors must be resident on the active CPU device")]
     DeviceMismatch,
     #[error("MergeSplat inputs must have the same batch size")]
@@ -564,4 +577,894 @@ pub fn transform_splat(
     )?;
     context.check()?;
     Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SplatRenderStyle {
+    Color,
+    Clay,
+    Depth,
+    Normal,
+}
+
+pub struct SplatRenderOptions<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub frames: i32,
+    pub scale: f32,
+    pub sharpen: f32,
+    pub headlight: f32,
+    pub opacity_threshold: f32,
+    pub style: SplatRenderStyle,
+    pub background: [f32; 3],
+    pub plate: Option<&'a ImageTensor>,
+    pub camera: Option<&'a NativeCameraPayload>,
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    eye: [f32; 3],
+    target: [f32; 3],
+    rotation: [f32; 4],
+    focal: f32,
+    orthographic: bool,
+}
+
+fn vector_length(vector: [f32; 3]) -> f32 {
+    dot(vector, vector).sqrt()
+}
+
+fn splat_coordinates([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x, -y, -z]
+}
+
+fn quantile(
+    values: &[f32],
+    fraction: f32,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<f32, GaussianSplatComputeError> {
+    let input = tensor_from_f32_with_context_exact_native(
+        backend,
+        &[values.len() as u64],
+        values,
+        DType::F32,
+        backend.device(),
+        context,
+    )?;
+    let output = quantile_with_context_exact_native(backend, &input, fraction, None, context)?;
+    let [value] = read_vector(output.contiguous_bytes()?, 0)?;
+    Ok(value)
+}
+
+impl View {
+    fn orbit(self, angle: f64) -> Self {
+        let (sine, cosine) = angle.sin_cos();
+        let (sine, cosine) = (sine as f32, cosine as f32);
+        let [x, y, z] = difference(self.eye, self.target);
+        let offset = [cosine * x + sine * z, y, -sine * x + cosine * z];
+        let (sine, cosine) = (angle / 2.).sin_cos();
+        Self {
+            eye: std::array::from_fn(|axis| self.target[axis] + offset[axis]),
+            rotation: quaternion_product([cosine as f32, 0., sine as f32, 0.], self.rotation),
+            ..self
+        }
+    }
+
+    fn basis(self) -> Matrix3 {
+        let rotation = rotation_matrix(self.rotation);
+        std::array::from_fn(|column| {
+            let direction = rotation.map(|row| {
+                if column == 0 {
+                    row[column]
+                } else {
+                    -row[column]
+                }
+            });
+            normalized(splat_coordinates(direction), 1e-8)
+        })
+    }
+
+    fn from_camera(
+        camera: &NativeCameraPayload,
+        half_size: f64,
+    ) -> Result<Self, GaussianSplatComputeError> {
+        camera.validate()?;
+        if camera.role() != NativeCameraRole::Load3D {
+            return Err(NativeMediaPayloadError::InvalidCamera.into());
+        }
+        let eye = *camera.position();
+        let target = *camera.target();
+        let rotation = camera
+            .orientation_wxyz()
+            .copied()
+            .unwrap_or_else(|| look_at_rotation(eye, target, 0.));
+        let (focal, orthographic) = match camera.projection() {
+            NativeCameraProjection::Viewer {
+                fov_degrees,
+                orthographic,
+            } => (
+                half_size / (fov_degrees.to_radians() / 2.).tan() * camera.zoom(),
+                orthographic,
+            ),
+            NativeCameraProjection::Perspective { fov_degrees, .. } => (
+                half_size / (f64::from(fov_degrees).to_radians() / 2.).tan() * camera.zoom(),
+                false,
+            ),
+            NativeCameraProjection::Orthographic {
+                left,
+                right,
+                bottom,
+                top,
+                ..
+            } => {
+                let span = (right - left).min(top - bottom);
+                (
+                    half_size
+                        * 2.
+                        * camera.zoom()
+                        * f64::from(vector_length(difference(eye, target)).max(1e-6))
+                        / f64::from(span),
+                    true,
+                )
+            }
+        };
+        Ok(Self {
+            eye,
+            target,
+            rotation,
+            focal: focal as f32,
+            orthographic,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gaussian {
+    position: [f32; 3],
+    color: [f32; 3],
+    opacity: f32,
+    scales: [f32; 3],
+    rotation: [f32; 4],
+}
+
+fn linear_color(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn display_color(value: f32) -> f32 {
+    if value <= 0.0031308 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1. / 2.4) - 0.055
+    }
+}
+
+fn active_gaussians(
+    splat: &NativeSplatPayload,
+    batch: usize,
+    threshold: f32,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<CpuWorkspaceVec<Gaussian>, GaussianSplatComputeError> {
+    let active = usize::try_from(
+        splat
+            .active_splat_count(batch)
+            .ok_or(GaussianSplatCodecError::InvalidCount)?,
+    )
+    .map_err(|_| TensorError::ShapeOverflow)?;
+    let width = usize::try_from(
+        *splat
+            .positions()
+            .descriptor()
+            .shape()
+            .get(1)
+            .ok_or(GaussianSplatCodecError::InvalidCount)?,
+    )
+    .map_err(|_| TensorError::ShapeOverflow)?;
+    let coefficient_count = usize::try_from(
+        *splat
+            .spherical_harmonics()
+            .descriptor()
+            .shape()
+            .get(2)
+            .ok_or(GaussianSplatCodecError::InvalidRecord)?,
+    )
+    .map_err(|_| TensorError::ShapeOverflow)?;
+    let positions = splat.positions().contiguous_bytes()?;
+    let radii = splat.scales().contiguous_bytes()?;
+    let rotations = splat.rotations().contiguous_bytes()?;
+    let opacity = splat.opacity().contiguous_bytes()?;
+    let harmonics = splat.spherical_harmonics().contiguous_bytes()?;
+    let mut items = backend.workspace_vec(context, active)?;
+    for index in 0..active {
+        if index.is_multiple_of(1024) {
+            context.check()?;
+        }
+        let row = batch * width + index;
+        let [opacity] = read_vector(opacity, row)?;
+        if opacity < threshold {
+            continue;
+        }
+        let color = read_vector::<3>(harmonics, row * coefficient_count)?
+            .map(|component| (component * 0.2820948 + 0.5).clamp(0., 1.));
+        items.try_push(Gaussian {
+            position: read_vector(positions, row)?,
+            color,
+            opacity,
+            scales: read_vector(radii, row)?,
+            rotation: read_vector(rotations, row)?,
+        })?;
+    }
+    Ok(items)
+}
+
+fn quantile_stride(count: usize) -> usize {
+    let maximum = 1 << 24;
+    if count > maximum {
+        count / maximum + 1
+    } else {
+        1
+    }
+}
+
+fn auto_view(
+    items: &[Gaussian],
+    half_size: f64,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<View, GaussianSplatComputeError> {
+    let mut center = [0.; 3];
+    for (index, item) in items.iter().enumerate() {
+        if index.is_multiple_of(1024) {
+            context.check()?;
+        }
+        for (total, value) in center.iter_mut().zip(item.position) {
+            *total += value;
+        }
+    }
+    let extent = if items.is_empty() {
+        1.
+    } else {
+        center = center.map(|value| value / items.len() as f32);
+        let stride = quantile_stride(items.len());
+        let mut distances = backend.workspace_vec(context, items.len().div_ceil(stride))?;
+        for (index, item) in items.iter().step_by(stride).enumerate() {
+            if index.is_multiple_of(1024) {
+                context.check()?;
+            }
+            distances.try_push(vector_length(difference(item.position, center)))?;
+        }
+        quantile(&distances, 0.99, backend, context)?.max(1e-4)
+    };
+    let (sy, cy) = 35_f64.to_radians().sin_cos();
+    let (sp, cp) = 30_f64.to_radians().sin_cos();
+    let tangent = 17.5_f64.to_radians().tan();
+    let distance = extent / (tangent * 0.9) as f32;
+    let forward = [-cp * sy, sp, cp * cy].map(|component| component as f32 * distance);
+    let eye = splat_coordinates(difference(center, forward));
+    let target = splat_coordinates(center);
+    Ok(View {
+        eye,
+        target,
+        rotation: look_at_rotation(eye, target, 0.),
+        focal: (half_size / tangent) as f32,
+        orthographic: false,
+    })
+}
+
+struct ProjectedGaussian {
+    ordinal: usize,
+    center: [f32; 2],
+    position: [f32; 3],
+    inverse: Matrix3,
+    weighted: [f32; 3],
+    squared: f32,
+    radius: f32,
+    size: usize,
+    normal: [f32; 3],
+    color: [f32; 3],
+    opacity: f32,
+}
+
+struct ProjectionPlane {
+    origin: [f32; 2],
+    focal: f32,
+    orthographic: bool,
+}
+
+impl ProjectionPlane {
+    fn project(
+        &self,
+        view: View,
+        items: &[Gaussian],
+        options: &SplatRenderOptions<'_>,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<CpuWorkspaceVec<ProjectedGaussian>, GaussianSplatComputeError> {
+        let basis = view.basis();
+        let eye = splat_coordinates(view.eye);
+        let mut projected = backend.workspace_vec(context, items.len())?;
+        for chunk in items.chunks(1024) {
+            context.check()?;
+            let first = projected.len();
+            let mut matrices = backend.workspace_vec::<f32>(context, chunk.len() * 9)?;
+            for item in chunk {
+                let position = basis.map(|row| dot(row, difference(item.position, eye)));
+                let [x, y, z] = position;
+                if z <= 0.01 {
+                    continue;
+                }
+                let scales = item.scales.map(|radius| radius * options.scale);
+                let rotation = rotation_matrix(item.rotation);
+                let axes = basis.map(|row| {
+                    std::array::from_fn(|column| dot(row, rotation.map(|axis| axis[column])))
+                });
+                let mut matrix = covariance(axes, scales);
+                let regularization = (matrix[0][0] + matrix[1][1] + matrix[2][2]) / 3. * 1e-3;
+                for (index, row) in matrix.iter_mut().enumerate() {
+                    row[index] += regularization;
+                    for value in row {
+                        matrices.try_push(*value)?;
+                    }
+                }
+                let shortest = (1..3).fold(0, |best, index| {
+                    if scales[index] < scales[best] {
+                        index
+                    } else {
+                        best
+                    }
+                });
+                let mut normal = axes.map(|axis| axis[shortest]);
+                if normal[2] > 0. {
+                    normal = normal.map(|value| -value);
+                }
+                let inverse_depth = if self.orthographic { 1. } else { 1. / z };
+                let gain = self.focal * inverse_depth;
+                let depth_gain = if self.orthographic {
+                    0.
+                } else {
+                    -self.focal * inverse_depth.powi(2)
+                };
+                let center = [
+                    self.origin[0] + self.focal * x * inverse_depth,
+                    self.origin[1] + self.focal * y * inverse_depth,
+                ];
+                let jacobian = [[gain, 0., depth_gain * x], [0., gain, depth_gain * y]];
+                let [horizontal, vertical] = jacobian;
+                let [first_row, second_row] = jacobian.map(|axis| {
+                    std::array::from_fn(|column| dot(axis, matrix.map(|row| row[column])))
+                });
+                let a = dot(first_row, horizontal);
+                let b = dot(first_row, vertical);
+                let c = dot(second_row, vertical);
+                let largest = (a + c) * 0.5 + (((a - c) * 0.5).powi(2) + b * b).sqrt();
+                let radius = 3. * largest.max(1e-8).sqrt();
+                if !radius.is_finite() || !center.into_iter().all(f32::is_finite) {
+                    return Err(GaussianSplatComputeError::InvalidRender);
+                }
+                let color = match options.style {
+                    SplatRenderStyle::Color => item.color.map(linear_color),
+                    SplatRenderStyle::Clay => [0.75; 3],
+                    _ => item.color,
+                };
+                projected.try_push(ProjectedGaussian {
+                    ordinal: projected.len(),
+                    center: center.map(f32::round_ties_even),
+                    position,
+                    inverse: [[0.; 3]; 3],
+                    weighted: [0.; 3],
+                    squared: 0.,
+                    radius,
+                    size: 0,
+                    normal,
+                    color,
+                    opacity: item.opacity,
+                })?;
+            }
+            let count = projected.len() - first;
+            if count == 0 {
+                continue;
+            }
+            let tensor = tensor_from_f32_with_context_exact_native(
+                backend,
+                &[count as u64, 3, 3],
+                &matrices,
+                DType::F32,
+                backend.device(),
+                context,
+            )?;
+            drop(matrices);
+            let inverse = inverse_with_context_exact_native(backend, &tensor, context)?;
+            let bytes = inverse.contiguous_bytes()?;
+            for (index, item) in projected.iter_mut().skip(first).enumerate() {
+                let values = read_vector::<9>(bytes, index)?;
+                item.inverse = std::array::from_fn(|row| {
+                    std::array::from_fn(|column| values[row * 3 + column])
+                });
+                item.weighted = item.inverse.map(|axis| dot(axis, item.position));
+                item.squared = dot(item.position, item.weighted);
+            }
+        }
+        if !projected.is_empty() {
+            let stride = quantile_stride(projected.len());
+            let mut radii = backend.workspace_vec(context, projected.len().div_ceil(stride))?;
+            for item in projected.iter().step_by(stride) {
+                radii.try_push(item.radius)?;
+            }
+            let maximum = (options.width.min(options.height) / 16).max(24);
+            let limit =
+                (quantile(&radii, 0.995, backend, context)?.ceil() as usize).clamp(2, maximum);
+            for item in projected.iter_mut() {
+                item.size = [16, 64, 256]
+                    .into_iter()
+                    .find(|&level| level < limit && item.radius * (4. / 3.) <= level as f32)
+                    .unwrap_or(limit);
+            }
+        }
+        Ok(projected)
+    }
+
+    fn alpha(&self, item: &ProjectedGaussian, column: usize, row: usize) -> f32 {
+        let x = (column as f32 - self.origin[0]) / self.focal;
+        let y = (row as f32 - self.origin[1]) / self.focal;
+        let [[a, b, c], [_, d, e], [_, _, f]] = item.inverse;
+        let squared = if self.orthographic {
+            let [x, y, z] = difference([x, y, 0.], item.position);
+            let horizontal = (2. * b).mul_add(y, a.mul_add(x, 2. * c * z));
+            let total = y.mul_add(d.mul_add(y, 2. * e * z), x.mul_add(horizontal, (f * z) * z));
+            let projected = e.mul_add(y, c.mul_add(x, f * z));
+            total - projected * projected / f.max(1e-12)
+        } else {
+            let norm = x.mul_add(a.mul_add(x, 2. * c), f);
+            let norm = y.mul_add(d.mul_add(y, 2. * e), norm);
+            let norm = (2. * b * x).mul_add(y, norm);
+            let [wx, wy, wz] = item.weighted;
+            let projected = y.mul_add(wy, x.mul_add(wx, wz));
+            item.squared - projected * projected / norm.max(1e-12)
+        };
+        (item.opacity * (-0.5 * squared.max(0.)).exp()).clamp(0., 0.999)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlabPixel {
+    opacity: f32,
+    thickness: f32,
+    color: [f32; 3],
+    weight: f32,
+    normal: [f32; 3],
+    depth: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Pixel {
+    color: [f32; 3],
+    transmission: f32,
+    normal: [f32; 3],
+    depth: f32,
+}
+
+impl Pixel {
+    fn coverage(&self) -> f32 {
+        1. - self.transmission
+    }
+
+    fn composite(&mut self, slab: &SlabPixel) -> f32 {
+        let opacity = 1. - (-slab.thickness).exp();
+        let front = self.transmission * opacity;
+        self.transmission *= 1. - opacity;
+        let weight = slab.weight.max(1e-8);
+        let alpha = slab.opacity.max(1e-8);
+        for component in 0..3 {
+            self.color[component] =
+                front.mul_add(slab.color[component] / weight, self.color[component]);
+            self.normal[component] =
+                front.mul_add(slab.normal[component] / alpha, self.normal[component]);
+        }
+        self.depth = front.mul_add(slab.depth / alpha, self.depth);
+        front
+    }
+}
+
+fn filled_workspace<T: Copy>(
+    count: usize,
+    value: T,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<CpuWorkspaceVec<T>, TensorError> {
+    let mut workspace = backend.workspace_vec(context, count)?;
+    for index in 0..count {
+        if index.is_multiple_of(4096) {
+            context.check()?;
+        }
+        workspace.try_push(value)?;
+    }
+    Ok(workspace)
+}
+
+impl SplatRenderOptions<'_> {
+    fn rasterize(
+        &self,
+        plane: &ProjectionPlane,
+        projected: &mut [ProjectedGaussian],
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<CpuWorkspaceVec<Pixel>, GaussianSplatComputeError> {
+        let pixels = self.width * self.height;
+        let empty = Pixel {
+            color: [0.; 3],
+            normal: [0.; 3],
+            depth: 0.,
+            transmission: 1.,
+        };
+        let mut output = filled_workspace(pixels, empty, backend, context)?;
+        if projected.is_empty() {
+            return Ok(output);
+        }
+        let mut slab = filled_workspace(pixels, SlabPixel::default(), backend, context)?;
+        let count = projected.len();
+        let slabs = (count / 1000).clamp(1, 256);
+        if slabs > 1 {
+            projected.sort_unstable_by(|left, right| {
+                left.position[2]
+                    .total_cmp(&right.position[2])
+                    .then(left.ordinal.cmp(&right.ordinal))
+            });
+        }
+        let mut stale = 0;
+        let boundary = |index: usize| {
+            ((index as f64 * count as f64 / slabs as f64).round_ties_even() as usize).min(count)
+        };
+        for index in 0..slabs {
+            context.check()?;
+            slab.fill(SlabPixel::default());
+            let group = projected
+                .get_mut(boundary(index)..boundary(index + 1))
+                .ok_or(GaussianSplatComputeError::InvalidRender)?;
+            group.sort_unstable_by_key(|item| (item.size, item.ordinal));
+            for (ordinal, item) in group.iter().enumerate() {
+                if ordinal.is_multiple_of(64) {
+                    context.check()?;
+                }
+                let [cx, cy] = item.center;
+                let radius = item.size as f32;
+                let start_x = ((cx - radius) as usize).min(self.width);
+                let end_x = ((cx + radius + 1.) as usize).min(self.width);
+                let start_y = ((cy - radius) as usize).min(self.height);
+                let end_y = ((cy + radius + 1.) as usize).min(self.height);
+                for row in start_y..end_y {
+                    for column in start_x..end_x {
+                        let alpha = plane.alpha(item, column, row);
+                        let pixel = slab
+                            .get_mut(row * self.width + column)
+                            .ok_or(GaussianSplatComputeError::InvalidRender)?;
+                        pixel.opacity += alpha;
+                        pixel.thickness -= (-alpha).ln_1p();
+                        let weight = if self.sharpen == 1. {
+                            alpha
+                        } else {
+                            alpha.powf(self.sharpen)
+                        };
+                        pixel.weight += weight;
+                        for channel in 0..3 {
+                            pixel.color[channel] += weight * item.color[channel];
+                            pixel.normal[channel] += alpha * item.normal[channel];
+                        }
+                        pixel.depth += alpha * item.position[2];
+                    }
+                }
+            }
+            let mut maximum = 0_f32;
+            for (offset, (pixel, layer)) in output.iter_mut().zip(slab.iter()).enumerate() {
+                if offset.is_multiple_of(4096) {
+                    context.check()?;
+                }
+                maximum = maximum.max(pixel.composite(layer));
+            }
+            if index % 8 == 7 {
+                stale = if maximum < 1e-3 { stale + 1 } else { 0 };
+                if stale >= 2 {
+                    break;
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn smooth_normals(
+        &self,
+        pixels: &mut [Pixel],
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<(), TensorError> {
+        let mut kernel: [f32; 9] =
+            std::array::from_fn(|index| (-0.5 * ((index as f32 - 4.) / 1.2).powi(2)).exp());
+        let sum = kernel.iter().sum::<f32>();
+        for value in &mut kernel {
+            *value /= sum;
+        }
+        let mut temporary = filled_workspace(pixels.len(), [0.; 4], backend, context)?;
+        for (index, result) in temporary.iter_mut().enumerate() {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            let row = index / self.width;
+            let column = index % self.width;
+            for (tap, weight) in kernel.iter().enumerate() {
+                let Some(x) = (column + tap).checked_sub(4).filter(|x| *x < self.width) else {
+                    continue;
+                };
+                let pixel = &pixels[row * self.width + x];
+                let [x, y, z] = pixel.normal;
+                for (value, channel) in result.iter_mut().zip([x, y, z, pixel.coverage()]) {
+                    *value += weight * channel;
+                }
+            }
+        }
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            let row = index / self.width;
+            let column = index % self.width;
+            let mut values = [0.; 4];
+            for (tap, weight) in kernel.iter().enumerate() {
+                let Some(y) = (row + tap).checked_sub(4).filter(|y| *y < self.height) else {
+                    continue;
+                };
+                for (value, channel) in values.iter_mut().zip(temporary[y * self.width + column]) {
+                    *value += weight * channel;
+                }
+            }
+            let [x, y, z, coverage] = values;
+            pixel.normal = normalized([x, y, z].map(|v| v / coverage.max(1e-6)), 1e-6);
+        }
+        Ok(())
+    }
+
+    fn frame(
+        &self,
+        view: View,
+        items: &[Gaussian],
+        plate: Option<&[f32]>,
+        buffers: (&mut [f32], &mut [f32]),
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<(), GaussianSplatComputeError> {
+        let focal = if view.orthographic {
+            view.focal / vector_length(difference(view.eye, view.target)).max(1e-6)
+        } else {
+            view.focal
+        };
+        let plane = ProjectionPlane {
+            origin: [self.width as f32 / 2., self.height as f32 / 2.],
+            focal,
+            orthographic: view.orthographic,
+        };
+        let mut projected = plane.project(view, items, self, backend, context)?;
+        let empty = projected.is_empty();
+        let mut pixels = self.rasterize(&plane, &mut projected, backend, context)?;
+        drop(projected);
+        if !empty
+            && (self.headlight > 0.
+                || matches!(
+                    self.style,
+                    SplatRenderStyle::Normal | SplatRenderStyle::Clay
+                ))
+        {
+            self.smooth_normals(&mut pixels, backend, context)?;
+        }
+        let mut near = f32::INFINITY;
+        let mut far = f32::NEG_INFINITY;
+        if self.style == SplatRenderStyle::Depth {
+            for pixel in pixels.iter_mut().filter(|pixel| pixel.coverage() > 0.5) {
+                pixel.depth /= pixel.coverage();
+                near = near.min(pixel.depth);
+                far = far.max(pixel.depth);
+            }
+        }
+        let light = normalized([-0.4, -0.7, -0.6], 1e-8);
+        let (image, mask) = buffers;
+        for (index, ((pixel, color), coverage)) in pixels
+            .iter()
+            .zip(image.chunks_exact_mut(3))
+            .zip(mask)
+            .enumerate()
+        {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            *coverage = pixel.coverage().clamp(0., 1.);
+            let background = if let Some(values) = plate {
+                let offset = index * 3;
+                let rgb: [f32; 3] = values
+                    .get(offset..offset + 3)
+                    .and_then(|values| values.try_into().ok())
+                    .ok_or(GaussianSplatComputeError::InvalidRender)?;
+                rgb.map(|value| value.clamp(0., 1.))
+            } else {
+                self.background
+            };
+            let rgb = match self.style {
+                SplatRenderStyle::Color if empty => background,
+                _ if empty => [0.; 3],
+                SplatRenderStyle::Depth if *coverage > 0.5 => {
+                    [(far - pixel.depth) / (far - near).max(1e-6); 3]
+                }
+                SplatRenderStyle::Normal if *coverage > 0.5 => {
+                    let [x, y, z] = pixel.normal;
+                    [x, -y, -z].map(|value| value * 0.5 + 0.5)
+                }
+                SplatRenderStyle::Normal | SplatRenderStyle::Depth => [0.; 3],
+                SplatRenderStyle::Clay => {
+                    let diffuse = (dot(pixel.normal, light) * 0.5 + 0.5).clamp(0., 1.);
+                    let shade = 0.35 + 0.65 * diffuse * diffuse;
+                    std::array::from_fn(|axis| {
+                        pixel
+                            .transmission
+                            .mul_add(background[axis], pixel.color[axis] * shade)
+                    })
+                }
+                SplatRenderStyle::Color => {
+                    let diffuse = (-pixel.normal[2]).clamp(0., 1.);
+                    let shade = 1. - 0.6 * self.headlight + 0.6 * self.headlight * diffuse;
+                    std::array::from_fn(|axis| {
+                        display_color(
+                            pixel
+                                .transmission
+                                .mul_add(linear_color(background[axis]), pixel.color[axis] * shade),
+                        )
+                    })
+                }
+            };
+            color.copy_from_slice(&rgb.map(|channel| channel.clamp(0., 1.)));
+        }
+        Ok(())
+    }
+}
+
+pub fn render_splats(
+    splat: &NativeSplatPayload,
+    options: &SplatRenderOptions<'_>,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<(ImageTensor, Tensor), GaussianSplatComputeError> {
+    context.check()?;
+    backend.validate_scratch_reservation(&context.scratch)?;
+    check_splat_device(splat, backend)?;
+    if !(64..=2048).contains(&options.width)
+        || !(64..=2048).contains(&options.height)
+        || !(-240..=240).contains(&options.frames)
+        || !(0.1..=5.).contains(&options.scale)
+        || !(1.0..=8.).contains(&options.sharpen)
+        || !(0.0..=3.).contains(&options.headlight)
+        || !(0.0..=1.).contains(&options.opacity_threshold)
+        || options
+            .background
+            .iter()
+            .any(|value| !(0.0..=1.).contains(value))
+    {
+        return Err(GaussianSplatComputeError::InvalidRender);
+    }
+    let frames = (options.frames.unsigned_abs() as usize).max(1);
+    let batches = usize::try_from(splat.batch_count()).map_err(|_| TensorError::ShapeOverflow)?;
+    let total = frames
+        .checked_mul(batches)
+        .ok_or(TensorError::ShapeOverflow)?;
+    let frame_pixels = options.width * options.height;
+    let pixels = frame_pixels
+        .checked_mul(total)
+        .ok_or(TensorError::ShapeOverflow)?;
+    let mut image = filled_workspace(
+        pixels.checked_mul(3).ok_or(TensorError::ShapeOverflow)?,
+        0_f32,
+        backend,
+        context,
+    )?;
+    let mut mask = filled_workspace(pixels, 0_f32, backend, context)?;
+    let width = options.width as u64;
+    let height = options.height as u64;
+    let half_size = options.width.min(options.height) as f64 / 2.;
+    let supplied = options
+        .camera
+        .map(|camera| View::from_camera(camera, half_size))
+        .transpose()?;
+    let plate = if let Some(source) = options.plate {
+        let (batch, source_height, source_width, channels) = source.dimensions()?;
+        if batch == 0 || channels < 3 || source.tensor().descriptor().device() != backend.device() {
+            return Err(GaussianSplatComputeError::InvalidRender);
+        }
+        let source = if channels == 3 {
+            source.clone()
+        } else {
+            let values = source.as_f32_slice()?;
+            let mut rgb = backend.workspace_vec(context, values.len() / channels as usize * 3)?;
+            for (index, pixel) in values.chunks_exact(channels as usize).enumerate() {
+                if index.is_multiple_of(4096) {
+                    context.check()?;
+                }
+                for value in pixel.iter().take(3) {
+                    rgb.try_push(*value)?;
+                }
+            }
+            ImageTensor::from_f32(
+                backend,
+                context,
+                batch,
+                source_height,
+                source_width,
+                3,
+                &rgb,
+            )?
+        };
+        Some(source.resize(
+            width,
+            height,
+            ResizeMode::Bicubic,
+            ResizeCrop::Disabled,
+            backend,
+            context,
+        )?)
+    } else {
+        None
+    };
+    let plate_values = plate.as_ref().map(ImageTensor::as_f32_slice).transpose()?;
+    let mut buffers = image
+        .chunks_exact_mut(frame_pixels * 3)
+        .zip(mask.chunks_exact_mut(frame_pixels));
+    for batch in 0..batches {
+        let items = active_gaussians(splat, batch, options.opacity_threshold, backend, context)?;
+        let view = match supplied {
+            Some(view) => view,
+            None => auto_view(&items, half_size, backend, context)?,
+        };
+        for frame in 0..frames {
+            context.check()?;
+            let angle = std::f64::consts::TAU * frame as f64 / frames as f64
+                * options.frames.signum() as f64;
+            let view = if frames > 1 { view.orbit(angle) } else { view };
+            let background = if let Some(plate) = plate_values {
+                let stride = frame_pixels * 3;
+                let count = plate.len() / stride;
+                if count == 0 {
+                    return Err(GaussianSplatComputeError::InvalidRender);
+                }
+                let offset = (batch * frames + frame) % count * stride;
+                Some(
+                    plate
+                        .get(offset..offset + stride)
+                        .ok_or(GaussianSplatComputeError::InvalidRender)?,
+                )
+            } else {
+                None
+            };
+            options.frame(
+                view,
+                &items,
+                background,
+                buffers
+                    .next()
+                    .ok_or(GaussianSplatComputeError::InvalidRender)?,
+                backend,
+                context,
+            )?;
+        }
+    }
+    let output = ImageTensor::from_f32(backend, context, total as u64, height, width, 3, &image)?;
+    drop(image);
+    let coverage = tensor_from_f32_with_context_exact_native(
+        backend,
+        &[total as u64, height, width],
+        &mask,
+        DType::F32,
+        backend.device(),
+        context,
+    )?;
+    context.check()?;
+    Ok((output, coverage))
 }

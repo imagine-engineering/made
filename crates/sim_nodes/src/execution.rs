@@ -3849,6 +3849,42 @@ impl NativeNodeContext {
         Ok(())
     }
 
+    pub(crate) fn publish_pair(
+        &self,
+        first: NativeStoredPayload,
+        second: NativeStoredPayload,
+        failure: impl Fn(String) -> NativeNodeFailure,
+    ) -> Result<Vec<NativeValue>, NativeNodeFailure> {
+        let mut handles = Vec::with_capacity(2);
+        let publish = || {
+            for payload in [first, second] {
+                handles.push(
+                    self.handle_store()
+                        .publish(payload, &self.cancellation)
+                        .map_err(|error| failure(error.to_string()))?,
+                );
+            }
+            self.cancellation
+                .check()
+                .map_err(|error| failure(error.to_string()))
+        };
+        if let Err(mut error) = publish() {
+            let cleanup = CancellationToken::default();
+            for handle in handles.iter().rev() {
+                if let Err(cause) = self.handle_store().revoke(handle, &cleanup) {
+                    error
+                        .message
+                        .push_str(&format!(". Output rollback failed: {cause}"));
+                }
+            }
+            return Err(error);
+        }
+        Ok(handles
+            .into_iter()
+            .map(|value| NativeValue::Handle { value })
+            .collect())
+    }
+
     pub fn handle_store(&self) -> &dyn NativeHandleStore {
         self.handle_store.as_ref()
     }
