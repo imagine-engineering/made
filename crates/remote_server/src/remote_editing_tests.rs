@@ -21864,16 +21864,10 @@ async fn wait_for_coverage_workload(marker: &Path, cx: &mut TestAppContext) -> u
     any(target_os = "linux", target_os = "macos")
 ))]
 async fn assert_coverage_workload_stopped(child: u32, cx: &mut TestAppContext) {
-    #[cfg(target_os = "linux")]
-    let status_path = Path::new("/proc").join(child.to_string()).join("status");
     let mut stopped = false;
     for _ in 0..200 {
         #[cfg(target_os = "linux")]
-        let exited = match std::fs::read_to_string(&status_path) {
-            Ok(status) => status.lines().any(|line| line.starts_with("State:\tZ")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => panic!("read held process status: {error}"),
-        };
+        let exited = util::test::process_has_exited(child).expect("read held process status");
         #[cfg(target_os = "macos")]
         let exited = {
             let pid = libc::pid_t::try_from(child).expect("valid child process ID");

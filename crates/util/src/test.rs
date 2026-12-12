@@ -8,6 +8,46 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+pub fn process_has_exited(process_id: u32) -> std::io::Result<bool> {
+    let status = std::fs::read_to_string(format!("/proc/{process_id}/status"));
+    process_status_shows_exit(status)
+}
+
+#[cfg(target_os = "linux")]
+fn process_status_shows_exit(status: std::io::Result<String>) -> std::io::Result<bool> {
+    match status {
+        Ok(text) => Ok(text.lines().any(|line| line.starts_with("State:\tZ"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        // A process can be reaped between opening and reading its procfs entry.
+        // Require a fresh observation on the next poll before declaring it gone.
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn process_exit_requires_a_missing_or_zombie_process() {
+    use std::io::{Error, ErrorKind};
+
+    assert!(!process_has_exited(std::process::id()).expect("inspect this process"));
+    assert!(
+        !process_status_shows_exit(Err(Error::from_raw_os_error(libc::ESRCH))).expect("recheck")
+    );
+    assert!(process_status_shows_exit(Err(Error::from(ErrorKind::NotFound))).expect("removed"));
+    assert!(
+        process_status_shows_exit(Ok("Name:\tworker\nState:\tZ (zombie)\n".into()))
+            .expect("zombie")
+    );
+    assert_eq!(
+        process_status_shows_exit(Err(Error::from(ErrorKind::PermissionDenied)))
+            .expect_err("inspection error")
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+}
+
 pub struct TempTree {
     _temp_dir: TempDir,
     path: PathBuf,

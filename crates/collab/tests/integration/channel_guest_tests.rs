@@ -5871,15 +5871,9 @@ async fn wait_for_relay_coverage_child(
 
 #[cfg(all(feature = "rust-tools-test", target_os = "linux"))]
 async fn wait_for_relay_coverage_child_to_stop(child: u32, executor: &BackgroundExecutor) {
-    let status_path = format!("/proc/{child}/status");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let stopped = match std::fs::read_to_string(&status_path) {
-            Ok(text) => text.lines().any(|line| line.starts_with("State:\tZ")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => panic!("could not inspect the held workload: {error}"),
-        };
-        if stopped {
+        if util::test::process_has_exited(child).expect("inspect the held workload") {
             return;
         }
         assert!(
