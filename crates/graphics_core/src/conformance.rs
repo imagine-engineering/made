@@ -381,6 +381,27 @@ fn at_gra_node_036_176_nc23_reads_each_mapped_string_in_context() {
             ["α", "", "👩‍💻", ""]
         );
         let constant = map(text("界"));
+        let target = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(
+                graphite_std::text_nodes::string_join::IDENTIFIER,
+            ),
+            inputs: vec![
+                NodeInput::node(NodeId(3), 0),
+                text(":"),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ],
+            ..Default::default()
+        };
+        let mapped = || crate::evaluate::StringListSource::Map {
+            node: &constant,
+            split: &split,
+            reader: None,
+        };
+        assert_eq!(
+            StringOperation::join(&target, mapped(), 64).await,
+            Ok("界:界:界:界".into())
+        );
+        assert!(StringOperation::join(&target, mapped(), 20).await.is_err());
         let strings = StringOperation::map(&constant, &split, None, 64)
             .await
             .expect("map constant");
@@ -437,7 +458,7 @@ fn at_gra_node_036_176_nc23_reads_each_mapped_string_in_context() {
 
 #[test]
 fn at_gra_node_182_190_nc23_split_and_join_list_boundaries() {
-    use crate::evaluate::StringOperation;
+    use crate::evaluate::{StringListSource, StringOperation};
     use graphite_graph_craft::document::{
         DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
     };
@@ -477,16 +498,29 @@ fn at_gra_node_182_190_nc23_split_and_join_list_boundaries() {
             );
             for (escape, separator) in [(true, "\t"), (false, r"\t")] {
                 assert_eq!(
-                    StringOperation::join(&join(r"\t", escape), &source, 64).await,
+                    StringOperation::join(
+                        &join(r"\t", escape),
+                        StringListSource::Split(&source),
+                        64
+                    )
+                    .await,
                     Ok(rows.join(separator))
                 );
             }
         }
         let source = split("a,b", ",", false);
         let mut target = join(",", false);
-        assert!(StringOperation::join(&target, &source, 4).await.is_err());
+        assert!(
+            StringOperation::join(&target, StringListSource::Split(&source), 4)
+                .await
+                .is_err()
+        );
         target.inputs = vec![NodeInput::node(NodeId(1), 1), string(","), flag(false)];
-        assert!(StringOperation::join(&target, &source, 64).await.is_err());
+        assert!(
+            StringOperation::join(&target, StringListSource::Split(&source), 64)
+                .await
+                .is_err()
+        );
         assert!(
             StringOperation::split(&split("1234", "", false), 4)
                 .await
@@ -495,7 +529,7 @@ fn at_gra_node_182_190_nc23_split_and_join_list_boundaries() {
         let mut hidden = source.clone();
         hidden.visible = false;
         assert!(
-            StringOperation::join(&join(",", false), &hidden, 64)
+            StringOperation::join(&join(",", false), StringListSource::Split(&hidden), 64)
                 .await
                 .is_err()
         );

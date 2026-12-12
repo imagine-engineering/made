@@ -7019,6 +7019,7 @@ pub struct GddGraphNode {
     string_inputs: Vec<GddStringInput>,
     string_operation: Option<crate::evaluate::StringOperation>,
     can_supply_read_string: bool,
+    can_supply_mapped_list: bool,
     can_preview_numeric_output: bool,
     graphic_profile: Option<SavedGraphicProfile>,
     can_preview_merge_thumbnail: bool,
@@ -7106,6 +7107,58 @@ impl GddStringInput {
             GddStringValue::Flag(value) => TaggedValue::Bool(*value),
         };
         NodeInput::value(value, self.exposed)
+    }
+}
+
+fn string_list_source<'a>(
+    interface: &'a NodeNetworkInterface,
+    path: &[NodeId],
+    id: &NodeId,
+) -> Option<crate::evaluate::StringListSource<'a>> {
+    use crate::evaluate::{StringListSource, StringOperation};
+    let resolve = |id: &NodeId| {
+        let node = interface.document_node(id, path)?;
+        if interface.is_layer(id, path) {
+            return None;
+        }
+        string_inputs(node)?;
+        Some(node)
+    };
+    let node = resolve(id)?;
+    match StringOperation::from_node(node)? {
+        StringOperation::Split => Some(StringListSource::Split(node)),
+        StringOperation::Map => {
+            let [
+                NodeInput::Node {
+                    node_id,
+                    output_index: 0,
+                },
+                mapped,
+            ] = node.inputs.as_slice()
+            else {
+                return None;
+            };
+            let split = resolve(node_id)?;
+            StringOperation::Split.check_context(split).ok()?;
+            let reader = match mapped {
+                NodeInput::Node {
+                    node_id,
+                    output_index: 0,
+                } => {
+                    let reader = resolve(node_id)?;
+                    StringOperation::Read.check_context(reader).ok()?;
+                    Some(reader)
+                }
+                NodeInput::Value { .. } => None,
+                _ => return None,
+            };
+            Some(StringListSource::Map {
+                node,
+                split,
+                reader,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -7727,26 +7780,26 @@ impl GddGraphNode {
             .then_some(GddStringValue::Reader(source.local_id))
     }
 
-    pub fn split_source_value(&self, source: &Self) -> Option<GddStringValue> {
-        self.can_connect_string_split(source)
-            .then_some(GddStringValue::StringList(Some(source.local_id)))
-    }
-
-    fn can_connect_string_split(&self, source: &Self) -> bool {
-        self.same_network_as(source)
+    pub fn string_list_source_value(&self, source: &Self) -> Option<GddStringValue> {
+        use crate::evaluate::StringOperation;
+        let split = source.string_operation == Some(StringOperation::Split)
+            && !source.string_inputs.is_empty();
+        (self.same_network_as(source)
             && self.local_id != source.local_id
-            && matches!(
-                self.string_operation,
-                Some(
-                    crate::evaluate::StringOperation::Join | crate::evaluate::StringOperation::Map
-                )
-            )
-            && source.string_operation == Some(crate::evaluate::StringOperation::Split)
-            && !source.string_inputs.is_empty()
+            && match self.string_operation {
+                Some(StringOperation::Join) => split || source.can_supply_mapped_list,
+                Some(StringOperation::Map) => split,
+                _ => false,
+            }
             && matches!(
                 self.string_inputs.first().map(|input| &input.value),
                 Some(GddStringValue::StringList(None))
-            )
+            ))
+        .then_some(GddStringValue::StringList(Some(source.local_id)))
+    }
+
+    pub fn accepts_mapped_list(&self) -> bool {
+        self.string_operation == Some(crate::evaluate::StringOperation::Join)
     }
 
     pub fn is_format_number(&self) -> bool {
@@ -8824,6 +8877,7 @@ impl InspectedGddV1 {
                     string_inputs: Vec::new(),
                     string_operation: None,
                     can_supply_read_string: false,
+                    can_supply_mapped_list: false,
                     can_preview_numeric_output: false,
                     graphic_profile: None,
                     can_preview_merge_thumbnail: false,
@@ -9051,6 +9105,8 @@ impl InspectedGddV1 {
             {
                 node.string_operation = Some(operation);
                 let inputs = string_inputs(document);
+                node.can_supply_mapped_list = operation == crate::evaluate::StringOperation::Map
+                    && string_list_source(&interface, path, &node.local_id).is_some();
                 node.can_supply_read_string =
                     operation == crate::evaluate::StringOperation::Read && inputs.is_some();
                 node.string_inputs = inputs.unwrap_or_default();
@@ -11256,44 +11312,26 @@ impl InspectedGddV1 {
         use crate::evaluate::StringOperation;
         let evaluate = async {
             match operation {
-                StringOperation::Split => {
-                    let list = StringOperation::split(document, MAX_PREVIEW_VALUES).await?;
+                StringOperation::Split | StringOperation::Map => {
+                    let source = string_list_source(&interface, &node.network_path, &node.local_id)
+                        .ok_or("Expected String Split or a Map String fed by String Split and a literal or Read String.")?;
+                    let list = source.evaluate(MAX_PREVIEW_VALUES).await?;
                     Ok(GddStringOutput::Strings(
                         list.iter_element_values().cloned().collect(),
                     ))
                 }
-                StringOperation::Join | StringOperation::Map => {
+                StringOperation::Join => {
                     let Some(NodeInput::Node {
                         node_id,
                         output_index: 0,
                     }) = document.inputs.first()
                     else {
-                        return Err("Connect String Split to the Strings input.");
+                        return Err("Connect String Split or Map String to Strings.");
                     };
-                    let source = interface
-                        .document_node(node_id, &node.network_path)
-                        .filter(|_| !interface.is_layer(node_id, &node.network_path))
-                        .ok_or("Expected a String Split in the same network.")?;
-                    if operation == StringOperation::Map {
-                        let reader = match document.inputs.get(1) {
-                            Some(NodeInput::Node {
-                                node_id,
-                                output_index: 0,
-                            }) => Some(
-                                interface
-                                    .document_node(node_id, &node.network_path)
-                                    .filter(|_| !interface.is_layer(node_id, &node.network_path))
-                                    .ok_or("Expected Read String in the same network.")?,
-                            ),
-                            _ => None,
-                        };
-                        let list =
-                            StringOperation::map(document, source, reader, MAX_PREVIEW_VALUES)
-                                .await?;
-                        return Ok(GddStringOutput::Strings(
-                            list.iter_element_values().cloned().collect(),
-                        ));
-                    }
+                    let source = string_list_source(&interface, &node.network_path, node_id)
+                        .ok_or(
+                            "Expected String Split or a connected Map String in the same network.",
+                        )?;
                     let output =
                         StringOperation::join(document, source, MAX_PREVIEW_VALUES).await?;
                     Ok(GddStringOutput::from(TaggedValue::String(output)))
@@ -20759,24 +20797,24 @@ impl InspectedGddV1 {
                 &new.value
             {
                 use crate::evaluate::StringOperation;
-                let required = match (&new.value, index, operation) {
-                    (GddStringValue::Reader(_), 1, StringOperation::Map) => StringOperation::Read,
-                    (
-                        GddStringValue::StringList(_),
-                        0,
-                        StringOperation::Map | StringOperation::Join,
-                    ) => StringOperation::Split,
-                    _ => return Err(GddArchiveError::InvalidGraphConnection),
-                };
-                if !new.exposed
-                    || interface
+                let compatible = match (&new.value, index, operation) {
+                    (GddStringValue::Reader(_), 1, StringOperation::Map) => interface
                         .document_node(upstream, path)
-                        .is_none_or(|source| {
-                            StringOperation::from_node(source) != Some(required)
-                                || string_inputs(source).is_none()
-                        })
-                    || interface.is_layer(upstream, path)
-                {
+                        .is_some_and(|source| {
+                            !interface.is_layer(upstream, path)
+                                && StringOperation::from_node(source) == Some(StringOperation::Read)
+                                && string_inputs(source).is_some()
+                        }),
+                    (GddStringValue::StringList(_), 0, StringOperation::Map) => matches!(
+                        string_list_source(&interface, path, upstream),
+                        Some(crate::evaluate::StringListSource::Split(_))
+                    ),
+                    (GddStringValue::StringList(_), 0, StringOperation::Join) => {
+                        string_list_source(&interface, path, upstream).is_some()
+                    }
+                    _ => false,
+                };
+                if !new.exposed || !compatible {
                     return Err(GddArchiveError::InvalidGraphConnection);
                 }
                 if interface.is_chain(upstream, path) || interface.is_chain(&node.local_id, path) {
@@ -45751,7 +45789,7 @@ mod tests {
             let map = find(&nodes, 3);
             let reader = find(&nodes, 4);
             assert!(map.reader_source_value(&split).is_none());
-            assert!(map.split_source_value(&reader).is_none());
+            assert!(map.string_list_source_value(&reader).is_none());
             assert!(archive.preview_graph_string_output(&map).await.is_err());
             assert_eq!(
                 archive
@@ -45762,7 +45800,7 @@ mod tests {
             );
             let mut mapped = map.string_inputs().to_vec();
             mapped.first_mut().expect("Strings").value =
-                map.split_source_value(&split).expect("list source");
+                map.string_list_source_value(&split).expect("list source");
             mapped.get_mut(1).expect("Mapped").value = GddStringValue::Reader(split.local_id);
             assert!(matches!(
                 archive
@@ -45801,10 +45839,58 @@ mod tests {
                 find(&redone.graph_nodes().await.expect("redone"), 3).string_inputs(),
                 mapped
             );
+            assert!(join.string_list_source_value(&map).is_none());
+            let nodes = redone.graph_nodes().await.expect("mapped graph");
+            let mapped_join = find(&nodes, 2);
+            let source = find(&nodes, 3);
+            assert!(source.string_list_source_value(&source).is_none());
+            let mut draft = mapped_join.string_inputs().to_vec();
+            draft.first_mut().expect("Strings").value = mapped_join
+                .string_list_source_value(&source)
+                .expect("mapped strings");
+            draft.get_mut(1).expect("Separator").value = GddStringValue::Text("|".into());
+            let chain = redone
+                .set_graph_string_inputs_in_copy(&mapped_join, draft.clone(), budget())
+                .await
+                .expect("join mapped rows");
+            let reopened = find(&chain.graph_nodes().await.expect("reopen join"), 2);
+            assert_eq!(reopened.string_inputs(), draft);
+            assert_eq!(
+                chain
+                    .preview_graph_string_output(&reopened)
+                    .await
+                    .expect("mapped result"),
+                GddStringOutput::from(TaggedValue::String("|π||👩‍💻|".into()))
+            );
+            let separate = chain
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo join");
+            let nodes = separate.graph_nodes().await.expect("retained map");
+            assert_eq!(find(&nodes, 2).string_inputs(), join.string_inputs());
+            assert_eq!(
+                separate
+                    .preview_graph_string_output(&find(&nodes, 3))
+                    .await
+                    .expect("retained rows"),
+                expected
+            );
+            let replay = separate
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("restore join");
+            let restored = find(&replay.graph_nodes().await.expect("restored chain"), 2);
+            assert_eq!(
+                replay
+                    .preview_graph_string_output(&restored)
+                    .await
+                    .expect("restored result"),
+                GddStringOutput::from(TaggedValue::String("|π||👩‍💻|".into()))
+            );
             assert!(archive.preview_graph_string_output(&join).await.is_err());
-            assert!(split.split_source_value(&join).is_none());
+            assert!(split.string_list_source_value(&join).is_none());
             let mut inputs = join.string_inputs().to_vec();
-            for invalid in [join.local_id, NodeId(99)] {
+            for invalid in [join.local_id, NodeId(99), map.local_id, reader.local_id] {
                 inputs.first_mut().expect("Strings").value =
                     GddStringValue::StringList(Some(invalid));
                 assert!(matches!(
@@ -45815,7 +45901,7 @@ mod tests {
                 ));
             }
             inputs.first_mut().expect("Strings").value = join
-                .split_source_value(&split)
+                .string_list_source_value(&split)
                 .expect("compatible same network");
             inputs.get_mut(1).expect("Separator").value = GddStringValue::Text(r"\t".into());
             let connected = archive
@@ -45832,7 +45918,7 @@ mod tests {
                     .expect("joined"),
                 GddStringOutput::from(TaggedValue::String("\tπ\t\t👩‍💻\t".into()))
             );
-            assert!(join.split_source_value(&find(&nodes, 1)).is_none());
+            assert!(join.string_list_source_value(&find(&nodes, 1)).is_none());
             assert_eq!(
                 connected
                     .preview_graph_string_output(&find(&nodes, 1))

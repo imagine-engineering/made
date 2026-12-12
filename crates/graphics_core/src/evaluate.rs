@@ -322,6 +322,28 @@ pub(crate) enum StringOperation {
     Trim,
 }
 
+pub(crate) enum StringListSource<'a> {
+    Split(&'a DocumentNode),
+    Map {
+        node: &'a DocumentNode,
+        split: &'a DocumentNode,
+        reader: Option<&'a DocumentNode>,
+    },
+}
+
+impl StringListSource<'_> {
+    pub(crate) async fn evaluate(self, limit: usize) -> Result<List<String>, &'static str> {
+        match self {
+            Self::Split(node) => StringOperation::split(node, limit).await,
+            Self::Map {
+                node,
+                split,
+                reader,
+            } => StringOperation::map(node, split, reader, limit).await,
+        }
+    }
+}
+
 impl StringOperation {
     pub(crate) fn from_node(node: &DocumentNode) -> Option<Self> {
         use graphite_std::text_nodes::{
@@ -480,7 +502,7 @@ impl StringOperation {
 
     pub(crate) async fn join(
         node: &DocumentNode,
-        source: &DocumentNode,
+        source: StringListSource<'_>,
         limit: usize,
     ) -> Result<String, &'static str> {
         use graphite_std::text_nodes::StringJoinNode;
@@ -493,7 +515,7 @@ impl StringOperation {
             escape,
         ] = node.inputs.as_slice()
         else {
-            return Err("Connect the output of String Split to Strings.");
+            return Err("Connect String Split or Map String to Strings.");
         };
         let (Some(TaggedValue::String(separator)), Some(TaggedValue::Bool(escape))) =
             (separator.as_value(), escape.as_value())
@@ -503,7 +525,7 @@ impl StringOperation {
         let remaining = limit
             .checked_sub(separator.len())
             .ok_or("The separator exceeds the preview budget.")?;
-        let strings = Self::split(source, remaining).await?;
+        let strings = source.evaluate(remaining).await?;
         let join = StringJoinNode::new(
             Input(strings),
             Input(Item::new_from_element(separator.clone())),

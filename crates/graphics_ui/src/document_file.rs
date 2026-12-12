@@ -2696,7 +2696,7 @@ impl StringDraft {
                         return Err("Choose a capitalization style.".to_owned());
                     }
                     GddStringValue::StringList(_) => {
-                        return Err("Choose a String Split output.".to_owned());
+                        return Err("Choose a source for Strings.".to_owned());
                     }
                     GddStringValue::Flag(_) => {
                         return Err(format!("{} must be a checkbox.", input.name));
@@ -21749,7 +21749,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 (if reader {
                     node.reader_source_value(source)
                 } else {
-                    node.split_source_value(source)
+                    node.string_list_source_value(source)
                 })
                 .map(|value| (index, source.label().to_owned(), value))
             })
@@ -21757,6 +21757,8 @@ canvas.resize_armed = !canvas.resize_armed;
         if choices.peek().is_none() {
             return panel.child(Label::new(if reader {
                 "Enter a literal or add Read String to use the current row."
+            } else if node.accepts_mapped_list() {
+                "Add String Split or connect Map String in this network."
             } else {
                 "Add a String Split in this network to supply Strings."
             }));
@@ -21800,7 +21802,9 @@ canvas.resize_armed = !canvas.resize_armed;
         let label = if reader {
             "Choose Read String"
         } else if source.is_some() {
-            "Change Split Source"
+            "Change List Source"
+        } else if node.accepts_mapped_list() {
+            "Choose Split or Map"
         } else {
             "Choose String Split"
         };
@@ -27662,7 +27666,7 @@ pub(crate) mod tests {
             let split = form
                 .nodes
                 .iter()
-                .position(|node| map.split_source_value(node).is_some())
+                .position(|node| map.string_list_source_value(node).is_some())
                 .expect("Split");
             let reader = form
                 .nodes
@@ -27720,6 +27724,125 @@ pub(crate) mod tests {
             assert_eq!(text, r#"["π","","β"]"#);
             assert!(item.is_dirty(cx));
         });
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_176_182_workspace_joins_mapped_strings(cx: &mut TestAppContext) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::text_nodes::{map_string, string_join, string_split};
+        let node = |identifier, inputs| DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(identifier),
+            inputs,
+            ..Default::default()
+        };
+        let text = |string: &str| NodeInput::value(TaggedValue::String(string.into()), false);
+        let escape = NodeInput::value(TaggedValue::Bool(false), false);
+        let split = node(
+            string_split::IDENTIFIER,
+            vec![text("a::b"), text(":"), escape.clone()],
+        );
+        let map = node(
+            map_string::IDENTIFIER,
+            vec![NodeInput::node(NodeId(1), 0), text("π")],
+        );
+        let join = node(
+            string_join::IDENTIFIER,
+            vec![
+                NodeInput::type_default(graphite_core_types::list!(String), true),
+                text(" / "),
+                escape,
+            ],
+        );
+        let original =
+            string_nodes_archive([(NodeId(1), split), (NodeId(2), map), (NodeId(3), join)]).await;
+        let path = PathBuf::from("/project/join-mapped.gdd.zip");
+        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (join, map) = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let (index, join) = form
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, node)| node.accepts_mapped_list())
+                .expect("Join");
+            let map = form
+                .nodes
+                .iter()
+                .position(|node| {
+                    matches!(
+                        node.string_inputs().first().map(|input| &input.value),
+                        Some(GddStringValue::StringList(Some(_)))
+                    ) && join.string_list_source_value(node).is_some()
+                })
+                .expect("Map");
+            (index, map)
+        });
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(
+            window,
+            match join {
+                0 => "GRAPHITE-GDD-NODE-COPY-ITEM-0",
+                1 => "GRAPHITE-GDD-NODE-COPY-ITEM-1",
+                _ => "GRAPHITE-GDD-NODE-COPY-ITEM-2",
+            },
+        );
+        paint(window);
+        click(window, "GRAPHITE-GDD-STRING-SOURCES");
+        paint(window);
+        click(
+            window,
+            match map {
+                0 => "GRAPHITE-GDD-STRING-SOURCE-0",
+                1 => "GRAPHITE-GDD-STRING-SOURCE-1",
+                _ => "GRAPHITE-GDD-STRING-SOURCE-2",
+            },
+        );
+        paint(window);
+        assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-APPLY-STRING");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
+                panic!("Join preview")
+            };
+            assert_eq!(text, r#""π / π / π""#);
+            assert!(item.is_dirty(cx));
+        });
+        let destination = PathBuf::from("/project/join-mapped.gdd");
+        paint(window);
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("saved graph");
+        let nodes = reopened.graph_nodes().await.expect("reopen");
+        let target = nodes
+            .iter()
+            .find(|node| node.accepts_mapped_list())
+            .expect("saved join");
+        assert_eq!(
+            reopened
+                .preview_graph_string_output(target)
+                .await
+                .expect("mapped rows"),
+            GddStringOutput::from(TaggedValue::String("π / π / π".into()))
+        );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
             original.as_slice()
