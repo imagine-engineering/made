@@ -1888,7 +1888,11 @@ mod tests {
                     .expect("tree nodes")
                     .values()
                     .any(|node| {
-                        node["aria"]["role"] == "SearchInput" && node["aria"]["value"] == "audit"
+                        node["aria"]["role"] == "SearchInput"
+                            && node["aria"]["value"] == "audit"
+                            && node["aria"]["on_action"].as_array().is_some_and(|actions| {
+                                actions.iter().any(|action| action == "SetValue")
+                            })
                     })
             );
         });

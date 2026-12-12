@@ -118,6 +118,16 @@ impl<D: PickerDelegate> Picker<D> {
                     .role(gpui::Role::SearchInput)
                     .aria_label(self.delegate.placeholder_text(window, cx))
                     .aria_value(self.query(cx))
+                    .on_a11y_action(gpui::AccessibleAction::SetValue, {
+                        let picker = cx.weak_entity();
+                        move |data, window, cx| {
+                            if let Some(gpui::accesskit::ActionData::Value(query)) = data
+                                && let Some(picker) = picker.upgrade()
+                            {
+                                picker.update(cx, |picker, cx| picker.set_query(query, window, cx));
+                            }
+                        }
+                    })
                     .child(div().flex_1().child(editor.render(window, cx)))
                     .children(self.delegate.searchbar_trailer(window, cx))
                     .when(self.delegate.supports_multi_select(), |this| {
