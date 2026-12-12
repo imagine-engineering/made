@@ -1,17 +1,17 @@
 use crate::three_d::{
-    Matrix3, axes_to_rotation, difference, dot, look_at_rotation, normalize_quaternion, normalized,
-    quaternion_product, rotation_matrix,
+    Matrix3, axes_to_rotation, cross, difference, dot, look_at_rotation, normalize_quaternion,
+    normalized, quaternion_product, rotation_matrix,
 };
 use crate::{
     GaussianSplatCodecError, GaussianSplatCodecLimits, GaussianSplatData, GaussianSplatRecord,
     NativeCameraPayload, NativeCameraProjection, NativeCameraRole, NativeFile3DFormat,
-    NativeFile3DPayload, NativeFile3DRole, NativeMediaPayloadError, NativeSplatPayload,
-    encode_gaussian_ksplat, encode_gaussian_ply, encode_gaussian_spz,
-    gaussian_splat::decode_gaussian_splat_as,
+    NativeFile3DPayload, NativeFile3DRole, NativeMediaPayloadError, NativeMeshBatch,
+    NativeMeshPayload, NativeSplatPayload, encode_gaussian_ksplat, encode_gaussian_ply,
+    encode_gaussian_spz, gaussian_splat::decode_gaussian_splat_as,
 };
 use sim_tensor::{
     CpuBackend, CpuWorkspaceVec, DType, ExecutionContext, ImageTensor, ResizeCrop, ResizeMode,
-    Tensor, TensorBackend, TensorError,
+    Tensor, TensorBackend, TensorDescriptor, TensorError,
     generated_elementwise_or_runtime_operation_13::{
         ElementwiseRuntimePartThirteenError, quantile_with_context_exact_native,
     },
@@ -43,6 +43,8 @@ pub enum GaussianSplatComputeError {
     InvalidTransform,
     #[error("Invalid splat render parameters or projection")]
     InvalidRender,
+    #[error("Invalid splat mesh parameters or density grid")]
+    InvalidMesh,
     #[error("Splat tensors must be resident on the active CPU device")]
     DeviceMismatch,
     #[error("MergeSplat inputs must have the same batch size")]
@@ -1467,4 +1469,755 @@ pub fn render_splats(
     )?;
     context.check()?;
     Ok((output, coverage))
+}
+
+#[derive(Clone, Copy)]
+pub struct SplatMeshOptions {
+    pub resolution: usize,
+    pub kernel: usize,
+    pub smooth: usize,
+    pub level: f64,
+    pub min_component: usize,
+    pub min_opacity: f32,
+    pub color_sharpen: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct DensityVoxel {
+    density: f32,
+    weighted_color: [half::f16; 4],
+    vertex: Option<std::num::NonZeroU32>,
+}
+
+#[derive(Clone, Copy)]
+struct DensityRow {
+    start: usize,
+    end: usize,
+    offset: usize,
+}
+
+impl DensityRow {
+    fn index(self, z: usize) -> Option<usize> {
+        (self.start..self.end)
+            .contains(&z)
+            .then(|| self.offset + (z - self.start))
+    }
+}
+
+struct DensityGrid {
+    origin: [f32; 3],
+    spacing: f32,
+    size: [usize; 3],
+    rows: CpuWorkspaceVec<DensityRow>,
+    voxels: CpuWorkspaceVec<DensityVoxel>,
+    sharpen: f32,
+}
+
+impl DensityGrid {
+    fn build(
+        items: &[Gaussian],
+        options: SplatMeshOptions,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<Self, GaussianSplatComputeError> {
+        let mut low = [f32::INFINITY; 3];
+        let mut high = [f32::NEG_INFINITY; 3];
+        let mut scales = backend.workspace_vec(
+            context,
+            items
+                .len()
+                .checked_mul(3)
+                .ok_or(TensorError::ShapeOverflow)?,
+        )?;
+        for (index, item) in items.iter().enumerate() {
+            if index.is_multiple_of(1024) {
+                context.check()?;
+            }
+            for axis in 0..3 {
+                low[axis] = low[axis].min(item.position[axis]);
+                high[axis] = high[axis].max(item.position[axis]);
+                scales.try_push(item.scales[axis])?;
+            }
+        }
+        // Torch median selects the lower middle scale even for an even population.
+        let middle = (scales.len() - 1) / 2;
+        let pad = 4. * *scales.select_nth_unstable_by(middle, f32::total_cmp).1;
+        drop(scales);
+        let origin = low.map(|value| value - pad);
+        let extent = difference(high.map(|value| value + pad), origin);
+        if !extent
+            .iter()
+            .all(|length| length.is_finite() && *length >= 0.)
+        {
+            return Err(GaussianSplatComputeError::InvalidMesh);
+        }
+        let spacing = (extent.into_iter().fold(0., f32::max) / options.resolution as f32).max(1e-8);
+        let size = extent.map(|value| (value / spacing).ceil() as usize + 1);
+        let mut rows = filled_workspace(
+            size[0] * size[1],
+            DensityRow {
+                start: size[2],
+                end: 0,
+                offset: 0,
+            },
+            backend,
+            context,
+        )?;
+        let center = |item: &Gaussian| {
+            difference(item.position, origin)
+                .map(|value| (value / spacing).round_ties_even() as i32)
+        };
+        let radius = |item: &Gaussian| {
+            ((3. * item.scales.into_iter().fold(0., f32::max) / spacing).ceil() as usize)
+                .clamp(1, options.kernel) as i32
+        };
+        // Reserve only occupied row spans plus one preceding cell for surface-net corners.
+        for (index, item) in items.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                context.check()?;
+            }
+            let point = center(item);
+            let width = radius(item);
+            let bounds = |axis: usize| {
+                (point[axis] - width - 1).max(0) as usize
+                    ..(point[axis] + width + 1).min(size[axis] as i32) as usize
+            };
+            let depth = bounds(2);
+            for x in bounds(0) {
+                for y in bounds(1) {
+                    let row = &mut rows[x * size[1] + y];
+                    row.start = row.start.min(depth.start);
+                    row.end = row.end.max(depth.end);
+                }
+            }
+        }
+        let mut length = 0;
+        for row in rows.iter_mut() {
+            row.offset = length;
+            length += row.end.saturating_sub(row.start);
+        }
+        let voxels = filled_workspace(length, DensityVoxel::default(), backend, context)?;
+        let mut grid = Self {
+            origin,
+            spacing,
+            size,
+            rows,
+            voxels,
+            sharpen: options.color_sharpen,
+        };
+        for width in 1..=options.kernel as i32 {
+            for (index, item) in items.iter().enumerate() {
+                if index.is_multiple_of(32) {
+                    context.check()?;
+                }
+                if radius(item) == width {
+                    grid.accumulate(item, center(item), width)?;
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    fn accumulate(
+        &mut self,
+        item: &Gaussian,
+        center: [i32; 3],
+        width: i32,
+    ) -> Result<(), GaussianSplatComputeError> {
+        let axes = rotation_matrix(item.rotation);
+        let inverse = axes.map(|row| {
+            let weighted =
+                std::array::from_fn(|axis| row[axis] * item.scales[axis].max(1e-8).powi(2).recip());
+            axes.map(|column| dot(weighted, column))
+        });
+        let range = |axis: usize| center[axis] - width..=center[axis] + width;
+        for x in range(0) {
+            for y in range(1) {
+                for z in range(2) {
+                    let point = [x, y, z];
+                    let delta = std::array::from_fn(|axis| {
+                        self.origin[axis] + point[axis] as f32 * self.spacing - item.position[axis]
+                    });
+                    let quadratic = dot(delta, inverse.map(|row| dot(delta, row)));
+                    if quadratic >= 9. {
+                        continue;
+                    }
+                    let weight = item.opacity * (-0.5 * quadratic).exp();
+                    let bounded = std::array::from_fn(|axis| {
+                        point[axis].clamp(0, self.size[axis] as i32 - 1) as usize
+                    });
+                    let index = self
+                        .index(bounded)
+                        .ok_or(GaussianSplatComputeError::InvalidMesh)?;
+                    let voxel = &mut self.voxels[index];
+                    voxel.density += weight;
+                    let strength = weight.powf(self.sharpen);
+                    for (component, value) in voxel
+                        .weighted_color
+                        .iter_mut()
+                        .zip(item.color.into_iter().chain([1.]))
+                    {
+                        *component += half::f16::from_f32(value * strength);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn index(&self, [x, y, z]: [usize; 3]) -> Option<usize> {
+        self.rows[x * self.size[1] + y].index(z)
+    }
+
+    fn sample(&self, point: [usize; 3]) -> DensityVoxel {
+        self.index(point)
+            .map(|index| self.voxels[index])
+            .unwrap_or_default()
+    }
+
+    fn color(&self, position: [f32; 3]) -> [f32; 3] {
+        let coords: [f64; 3] = std::array::from_fn(|axis| {
+            ((position[axis] - self.origin[axis]) / self.spacing)
+                .clamp(0., (self.size[axis] - 1) as f32) as f64
+        });
+        let mut total = [0f64; 4];
+        for corner in 0..8 {
+            let mut weight = 1.;
+            let point = std::array::from_fn(|axis| {
+                let fraction = coords[axis].fract();
+                let offset = (corner >> axis) & 1;
+                weight *= if offset == 0 { 1. - fraction } else { fraction };
+                (coords[axis] as usize + offset).min(self.size[axis] - 1)
+            });
+            let voxel = self.sample(point);
+            let mut values = voxel.weighted_color.map(half::f16::to_f32);
+            if self.sharpen == 1. {
+                values[3] = voxel.density;
+            }
+            for (sum, value) in total.iter_mut().zip(values) {
+                *sum += weight * f64::from(value);
+            }
+        }
+        let denominator = (total[3] as f32).max(1e-8);
+        std::array::from_fn(|axis| linear_color((total[axis] as f32 / denominator).clamp(0., 1.)))
+    }
+
+    fn level(&self, bias: f64, context: &ExecutionContext<'_>) -> Result<Option<f32>, TensorError> {
+        let mut low = if self.voxels.len() < self.size.iter().product() {
+            0.
+        } else {
+            f32::INFINITY
+        };
+        let mut high = 0f32;
+        for block in self.voxels.chunks(4096) {
+            context.check()?;
+            for voxel in block {
+                low = low.min(voxel.density);
+                high = high.max(voxel.density);
+            }
+        }
+        if high <= 0. {
+            return Ok(None);
+        }
+        let mut minimum = high;
+        let occupied = high * 1e-3;
+        for block in self.voxels.chunks(4096) {
+            context.check()?;
+            for voxel in block {
+                if voxel.density > occupied {
+                    minimum = minimum.min(voxel.density);
+                }
+            }
+        }
+        let (start, end) = if minimum == high {
+            (minimum - 0.5, high + 0.5)
+        } else {
+            (minimum, high)
+        };
+        let step = (end - start) / 256.;
+        let edge = |index: usize| start + index as f32 * step;
+        let mut histogram = [0f64; 256];
+        for block in self.voxels.chunks(4096) {
+            context.check()?;
+            for voxel in block {
+                if voxel.density > occupied {
+                    let mut index = (((voxel.density - start) / step) as usize).min(255);
+                    if index > 0 && voxel.density < edge(index) {
+                        index -= 1;
+                    }
+                    if index < 255 && voxel.density >= edge(index + 1) {
+                        index += 1;
+                    }
+                    histogram[index] += 1.;
+                }
+            }
+        }
+        let center = |index| f64::from((edge(index) + edge(index + 1)) * 0.5);
+        let count = histogram.iter().sum::<f64>();
+        let moment = histogram
+            .iter()
+            .enumerate()
+            .map(|(index, n)| n * center(index))
+            .sum::<f64>();
+        let (mut weight, mut sum, mut best, mut threshold) = (0., 0., -1., center(0));
+        for (index, n) in histogram.into_iter().enumerate() {
+            weight += n;
+            sum += n * center(index);
+            let remaining = count - weight;
+            if weight > 0. && remaining > 0. {
+                let variance =
+                    weight * remaining * (sum / weight - (moment - sum) / remaining).powi(2);
+                if variance > best {
+                    best = variance;
+                    threshold = center(index);
+                }
+            }
+        }
+        let margin = 1e-6 * (f64::from(high) - f64::from(low));
+        Ok(Some(
+            (threshold * bias)
+                .max(f64::from(low) + margin)
+                .min(f64::from(high) - margin) as f32,
+        ))
+    }
+}
+
+type Triangle = [u32; 3];
+
+struct SplatSurface {
+    vertices: CpuWorkspaceVec<[f32; 3]>,
+    faces: CpuWorkspaceVec<Triangle>,
+}
+
+impl DensityGrid {
+    fn surface(
+        &mut self,
+        level: f32,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<SplatSurface, GaussianSplatComputeError> {
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (0, 2),
+            (0, 4),
+            (1, 3),
+            (1, 5),
+            (2, 3),
+            (2, 6),
+            (3, 7),
+            (4, 5),
+            (4, 6),
+            (5, 7),
+            (6, 7),
+        ];
+        let corner = |index: usize, axis: usize| (index >> axis) & 1;
+        let values = |grid: &Self, point: [usize; 3]| -> [f32; 8] {
+            std::array::from_fn(|index| {
+                grid.sample(std::array::from_fn(|axis| {
+                    point[axis] + corner(index, axis)
+                }))
+                .density
+            })
+        };
+        let mut active = 0usize;
+        let mut quads = [0usize; 3];
+        let [width, height, depth] = self.size;
+        for x in 0..width - 1 {
+            for y in 0..height - 1 {
+                context.check()?;
+                let row = self.rows[x * height + y];
+                for z in row.start..row.end.min(depth - 1) {
+                    let point = [x, y, z];
+                    let inside = values(self, point).map(|density| density >= level);
+                    if inside.iter().all(|value| *value == inside[0]) {
+                        continue;
+                    }
+                    active += 1;
+                    let index = self
+                        .index(point)
+                        .ok_or(GaussianSplatComputeError::InvalidMesh)?;
+                    self.voxels[index].vertex = std::num::NonZeroU32::new(
+                        u32::try_from(active).map_err(|_| TensorError::ShapeOverflow)?,
+                    );
+                    for axis in 0..3 {
+                        if point[(axis + 1) % 3] > 0
+                            && point[(axis + 2) % 3] > 0
+                            && inside[0] != inside[1 << axis]
+                        {
+                            quads[axis] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut vertices = backend.workspace_vec(context, active)?;
+        let mut faces =
+            filled_workspace(2 * quads.iter().sum::<usize>(), [0u32; 3], backend, context)?;
+        let mut next = [0, 2 * quads[0], 2 * (quads[0] + quads[1])];
+        let vertex = |point| {
+            self.sample(point)
+                .vertex
+                .map(|index| index.get() - 1)
+                .ok_or(GaussianSplatComputeError::InvalidMesh)
+        };
+        for x in 0..width - 1 {
+            for y in 0..height - 1 {
+                context.check()?;
+                let row = self.rows[x * height + y];
+                for z in row.start..row.end.min(depth - 1) {
+                    let point = [x, y, z];
+                    if self.sample(point).vertex.is_none() {
+                        continue;
+                    }
+                    let density = values(self, point);
+                    let inside = density.map(|value| value >= level);
+                    let mut local = [0.; 3];
+                    let mut count = 0.;
+                    for (start, end) in EDGES {
+                        if inside[start] == inside[end] {
+                            continue;
+                        }
+                        let delta = density[end] - density[start];
+                        let t = if delta.abs() > 1e-12 {
+                            ((level - density[start]) / delta).clamp(0., 1.)
+                        } else {
+                            0.5
+                        };
+                        for (axis, sum) in local.iter_mut().enumerate() {
+                            *sum += if corner(start, axis) == corner(end, axis) {
+                                corner(start, axis) as f32
+                            } else {
+                                t
+                            };
+                        }
+                        count += 1.;
+                    }
+                    vertices.try_push(std::array::from_fn(|axis| {
+                        self.origin[axis]
+                            + (point[axis] as f32 + local[axis] / count) * self.spacing
+                    }))?;
+                    for axis in 0..3 {
+                        let first = (axis + 1) % 3;
+                        let second = (axis + 2) % 3;
+                        if point[first] == 0 || point[second] == 0 || inside[0] == inside[1 << axis]
+                        {
+                            continue;
+                        }
+                        let mut diagonal = point;
+                        diagonal[first] -= 1;
+                        diagonal[second] -= 1;
+                        let mut side = diagonal;
+                        side[if inside[0] { first } else { second }] += 1;
+                        let mut opposite = diagonal;
+                        opposite[if inside[0] { second } else { first }] += 1;
+                        // Comfy packs all first triangles for an axis before their partners.
+                        let a = vertex(diagonal)?;
+                        let d = vertex(point)?;
+                        faces[next[axis]] = [a, vertex(side)?, d];
+                        faces[next[axis] + quads[axis]] = [a, d, vertex(opposite)?];
+                        next[axis] += 1;
+                    }
+                }
+            }
+        }
+        Ok(SplatSurface { vertices, faces })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shell {
+    low: [f32; 3],
+    high: [f32; 3],
+    vertices: usize,
+    faces: usize,
+    volume: f64,
+}
+
+impl Shell {
+    fn surrounds(&self, other: &Self) -> bool {
+        let tolerance = difference(self.high, self.low)
+            .into_iter()
+            .fold(0., f32::max)
+            * 1e-4;
+        (0..3).all(|axis| {
+            self.low[axis] - tolerance <= other.low[axis]
+                && self.high[axis] + tolerance >= other.high[axis]
+        })
+    }
+}
+
+fn component(parents: &mut [usize], mut index: usize) -> usize {
+    while parents[index] != index {
+        parents[index] = parents[parents[index]];
+        index = parents[index];
+    }
+    index
+}
+
+impl SplatSurface {
+    fn clean(
+        self,
+        minimum: usize,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<Self, TensorError> {
+        if minimum == 0 || self.faces.is_empty() {
+            return Ok(self);
+        }
+        let mut parents = backend.workspace_vec(context, self.vertices.len())?;
+        for index in 0..self.vertices.len() {
+            parents.try_push(index)?;
+        }
+        for block in self.faces.chunks(4096) {
+            context.check()?;
+            for triangle in block {
+                let roots = triangle.map(|index| component(&mut parents, index as usize));
+                let root = roots[0].min(roots[1]).min(roots[2]);
+                for index in roots {
+                    parents[index] = root;
+                }
+            }
+        }
+        let mut shells = filled_workspace(
+            self.vertices.len(),
+            Shell {
+                low: [f32::INFINITY; 3],
+                high: [f32::NEG_INFINITY; 3],
+                vertices: 0,
+                faces: 0,
+                volume: 0.,
+            },
+            backend,
+            context,
+        )?;
+        for (index, point) in self.vertices.iter().enumerate() {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            let root = component(&mut parents, index);
+            parents[index] = root;
+            let shell = &mut shells[root];
+            shell.vertices += 1;
+            for (axis, value) in point.iter().enumerate() {
+                shell.low[axis] = shell.low[axis].min(*value);
+                shell.high[axis] = shell.high[axis].max(*value);
+            }
+        }
+        for block in self.faces.chunks(4096) {
+            context.check()?;
+            for triangle in block {
+                let shell = &mut shells[parents[triangle[0] as usize]];
+                shell.faces += 1;
+                let [a, b, c] = triangle.map(|index| self.vertices[index as usize]);
+                shell.volume += f64::from(dot(a, cross(b, c)));
+            }
+        }
+        let largest = shells
+            .iter()
+            .enumerate()
+            .filter(|(_, shell)| shell.vertices >= minimum)
+            .max_by_key(|(index, shell)| (shell.faces, std::cmp::Reverse(*index)))
+            .map(|(_, shell)| *shell);
+        let keep = |index: usize| {
+            let shell = &shells[parents[index]];
+            shell.faces > 0
+                && shell.vertices >= minimum
+                && !largest.is_some_and(|outer| {
+                    outer.volume.partial_cmp(&0.) != shell.volume.partial_cmp(&0.)
+                        && outer.surrounds(shell)
+                })
+        };
+        let mut remap = filled_workspace(self.vertices.len(), 0u32, backend, context)?;
+        let mut vertices = backend.workspace_vec(context, self.vertices.len())?;
+        for (index, vertex) in self.vertices.iter().enumerate() {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            if keep(index) {
+                remap[index] = vertices.len() as u32;
+                vertices.try_push(*vertex)?;
+            }
+        }
+        let mut faces = backend.workspace_vec(context, self.faces.len())?;
+        for block in self.faces.chunks(4096) {
+            context.check()?;
+            for triangle in block {
+                if keep(triangle[0] as usize) {
+                    faces.try_push(triangle.map(|index| remap[index as usize]))?;
+                }
+            }
+        }
+        Ok(Self { vertices, faces })
+    }
+
+    fn smooth(
+        &mut self,
+        iterations: usize,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<(), TensorError> {
+        if iterations == 0 || self.faces.is_empty() {
+            return Ok(());
+        }
+        let mut neighbors = backend.workspace_vec(
+            context,
+            self.faces
+                .len()
+                .checked_mul(6)
+                .ok_or(TensorError::ShapeOverflow)?,
+        )?;
+        for block in self.faces.chunks(4096) {
+            context.check()?;
+            for &[a, b, c] in block {
+                for edge in [(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)] {
+                    neighbors.try_push(edge)?;
+                }
+            }
+        }
+        neighbors.sort_unstable();
+        let mut next = filled_workspace(self.vertices.len(), [0.; 3], backend, context)?;
+        for _ in 0..iterations {
+            for factor in [0.5, -0.53] {
+                let mut edges = neighbors.iter().copied().peekable();
+                for (index, point) in self.vertices.iter().enumerate() {
+                    if index.is_multiple_of(1024) {
+                        context.check()?;
+                    }
+                    let mut sum = [0.; 3];
+                    let mut count = 0f32;
+                    let mut previous = None;
+                    while let Some((_, neighbor)) = edges.next_if(|(row, _)| *row as usize == index)
+                    {
+                        if previous == Some(neighbor) {
+                            continue;
+                        }
+                        previous = Some(neighbor);
+                        count += 1.;
+                        for (total, value) in sum.iter_mut().zip(self.vertices[neighbor as usize]) {
+                            *total += value;
+                        }
+                    }
+                    next[index] = std::array::from_fn(|axis| {
+                        point[axis] + factor * (sum[axis] / count.max(1.) - point[axis])
+                    });
+                }
+                std::mem::swap(&mut self.vertices, &mut next);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mesh_batch(
+    vertices: &[[f32; 3]],
+    faces: &[Triangle],
+    colors: &[[f32; 3]],
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<NativeMeshBatch, GaussianSplatComputeError> {
+    let points = |values: &[[f32; 3]]| {
+        tensor_from_f32_with_context_exact_native(
+            backend,
+            &[values.len() as u64, 3],
+            values.as_flattened(),
+            DType::F32,
+            backend.device(),
+            context,
+        )
+    };
+    let descriptor = TensorDescriptor::contiguous(
+        vec![faces.len() as u64, 3],
+        DType::I64,
+        backend.device(),
+        context.stream,
+    )?;
+    let (mut indices, event) = backend.allocate(descriptor, context)?;
+    backend.wait_event(event, context)?;
+    {
+        let mut write = indices.write()?;
+        for (index, (bytes, value)) in write
+            .bytes_mut()?
+            .chunks_exact_mut(8)
+            .zip(faces.as_flattened())
+            .enumerate()
+        {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            bytes.copy_from_slice(&i64::from(*value).to_ne_bytes());
+        }
+    }
+    Ok(NativeMeshBatch::checked(
+        points(vertices)?,
+        indices,
+        None,
+        None,
+        Some(points(colors)?),
+        None,
+    )?)
+}
+
+pub fn splat_to_mesh(
+    splat: &NativeSplatPayload,
+    options: SplatMeshOptions,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<NativeMeshPayload, GaussianSplatComputeError> {
+    context.check()?;
+    check_splat_device(splat, backend)?;
+    if !(64..=768).contains(&options.resolution)
+        || !(1..=8).contains(&options.kernel)
+        || options.smooth > 60
+        || !(0.0..=2.0).contains(&options.level)
+        || options.min_component > 100000
+        || !(0.0..=1.0).contains(&options.min_opacity)
+        || !(1.0..=8.0).contains(&options.color_sharpen)
+    {
+        return Err(GaussianSplatComputeError::InvalidMesh);
+    }
+    let count = usize::try_from(splat.batch_count()).map_err(|_| TensorError::ShapeOverflow)?;
+    let mut batches = Vec::with_capacity(count);
+    let empty = || mesh_batch(&[], &[], &[], backend, context);
+    for batch in 0..count {
+        context.check()?;
+        let items = active_gaussians(splat, batch, options.min_opacity, backend, context)?;
+        if items.is_empty() {
+            batches.push(empty()?);
+            continue;
+        }
+        let mut grid = DensityGrid::build(&items, options, backend, context)?;
+        drop(items);
+        let Some(level) = grid.level(options.level, context)? else {
+            batches.push(empty()?);
+            continue;
+        };
+        let mut surface = grid.surface(level, backend, context)?.clean(
+            options.min_component,
+            backend,
+            context,
+        )?;
+        if surface.faces.is_empty() {
+            batches.push(empty()?);
+            continue;
+        }
+        surface.smooth(options.smooth, backend, context)?;
+        let mut colors = backend.workspace_vec(context, surface.vertices.len())?;
+        for (index, position) in surface.vertices.iter_mut().enumerate() {
+            if index.is_multiple_of(1024) {
+                context.check()?;
+            }
+            colors.try_push(grid.color(*position))?;
+            *position = splat_coordinates(*position);
+        }
+        drop(grid);
+        batches.push(mesh_batch(
+            &surface.vertices,
+            &surface.faces,
+            &colors,
+            backend,
+            context,
+        )?);
+    }
+    context.check()?;
+    Ok(NativeMeshPayload::checked(batches, true)?)
 }

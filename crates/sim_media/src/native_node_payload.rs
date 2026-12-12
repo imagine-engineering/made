@@ -3616,11 +3616,10 @@ fn validate_mesh_batch(
     let faces_shape = faces.descriptor().shape();
     if vertices.descriptor().dtype() != DType::F32
         || vertices_shape.len() != 2
-        || vertices_shape[0] == 0
         || vertices_shape[1] != 3
         || !matches!(faces.descriptor().dtype(), DType::I32 | DType::I64)
         || faces_shape.len() != 2
-        || faces_shape[0] == 0
+        || (vertices_shape[0] == 0) != (faces_shape[0] == 0)
         || faces_shape[1] != 3
         || normals.is_some_and(|tensor| {
             tensor.descriptor().dtype() != DType::F32

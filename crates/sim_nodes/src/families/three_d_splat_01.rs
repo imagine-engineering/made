@@ -8,8 +8,8 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use sim_media::{
-    NativeFile3DFormat, SplatRenderOptions, SplatRenderStyle, merge_splats, render_splats,
-    splat_from_file, splat_to_file, transform_splat,
+    NativeFile3DFormat, SplatMeshOptions, SplatRenderOptions, SplatRenderStyle, merge_splats,
+    render_splats, splat_from_file, splat_to_file, splat_to_mesh, transform_splat,
 };
 use sim_tensor::{NativeTensorPayload, NativeTensorRole};
 use std::{collections::BTreeMap, sync::Arc};
@@ -20,6 +20,7 @@ pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "MergeSplat",
     "RenderSplat",
     "SplatToFile3D",
+    "SplatToMesh",
     "TransformSplat",
 ];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
@@ -82,6 +83,18 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
             ],
         )?,
         NativeNodeBinding::mapped_pure(
+            SplatNode::Mesh,
+            "Extract Mesh from Splat",
+            "3d/splat",
+            &["mesh"],
+            &[
+                "splat to mesh",
+                "gaussian surface nets",
+                "splat surface",
+                "mesh splat",
+            ],
+        )?,
+        NativeNodeBinding::mapped_pure(
             SplatNode::Render,
             "Render Splat",
             "3d/splat",
@@ -98,6 +111,7 @@ enum SplatNode {
     Encode,
     Transform,
     Render,
+    Mesh,
 }
 
 impl NativeNode for SplatNode {
@@ -105,6 +119,7 @@ impl NativeNode for SplatNode {
         match self {
             Self::Transform => "TransformSplat",
             Self::Render => "RenderSplat",
+            Self::Mesh => "SplatToMesh",
             Self::Count => "GetSplatCount",
             Self::Merge => "MergeSplat",
             Self::Decode => "File3DToSplat",
@@ -191,6 +206,7 @@ impl NativeNode for SplatNode {
                     10 + usize::from(inputs.contains_key("camera_info"))
                         + usize::from(inputs.contains_key("bg_image"))
                 }
+                Self::Mesh => 8,
                 Self::Transform => 10,
                 Self::Encode => 2,
                 _ => 1,
@@ -232,6 +248,28 @@ impl NativeNode for SplatNode {
             };
             if matches!(self, Self::Render) {
                 return render(&context, inputs, splat);
+            }
+            if matches!(self, Self::Mesh) {
+                let integer = |name: &str, minimum, maximum| {
+                    bounded_unsigned(inputs.get(name), name, minimum, maximum)
+                        .map(|value| value as usize)
+                };
+                let number = |name: &str, minimum, maximum| {
+                    bounded_number(inputs.get(name), name, minimum, maximum)
+                };
+                let options = SplatMeshOptions {
+                    resolution: integer("resolution", 64, 768)?,
+                    kernel: integer("kernel", 1, 8)?,
+                    smooth: integer("smooth", 0, 60)?,
+                    level: number("level", 0., 2.)?,
+                    min_component: integer("min_component", 0, 100000)?,
+                    min_opacity: number("min_opacity", 0., 1.)? as f32,
+                    color_sharpen: number("color_sharpen", 1., 8.)? as f32,
+                };
+                let (backend, execution) = compute()?;
+                let mesh = splat_to_mesh(splat, options, backend, &execution)
+                    .map_err(|error| fail(error.to_string()))?;
+                return publish(NativeStoredPayload::Mesh(Arc::new(mesh)));
             }
             if matches!(self, Self::Transform) {
                 let parameters = |prefix: &str, minimum, maximum| {

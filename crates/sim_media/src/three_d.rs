@@ -87,7 +87,7 @@ pub(crate) fn difference(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|axis| left[axis] - right[axis])
 }
 
-fn cross([x, y, z]: [f32; 3], [a, b, c]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross([x, y, z]: [f32; 3], [a, b, c]: [f32; 3]) -> [f32; 3] {
     [y * c - z * b, z * a - x * c, x * b - y * a]
 }
 
