@@ -2118,6 +2118,134 @@ fn multiline_widgets_stay_inside_the_node_and_round_trip(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn bounding_box_editor_preserves_metadata_cancel_undo_and_stale_workflows(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        workspace::AppState::test(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    cx.update(|cx| {
+        let settings_store = settings::SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        <dyn project::Fs>::set_global(fs.clone(), cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    cx.run_until_parked();
+    let project = Project::test(fs, [], cx).await;
+    let mut model = fixture_model().expect("model");
+    let mut node = GraphNode::new(
+        GraphIdentifier::from("boxes"),
+        "CreateBoundingBoxes",
+        "Boxes",
+        GraphPoint { x: 50., y: 335. },
+    );
+    node.size = GraphSize {
+        width: 230.,
+        height: 180.,
+    };
+    let original = json!([{"x":20,"y":10,"width":120,"height":80,"metadata":{"type":"text","text":"Label","desc":"Two\nlines","palette":["#cf0088"],"extra":true}}]);
+    node.widgets.extend([
+        GraphWidget::preserved("width", json!(320)),
+        GraphWidget::preserved("height", json!(192)),
+        GraphWidget::preserved("editor_state", original.clone()),
+    ]);
+    model
+        .apply(GraphCommand::AddNode {
+            node,
+            source: sim_runtime::NodeCreationSource::Library,
+        })
+        .expect("add box node");
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let item = workspace.update_in(cx, |workspace, window, cx| {
+        let target = cx.weak_entity();
+        let item = cx.new(|cx| GraphWorkspaceItem::new(model, target, cx));
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+        item
+    });
+    cx.run_until_parked();
+    let saved = |cx: &mut gpui::VisualTestContext| {
+        item.read_with(cx, |item, _| {
+            item.model
+                .document()
+                .expect("document")
+                .to_workflow_bytes()
+                .expect("save")
+        })
+    };
+    let before = saved(cx);
+    let open = |cx: &mut gpui::VisualTestContext| {
+        let widget = cx
+            .debug_bounds("SIM-WIDGET-boxes-editor_state")
+            .expect("box widget");
+        cx.simulate_click(widget.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("SIM-BOX-EDITOR").is_some());
+    };
+    open(cx);
+    cx.simulate_keystrokes("n right shift-down escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("SIM-BOX-EDITOR").is_none());
+    assert_eq!(saved(cx), before);
+    open(cx);
+    let canvas = cx.debug_bounds("SIM-BOX-CANVAS").expect("box canvas");
+    let start = canvas.origin + point(canvas.size.width * 0.6, canvas.size.height * 0.5);
+    let end = canvas.origin + point(canvas.size.width * 0.8, canvas.size.height * 0.8);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_keystrokes("right shift-down enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("SIM-BOX-EDITOR").is_none());
+    let applied = saved(cx);
+    let document = GraphDocument::from_workflow_bytes(&applied).expect("reopen");
+    let widget = document
+        .root
+        .nodes
+        .get(&GraphIdentifier::from("boxes"))
+        .and_then(|node| {
+            node.widgets
+                .iter()
+                .find(|widget| widget.identifier == "editor_state")
+        })
+        .expect("box state");
+    assert_eq!(widget.value, widget.prompt_value);
+    let regions = widget.value.as_array().expect("regions");
+    assert_eq!(regions.len(), 2);
+    assert_eq!(
+        regions.first(),
+        original.as_array().and_then(|values| values.first())
+    );
+    let added = regions.last().expect("new box");
+    assert_eq!(added["x"], 193);
+    assert_eq!(added["height"], 59);
+    item.update(cx, |item, cx| {
+        assert!(item.model.undo().expect("undo box edit"));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(saved(cx), before);
+    open(cx);
+    cx.simulate_keystrokes("delete");
+    item.update(cx, |item, _| {
+        item.model
+            .save_coordinator
+            .observe_external_change(applied)
+            .expect("external update");
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("SIM-BOX-EDITOR").is_some());
+    assert!(cx.debug_bounds("SIM-BOX-ERROR").is_some());
+    assert_eq!(saved(cx), before);
+    cx.simulate_keystrokes("escape");
+}
+
+#[gpui::test]
 fn linked_inputs_hide_only_the_overridden_widget_until_disconnected(cx: &mut TestAppContext) {
     let mut model = fixture_model().expect("create graph fixture");
     let mut node = fixture_node(

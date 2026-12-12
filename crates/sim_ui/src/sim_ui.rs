@@ -1,4 +1,5 @@
 mod actions;
+mod bounding_box_editor;
 mod context_menu;
 #[cfg(all(test, feature = "test-support"))]
 mod context_menu_tests;

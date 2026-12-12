@@ -2452,6 +2452,9 @@ fn render_node(
                     .filter(|widget| {
                         widget.visible
                             && !is_linked(&widget.identifier)
+                            && !(node.type_identifier == "CreateBoundingBoxes"
+                                && is_linked("background")
+                                && matches!(widget.identifier.as_str(), "width" | "height"))
                             && (show_advanced_widgets
                                 || !widget
                                     .unknown
@@ -2461,7 +2464,14 @@ fn render_node(
                     })
                     .cloned()
                     .map(|widget| {
-                        render_widget(node.identifier.clone(), widget, node_scale, item, cx)
+                        render_widget(
+                            node.identifier.clone(),
+                            widget,
+                            node.type_identifier == "CreateBoundingBoxes",
+                            node_scale,
+                            item,
+                            cx,
+                        )
                     }),
             )
             .when_some(text_output, |body, text| {
@@ -2835,14 +2845,30 @@ fn parse_hex_color(value: &str) -> Option<Rgba> {
 fn render_widget(
     node_identifier: GraphIdentifier,
     widget: GraphWidget,
+    box_node: bool,
     scale: f32,
     item: &mut GraphWorkspaceItem,
     cx: &mut Context<GraphWorkspaceItem>,
 ) -> AnyElement {
-    let display_value = widget_display_value(&widget.value);
-    let preview = match display_value.split_once(['\r', '\n']) {
-        Some((first_line, _)) => format!("{}: {first_line}…", widget.identifier),
-        None => format!("{}: {display_value}", widget.identifier),
+    let box_editor = box_node
+        && widget.identifier == crate::bounding_box_editor::STATE
+        && widget.value.is_array();
+    let display_value = if box_editor {
+        match widget.value.as_array().map_or(0, Vec::len) {
+            0 => "Draw boxes".to_owned(),
+            1 => "Edit 1 box".to_owned(),
+            count => format!("Edit {count} boxes"),
+        }
+    } else {
+        widget_display_value(&widget.value)
+    };
+    let preview = if box_editor {
+        display_value.clone()
+    } else {
+        match display_value.split_once(['\r', '\n']) {
+            Some((first_line, _)) => format!("{}: {first_line}…", widget.identifier),
+            None => format!("{}: {display_value}", widget.identifier),
+        }
     };
     let validation = match &widget.validation {
         WidgetValidation::Valid => String::new(),
@@ -2852,9 +2878,10 @@ fn render_widget(
         GraphWidgetKind::Boolean => Role::Switch,
         GraphWidgetKind::Integer { .. } | GraphWidgetKind::Float { .. } => Role::SpinButton,
         GraphWidgetKind::Text { .. } | GraphWidgetKind::Combo { .. } => Role::TextInput,
+        GraphWidgetKind::Preserved { .. } if box_editor => Role::Button,
         GraphWidgetKind::Preserved { .. } => Role::Group,
     };
-    let operable = !matches!(widget.kind, GraphWidgetKind::Preserved { .. });
+    let operable = box_editor || !matches!(widget.kind, GraphWidgetKind::Preserved { .. });
     let editable = matches!(
         widget.kind,
         GraphWidgetKind::Text { .. } | GraphWidgetKind::Combo { dynamic: true, .. }
@@ -2885,6 +2912,7 @@ fn render_widget(
             element.key_context(crate::SIM_TEXT_INPUT_KEY_CONTEXT)
         })
         .tab_stop(operable)
+        .when(box_editor, |button| button.cursor_pointer())
         .role(role)
         .aria_label(format!(
             "Widget {} value {}{}{}{}",
@@ -2926,7 +2954,12 @@ fn render_widget(
         .text_size(px((12.0 * scale).max(4.0)))
         .truncate()
         .child(preview)
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if box_editor && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                crate::bounding_box_editor::open(this, &node_identifier, window, cx);
+                return;
+            }
             let Some(value) = widget_value_for_key(&key_widget, event) else {
                 return;
             };
@@ -2945,6 +2978,10 @@ fn render_widget(
             cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 window.focus(&mouse_focus_handle, cx);
+                if box_editor {
+                    crate::bounding_box_editor::open(this, &mouse_node_identifier, window, cx);
+                    return;
+                }
                 let Some(value) = widget_activation_value(&mouse_widget) else {
                     return;
                 };
