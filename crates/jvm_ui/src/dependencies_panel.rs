@@ -5808,6 +5808,7 @@ impl DependenciesPanel {
             cx.notify();
             return;
         }
+        self.build_phase_notice = None;
         if let Err(error) = lsp_store.update(cx, |store, cx| {
             store.synchronize_local_gradle_project(selected_worktree, cx)
         }) {
@@ -10586,10 +10587,20 @@ impl DependenciesPanel {
         let cancel_import = self.cancellable_import_worktree(cx).is_some();
         let cancel_ordered = self.can_cancel_ordered_operations();
         let operation_active = !self.running_operations.is_empty();
-        let has_activity = cancel_graph || cancel_import || cancel_ordered || operation_active;
+        let store = self.project.read(cx).lsp_store().read(cx);
+        let gradle_sync = self
+            .selected_build_worktree(cx)
+            .ok()
+            .and_then(|worktree| store.local_gradle_sync_token(worktree));
+        let has_activity = cancel_graph
+            || cancel_import
+            || cancel_ordered
+            || operation_active
+            || gradle_sync.is_some();
         let ordered_status = self.ordered_task_status();
         let project = self.project.read(cx);
-        let can_recover_gradle = self.view == BuildToolView::Gradle
+        let can_recover_gradle = gradle_sync.is_none()
+            && self.view == BuildToolView::Gradle
             && matches!(
                 state,
                 LanguageToolTreeStatus::Empty(_)
@@ -10647,6 +10658,13 @@ impl DependenciesPanel {
         let label = match state {
             _ if cancel_graph => "Collecting dependency graph…",
             _ if cancel_import => "Importing build…",
+            _ if gradle_sync.is_some_and(|token| {
+                store.gradle_sync_waiting_for_startup(token.worktree_id())
+            }) =>
+            {
+                "Waiting for Java import…"
+            }
+            _ if gradle_sync.is_some() => "Synchronizing Gradle…",
             _ if cancel_ordered => ordered_status.map_or("Ordered operations", |(label, _)| label),
             _ if operation_active => "Build operation in progress…",
             LanguageToolTreeStatus::Dormant => "Waiting for project data",
@@ -10719,7 +10737,27 @@ impl DependenciesPanel {
                             })),
                     )
                 })
-                .when(cancel_ordered && !cancel_graph && !cancel_import, |row| {
+                .when_some(gradle_sync, |row, token| {
+                    row.child(
+                        Button::new("groovy-cancel-gradle-sync", "Cancel")
+                            .aria_label("Cancel Gradle metadata synchronization")
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.focus_handle.focus(window, cx);
+                                let result = panel.project.read(cx).lsp_store().update(cx, |store, cx| {
+                                    store.cancel_local_jdtls_project_query_for_token(token, cx)
+                                });
+                                match result {
+                                    Ok(true) => panel.build_phase_notice = Some("Gradle metadata synchronization cancelled. Synchronize again to load configurations and tasks.".into()),
+                                    Ok(false) => return,
+                                    Err(error) => panel.build_phase_notice = Some(error.to_string()),
+                                }
+                                panel.rebuild(cx);
+                            })),
+                    )
+                })
+                .when(cancel_ordered && !cancel_graph && !cancel_import && gradle_sync.is_none(), |row| {
                     row.child(
                         Button::new("groovy-cancel-ordered-operations", "Cancel")
                             .aria_label("Cancel ordered operations")
@@ -10769,7 +10807,7 @@ impl DependenciesPanel {
                                             Box::new(CancelSelectedImport),
                                         );
                                     }
-                                    if cancel_ordered && (cancel_graph || cancel_import) {
+                                    if cancel_ordered && (cancel_graph || cancel_import || gradle_sync.is_some()) {
                                         menu = menu.action(
                                             "Cancel ordered operations",
                                             Box::new(CancelOrderedOperations),
@@ -24350,6 +24388,12 @@ mod tests {
 
     impl gpui::Global for ScopedGradleDefaultCase {}
 
+    enum JavaStatus {}
+    impl lsp::notification::Notification for JavaStatus {
+        type Params = serde_json::Value;
+        const METHOD: &'static str = "language/status";
+    }
+
     #[gpui::test]
     async fn scoped_gradle_metadata_selected_and_default_builds_use_shared_refresh(
         cx: &mut TestAppContext,
@@ -24509,7 +24553,7 @@ mod tests {
             })
             .await
             .expect("Java source");
-        let _server = servers.next().await.expect("server");
+        let server = servers.next().await.expect("server");
         let pump = |cx: &mut TestAppContext| {
             cx.executor()
                 .advance_clock(std::time::Duration::from_millis(300));
@@ -24568,6 +24612,107 @@ mod tests {
         let panel = DependenciesPanel::load(workspace.downgrade(), async_cx)
             .await
             .expect("shared panel");
+        if !faults && !composite {
+            enum ProjectEvent {}
+            impl lsp::notification::Notification for ProjectEvent {
+                type Params = serde_json::Value;
+                const METHOD: &'static str = "language/eventNotification";
+            }
+            server.notify::<JavaStatus>(serde_json::json!({"type":"Starting"}));
+            cx.run_until_parked();
+            let synchronize = |cx: &mut TestAppContext| {
+                store.update(cx, |store, cx| {
+                    store
+                        .synchronize_local_gradle_project(Some(worktree_id), cx)
+                        .expect("explicit startup synchronization");
+                    store
+                        .jdtls_project_query_token(worktree_id)
+                        .expect("queued synchronization")
+                })
+            };
+            let pending = |cx: &mut TestAppContext| {
+                store.read_with(cx, |store, _| store.jdtls_project_query_token(worktree_id))
+            };
+            let cancelled = synchronize(cx);
+            assert!(store.read_with(cx, |store, _| {
+                store.gradle_sync_waiting_for_startup(worktree_id)
+            }));
+            pump(cx);
+            assert!(
+                models.lock().expect("models").is_empty(),
+                "configuration must wait for Java startup"
+            );
+            assert!(
+                store
+                    .update(cx, |store, cx| store
+                        .cancel_local_jdtls_project_query_for_token(cancelled, cx))
+                    .expect("cancel startup synchronization")
+            );
+            let superseded = synchronize(cx);
+            fs.insert_file(
+                "/scoped-metadata/first/build.gradle",
+                b"plugins { id 'java' }".to_vec(),
+            )
+            .await;
+            pump(cx);
+            assert_ne!(
+                pending(cx),
+                Some(superseded),
+                "build edits must invalidate the queued request"
+            );
+            let deleted = synchronize(cx);
+            server.notify::<ProjectEvent>(serde_json::json!({"eventType":210}));
+            pump(cx);
+            assert_ne!(
+                pending(cx),
+                Some(deleted),
+                "project deletion must invalidate the queued request"
+            );
+            let requested = synchronize(cx);
+            server.notify::<ProjectEvent>(serde_json::json!({"eventType":200}));
+            fs.insert_file(
+                "/scoped-metadata/first/.project",
+                b"<projectDescription/>".to_vec(),
+            )
+            .await;
+            pump(cx);
+            assert_eq!(pending(cx), Some(requested));
+            server.notify::<JavaStatus>(serde_json::json!({"type":"ServiceReady"}));
+            server.notify::<JavaStatus>(serde_json::json!({"type":"Starting"}));
+            server.notify::<ProjectEvent>(serde_json::json!({"eventType":100}));
+            fs.insert_file(
+                "/scoped-metadata/first/.classpath",
+                b"<classpath/>".to_vec(),
+            )
+            .await;
+            cx.run_until_parked();
+            assert_eq!(pending(cx), Some(requested));
+            assert!(models.lock().expect("models").is_empty());
+            for _ in 0..20 {
+                pump(cx);
+                if pending(cx).is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                *models.lock().expect("models"),
+                [
+                    "file:///scoped-metadata/first/",
+                    "file:///scoped-metadata/second/"
+                ]
+            );
+            assert!(store.read_with(cx, |store, _| {
+                store
+                    .jdtls_project_snapshot(worktree_id)
+                    .is_some_and(|(snapshot, current)| {
+                        current
+                            && snapshot
+                                .projects
+                                .iter()
+                                .any(|module| module.gradle.is_some())
+                    })
+            }));
+        }
         for (selected, expected) in [
             (
                 Some(vec!["first/build.gradle"]),
@@ -29493,7 +29638,7 @@ mod tests {
             })
             .await
             .expect("open Java source");
-        let _fake_server = fake_servers.next().await.expect("JDTLS provider");
+        let fake_server = fake_servers.next().await.expect("JDTLS provider");
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(300));
         cx.run_until_parked();
@@ -29624,6 +29769,34 @@ mod tests {
             };
             assert!(message.contains("Synchronize metadata"));
         });
+        if !check_external_settings {
+            fake_server.notify::<JavaStatus>(serde_json::json!({"type":"Starting"}));
+            cx.run_until_parked();
+            panel.update(cx, |panel, cx| panel.synchronize_gradle_metadata(cx));
+            cx.run_until_parked();
+            assert!(lsp_store.read_with(cx, |store, _| {
+                store.gradle_sync_waiting_for_startup(worktree_id)
+            }));
+            focus_tree_control(cx, "Cancel Gradle metadata synchronization");
+            press_tree_key(cx, "enter");
+            fake_server.notify::<JavaStatus>(serde_json::json!({"type":"ServiceReady"}));
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+            assert!(lsp_store.read_with(cx, |store, _| {
+                store.local_gradle_sync_token(worktree_id).is_none()
+            }));
+            assert_eq!(configuring_queries.load(Ordering::SeqCst), 0);
+            panel.read_with(cx, |panel, _| {
+                assert!(
+                    panel
+                        .build_phase_notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("synchronization cancelled"))
+                );
+            });
+        }
         let (preflight_release, preflight_receiver) = oneshot::channel();
         *first_query_reply.lock().expect("preflight query lock") = Some(preflight_receiver);
         let reads_before_held = project_queries.load(Ordering::SeqCst);

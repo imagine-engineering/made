@@ -902,6 +902,11 @@ impl LocalLspStore {
             cx.spawn(async move |cx| {
                 #[cfg(feature = "jvm-tools")]
                 let mut pinned_companion = false;
+                #[cfg(feature = "jvm-tools")]
+                let (startup_sender, jdtls_startup) = (key.name
+                    == LanguageServerName::new_static("jdtls"))
+                .then(|| ::watch::channel(false))
+                .unzip();
                 let result = async {
                     let language_server = pending_server.await?;
 
@@ -1003,6 +1008,8 @@ impl LocalLspStore {
                         delegate.clone(),
                         adapter.clone(),
                         #[cfg(feature = "jvm-tools")]
+                        startup_sender,
+                        #[cfg(feature = "jvm-tools")]
                         cx,
                     );
 
@@ -1053,6 +1060,8 @@ impl LocalLspStore {
                                     pending_workspace_folders,
                                     #[cfg(feature = "jvm-tools")]
                                     pinned_companion,
+                                    #[cfg(feature = "jvm-tools")]
+                                    jdtls_startup,
                                     cx,
                                 );
                             })
@@ -1310,6 +1319,7 @@ impl LocalLspStore {
         language_server: &LanguageServer,
         delegate: Arc<dyn LspAdapterDelegate>,
         adapter: Arc<CachedLspAdapter>,
+        #[cfg(feature = "jvm-tools")] startup_sender: Option<::watch::Sender<bool>>,
         #[cfg(feature = "jvm-tools")] cx: &AsyncApp,
     ) {
         let name = language_server.name();
@@ -1813,11 +1823,12 @@ impl LocalLspStore {
         json_language_server_ext::register_requests(lsp_store.clone(), language_server);
         rust_analyzer_ext::register_notifications(lsp_store.clone(), language_server);
         #[cfg(feature = "jvm-tools")]
-        if name == LanguageServerName::new_static("jdtls") {
+        if let Some(startup_sender) = startup_sender {
             jdtls_ext::register_notifications(
                 lsp_store.clone(),
                 language_server,
                 jdtls_pending_import_failure,
+                startup_sender,
             );
         }
         #[cfg(feature = "jvm-tools")]
@@ -6170,11 +6181,12 @@ impl LspStore {
                 {
                     self.reviewed_jvm_dependencies
                         .retain(|(root, _), _| root.worktree_id != *worktree_id);
+                    let waiting_for_startup = self.gradle_sync_waiting_for_startup(*worktree_id);
                     if let Some(state) = self.jdtls_projects.get_mut(worktree_id) {
                         // JDTLS writes these descriptors during import, while its project data is already stale.
                         // Semantic build inputs still invalidate the operation; SDK phases recheck descriptor ownership.
                         let import = state.import_operation();
-                        let metadata_during_import = import.is_some()
+                        let metadata_during_import = (import.is_some() || waiting_for_startup)
                             && changes
                                 .iter()
                                 .filter(|(path, _, _)| jvm_project::is_project_input(path.as_ref()))
@@ -18786,6 +18798,7 @@ impl LspStore {
             JdtlsProjectTask {
                 _task: query,
                 snapshot_read: None,
+                gradle_sync: None,
             },
         );
         cx.notify();
@@ -19509,6 +19522,7 @@ impl LspStore {
             JdtlsProjectTask {
                 _task: import,
                 snapshot_read: None,
+                gradle_sync: None,
             },
         );
         cx.notify();
@@ -19586,6 +19600,30 @@ impl LspStore {
         self.jdtls_refresh_tasks.remove(&worktree_id);
         cx.notify();
         Ok(true)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn local_gradle_sync_token(
+        &self,
+        worktree_id: WorktreeId,
+    ) -> Option<jvm_project::ProviderRefreshToken> {
+        let sync = self
+            .jdtls_refresh_tasks
+            .get(&worktree_id)?
+            .gradle_sync
+            .as_ref()?;
+        (self.jdtls_project_query_token(worktree_id) == Some(sync.token)).then_some(sync.token)
+    }
+
+    #[cfg(feature = "jvm-tools")]
+    pub fn gradle_sync_waiting_for_startup(&self, worktree_id: WorktreeId) -> bool {
+        self.jdtls_refresh_tasks
+            .get(&worktree_id)
+            .and_then(|task| task.gradle_sync.as_ref())
+            .is_some_and(|sync| {
+                sync.waiting_for_startup
+                    && self.jdtls_project_query_token(worktree_id) == Some(sync.token)
+            })
     }
 
     #[cfg(feature = "jvm-tools")]
@@ -19865,6 +19903,7 @@ impl LspStore {
             JdtlsProjectTask {
                 _task: refresh,
                 snapshot_read: None,
+                gradle_sync: None,
             },
         );
     }
@@ -20066,14 +20105,22 @@ impl LspStore {
             || maven_selection.is_some();
         let worktree_root = worktree.read(cx).abs_path();
         let snapshot_read = gradle_synchronization_root.is_none().then_some(token);
+        let startup = match self
+            .as_local()
+            .and_then(|local| local.language_servers.get(&server_id))
+        {
+            Some(LanguageServerState::Running { jdtls_startup, .. })
+                if gradle_synchronization_root.is_some() =>
+            {
+                jdtls_startup.clone().and_then(|mut startup| {
+                    let starting = *startup.borrow();
+                    starting.then_some(startup)
+                })
+            }
+            _ => None,
+        };
+        let waiting_for_startup = startup.is_some();
         let refresh = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            let result = jvm_project::query_jdtls_projects(
-                server.clone(), request_timeout, background_executor, &worktree_root, maven_root, trusted_build_root,
-                pinned_companion,
-            ).await;
             let authorize_metadata = |plan: Option<&jvm_project::ScopedGradleImports>, store: &Self, cx: &mut Context<Self>| -> Result<()> {
                 if let Some(scope) = remote_scope {
                     store.ensure_host_build_action_scope(JvmBuildTool::Gradle, worktree_id, scope, cx)?;
@@ -20103,6 +20150,34 @@ impl LspStore {
                 }
                 Ok(())
             };
+            let result = async {
+                // JDTLS can accept commands before its progressive import finishes. Wait before
+                // reading any ownership facts so startup events cannot replace the user's sync.
+                if let Some(mut startup) = startup {
+                    let timeout = if request_timeout.is_zero() { DEFAULT_LSP_REQUEST_TIMEOUT } else { request_timeout };
+                    select_biased! {
+                        ready = startup.changed().fuse() => ready.context("Java provider closed during startup")?,
+                        _ = background_executor.timer(timeout).fuse() => anyhow::bail!("Java startup timed out. Check Language Servers and synchronize Gradle metadata again."),
+                    }
+                }
+                background_executor.timer(Duration::from_millis(250)).await;
+                if waiting_for_startup {
+                    this.update(cx, |store, cx| {
+                        authorize_metadata(metadata_plan.as_ref(), store, cx)?;
+                        let sync = store.jdtls_refresh_tasks.get_mut(&worktree_id)
+                            .and_then(|task| task.gradle_sync.as_mut())
+                            .filter(|sync| sync.token == token)
+                            .context("Gradle metadata synchronization was superseded during Java startup")?;
+                        sync.waiting_for_startup = false;
+                        cx.notify();
+                        anyhow::Ok(())
+                    }).context("Gradle project closed during Java startup")??;
+                }
+                jvm_project::query_jdtls_projects(
+                    server.clone(), request_timeout, background_executor, &worktree_root, maven_root, trusted_build_root,
+                    pinned_companion,
+                ).await
+            }.await;
             let result = match (result, gradle_synchronization_root.as_ref()) {
                 (Ok(mut query), Some(gradle_root)) => async {
                     this.update(cx, |store, cx| authorize_metadata(metadata_plan.as_ref(), store, cx))
@@ -20303,6 +20378,10 @@ impl LspStore {
             JdtlsProjectTask {
                 _task: refresh,
                 snapshot_read,
+                gradle_sync: snapshot_read.is_none().then_some(GradleMetadataSync {
+                    token,
+                    waiting_for_startup,
+                }),
             },
         );
         Ok(())
@@ -20440,6 +20519,7 @@ impl LspStore {
                         && !status.pending_work.values().any(jdtls_import_work)
                 })
                 .and_then(|status| status.worktree)
+            && !self.gradle_sync_waiting_for_startup(worktree_id)
             && let Some(state) = self.jdtls_projects.get_mut(&worktree_id)
             && state.import_operation().is_none()
             && state.failed_import() != Some(language_server_id)
@@ -21992,6 +22072,7 @@ impl LspStore {
         language_name: LanguageName,
         workspace_folders: Arc<Mutex<BTreeSet<Uri>>>,
         #[cfg(feature = "jvm-tools")] pinned_companion: bool,
+        #[cfg(feature = "jvm-tools")] jdtls_startup: Option<::watch::Receiver<bool>>,
         cx: &mut Context<Self>,
     ) {
         #[cfg(feature = "jvm-tools")]
@@ -22062,6 +22143,8 @@ impl LspStore {
                 simulate_disk_based_diagnostics_completion: None,
                 #[cfg(feature = "jvm-tools")]
                 pinned_companion,
+                #[cfg(feature = "jvm-tools")]
+                jdtls_startup,
                 #[cfg(feature = "jvm-tools")]
                 last_jdtls_configuration: (language_server.name()
                     == LanguageServerName::new_static("jdtls"))
@@ -24035,6 +24118,13 @@ struct LspBufferSnapshot {
 struct JdtlsProjectTask {
     _task: Task<()>,
     snapshot_read: Option<jvm_project::ProviderRefreshToken>,
+    gradle_sync: Option<GradleMetadataSync>,
+}
+
+#[cfg(feature = "jvm-tools")]
+struct GradleMetadataSync {
+    token: jvm_project::ProviderRefreshToken,
+    waiting_for_startup: bool,
 }
 
 #[cfg(feature = "jvm-tools")]
@@ -24220,6 +24310,8 @@ pub enum LanguageServerState {
         workspace_diagnostics_refresh_tasks: HashMap<Option<String>, WorkspaceRefreshTask>,
         #[cfg(feature = "jvm-tools")]
         pinned_companion: bool,
+        #[cfg(feature = "jvm-tools")]
+        jdtls_startup: Option<::watch::Receiver<bool>>,
         #[cfg(feature = "jvm-tools")]
         last_jdtls_configuration: Option<Value>,
         #[cfg(feature = "jvm-tools")]

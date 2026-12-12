@@ -750,7 +750,9 @@ pub(super) fn register_notifications(
     lsp_store: WeakEntity<LspStore>,
     language_server: &LanguageServer,
     pending_import_failure: Arc<AtomicU8>,
+    startup_sender: watch::Sender<bool>,
 ) {
+    let mut startup_sender = Some(startup_sender);
     let server_id: LanguageServerId = language_server.server_id();
     let name = language_server.name();
     let project_events_store = lsp_store.clone();
@@ -759,11 +761,18 @@ pub(super) fn register_notifications(
         .on_notification::<StatusReport, _>(move |params, cx| {
             let status = (params.kind.as_str(), params.message.as_deref());
             let import_failure = match status {
-                ("Starting", _) => {
+                // The pinned provider can send a final Starting progress report after ServiceReady.
+                ("Starting", _) if startup_sender.is_some() => {
+                    if !starting && let Some(sender) = startup_sender.as_mut() {
+                        sender.send(true).log_err();
+                    }
                     starting = true;
                     None
                 }
                 ("ServiceReady", _) => {
+                    if let Some(mut sender) = startup_sender.take() {
+                        sender.send(false).log_err();
+                    }
                     starting = false;
                     ImportFailure::from_status(pending_import_failure.swap(0, Ordering::AcqRel))
                 }
@@ -846,6 +855,11 @@ pub(super) fn register_notifications(
                     .filter(|status| status.name == lsp::LanguageServerName::new_static("jdtls"))
                     .and_then(|status| status.worktree);
                 if let Some(worktree_id) = worktree_id {
+                    if params.event_type != PROJECTS_DELETED_EVENT
+                        && store.gradle_sync_waiting_for_startup(worktree_id)
+                    {
+                        return;
+                    }
                     if let Some(state) = store.jdtls_projects.get_mut(&worktree_id) {
                         if state.import_operation().is_some()
                             || state.failed_import() == Some(server_id)

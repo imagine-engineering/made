@@ -388,6 +388,12 @@ capabilities and a trusted project. These actions can execute build configuratio
 scripts and write caches. Use **Cancel** beside the running import to cancel the current
 local import started from this panel.
 
+If the Java server is still importing a local project, choose **Synchronize
+Gradle metadata** once. Groovy shows **Waiting for Java import** and starts
+synchronization when the server is ready. You can use **Cancel** during either
+stage. If you edit a build file while waiting, synchronize again to use the
+updated project.
+
 On a trusted direct connection, **Synchronize Gradle metadata** reports when cached
 Gradle topology is unavailable on the project host. Use **Reimport Gradle
 projects** to apply the host's effective Gradle selection in offline mode, then
