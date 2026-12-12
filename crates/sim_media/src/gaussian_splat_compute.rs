@@ -24,6 +24,8 @@ pub enum GaussianSplatComputeError {
     Payload(#[from] NativeMediaPayloadError),
     #[error("Splat tensors must be resident on the active CPU device")]
     DeviceMismatch,
+    #[error("MergeSplat inputs must have the same batch size")]
+    BatchMismatch,
 }
 
 pub fn splat_from_file(
@@ -165,9 +167,8 @@ pub fn splat_to_file(
     context.check()?;
     let limits = GaussianSplatCodecLimits::default();
     let count = splat
-        .counts()
-        .and_then(|counts| counts.first().copied())
-        .unwrap_or_else(|| splat.splat_count() / splat.batch_count());
+        .active_splat_count(0)
+        .ok_or(GaussianSplatCodecError::InvalidCount)?;
     let count = usize::try_from(count).map_err(|_| GaussianSplatCodecError::InvalidCount)?;
     if count == 0 || count > limits.maximum_splats {
         return Err(GaussianSplatCodecError::InvalidCount.into());
@@ -240,4 +241,144 @@ pub fn splat_to_file(
         format,
         bytes,
     )?)
+}
+
+pub fn merge_splats(
+    sources: &[&NativeSplatPayload],
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<NativeSplatPayload, GaussianSplatComputeError> {
+    context.check()?;
+    let batch = sources
+        .first()
+        .ok_or(GaussianSplatCodecError::InvalidCount)?
+        .batch_count();
+    let batch_size = usize::try_from(batch).map_err(|_| TensorError::ShapeOverflow)?;
+    let _counts = backend.reserve_workspace(
+        context,
+        batch.checked_mul(8).ok_or(TensorError::ShapeOverflow)?,
+    )?;
+    let mut counts = vec![0u64; batch_size];
+    let mut degree_size = 0;
+    for source in sources {
+        if source.batch_count() != batch {
+            return Err(GaussianSplatComputeError::BatchMismatch);
+        }
+        let coefficients = *source
+            .spherical_harmonics()
+            .descriptor()
+            .shape()
+            .get(2)
+            .ok_or(GaussianSplatCodecError::InvalidRecord)?;
+        degree_size = degree_size.max(coefficients);
+        for (index, total) in counts.iter_mut().enumerate() {
+            if index.is_multiple_of(1024) {
+                context.check()?;
+            }
+            let active = source
+                .active_splat_count(index)
+                .ok_or(GaussianSplatCodecError::InvalidCount)?;
+            *total = total
+                .checked_add(active)
+                .ok_or(TensorError::ShapeOverflow)?;
+        }
+    }
+    let padded = counts
+        .iter()
+        .copied()
+        .max()
+        .ok_or(GaussianSplatCodecError::InvalidCount)?;
+    let items = batch
+        .checked_mul(padded)
+        .ok_or(TensorError::ShapeOverflow)?;
+    let merge = |select: fn(&NativeSplatPayload) -> &Tensor,
+                 tail: &[u64]|
+     -> Result<Tensor, GaussianSplatComputeError> {
+        let channels = tail.iter().product::<u64>();
+        let capacity = usize::try_from(
+            items
+                .checked_mul(channels)
+                .ok_or(TensorError::ShapeOverflow)?,
+        )
+        .map_err(|_| TensorError::ShapeOverflow)?;
+        let mut values = backend.workspace_vec::<f32>(context, capacity)?;
+        for (batch_index, active) in counts.iter().copied().enumerate() {
+            for source in sources {
+                context.check()?;
+                let tensor = select(source);
+                if tensor.descriptor().device() != backend.device() {
+                    return Err(GaussianSplatComputeError::DeviceMismatch);
+                }
+                let shape = tensor.descriptor().shape();
+                let width = shape
+                    .get(1)
+                    .copied()
+                    .ok_or(GaussianSplatCodecError::InvalidRecord)?;
+                let stride = shape
+                    .get(2..)
+                    .ok_or(GaussianSplatCodecError::InvalidRecord)?
+                    .iter()
+                    .product::<u64>();
+                let bytes = tensor.contiguous_bytes()?;
+                let count = source
+                    .active_splat_count(batch_index)
+                    .ok_or(GaussianSplatCodecError::InvalidCount)?;
+                for row in 0..count {
+                    if row.is_multiple_of(1024) {
+                        context.check()?;
+                    }
+                    let start = (batch_index as u64 * width + row) * stride;
+                    for index in start..start + stride {
+                        let [value] = read_vector(
+                            bytes,
+                            usize::try_from(index).map_err(|_| TensorError::ShapeOverflow)?,
+                        )?;
+                        values.try_push(value)?;
+                    }
+                    for _ in stride..channels {
+                        values.try_push(0.)?;
+                    }
+                }
+            }
+            for row in active..padded {
+                if row.is_multiple_of(1024) {
+                    context.check()?;
+                }
+                for _ in 0..channels {
+                    values.try_push(0.)?;
+                }
+            }
+        }
+        let mut shape = vec![batch, padded];
+        shape.extend_from_slice(tail);
+        Ok(tensor_from_f32_with_context_exact_native(
+            backend,
+            &shape,
+            &values,
+            DType::F32,
+            backend.device(),
+            context,
+        )?)
+    };
+    let positions = merge(NativeSplatPayload::positions, &[3])?;
+    let scales = merge(NativeSplatPayload::scales, &[3])?;
+    let rotations = merge(NativeSplatPayload::rotations, &[4])?;
+    let opacity = merge(NativeSplatPayload::opacity, &[1])?;
+    let harmonics = merge(NativeSplatPayload::spherical_harmonics, &[degree_size, 3])?;
+    let _validation = backend.reserve_workspace(
+        context,
+        items
+            .checked_mul((11 + degree_size * 3) * 4)
+            .ok_or(TensorError::ShapeOverflow)?,
+    )?;
+    let payload = NativeSplatPayload::checked(
+        positions,
+        scales,
+        rotations,
+        opacity,
+        harmonics,
+        Some(counts),
+    )?;
+    context.check()?;
+    Ok(payload)
 }

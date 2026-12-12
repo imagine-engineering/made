@@ -11304,3 +11304,206 @@ fn task585_splat_files_match_four_pinned_readers_and_three_writers() -> Result<(
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct SplatBatch {
+    batch: u64,
+    width: u64,
+    coefficients: u64,
+    counts: Option<Vec<u64>>,
+    fields: [Vec<f32>; 5],
+}
+
+impl SplatBatch {
+    fn materialize(
+        &self,
+        backend: &CpuBackend,
+        execution: &ExecutionContext<'_>,
+    ) -> Result<sim_media::NativeSplatPayload, Box<dyn Error>> {
+        let tensor = |shape: &[u64], values: &[f32]| {
+            tensor_from_f32_with_context_exact_native(
+                backend,
+                shape,
+                values,
+                DType::F32,
+                backend.device(),
+                execution,
+            )
+        };
+        let [positions, scales, rotations, opacity, harmonics] = &self.fields;
+        let shape = |channels| [self.batch, self.width, channels];
+        Ok(sim_media::NativeSplatPayload::checked(
+            tensor(&shape(3), positions)?,
+            tensor(&shape(3), scales)?,
+            tensor(&shape(4), rotations)?,
+            tensor(&shape(1), opacity)?,
+            tensor(&[self.batch, self.width, self.coefficients, 3], harmonics)?,
+            self.counts.clone(),
+        )?)
+    }
+}
+
+#[derive(Deserialize)]
+struct SplatMergeCase {
+    inputs: BTreeMap<String, SplatBatch>,
+    output: Option<SplatBatch>,
+}
+
+#[test]
+fn task585_splat_merge_respects_socket_order_active_lengths_and_sh_padding()
+-> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "MergeSplat";
+    let descriptor = registry
+        .descriptor(name)
+        .ok_or("missing MergeSplat descriptor")?;
+    descriptor.validate_exact_schema_v2()?;
+    let [dynamic] = descriptor.dynamic_inputs.as_slice() else {
+        return Err(format!("unexpected dynamic ports {descriptor:?}").into());
+    };
+    assert_eq!(dynamic.name_template, "splats.splat{index}");
+    assert_eq!(
+        (
+            dynamic.start_index,
+            dynamic.minimum_count,
+            dynamic.maximum_count
+        ),
+        (0, 2, 32)
+    );
+    assert!(!dynamic.input.allows_literal);
+    let implementation = registry.node(name).ok_or("missing merge")?;
+    let cases: Vec<SplatMergeCase> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-splat-comfy-node-0172/splat-merge.json"
+    ))?;
+    assert_eq!(cases.len(), 4);
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(memory_limit)?,
+        &token,
+    );
+    for (ordinal, case) in cases.into_iter().enumerate() {
+        let attempt = AttemptId(Uuid::from_u128(0x58540 + ordinal as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(
+            case.inputs.len() + 1,
+            memory_limit as usize,
+        )?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let mut inputs = BTreeMap::new();
+        for (port, source) in case.inputs {
+            let payload = source.materialize(&backend, &execution)?;
+            let value = store.publish(NativeStoredPayload::Splat(Arc::new(payload)), &token)?;
+            inputs.insert(port, NativeValue::Handle { value });
+        }
+        let invoke = |inputs, token| -> Result<_, Box<dyn Error>> {
+            let context =
+                image_test_context(name, token, attempt, &backend, &authority, &generation)?;
+            let scratch = context.scratch.clone();
+            let result = smol::block_on(implementation.execute(context, inputs));
+            assert_eq!(scratch.in_use_bytes(), 0);
+            Ok(result)
+        };
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            invoke(inputs.clone(), cancelled)?,
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        let mut missing = inputs.clone();
+        missing.remove("splats.splat1");
+        assert!(invoke(missing, token.clone())?.is_err());
+        let mut extra = inputs.clone();
+        extra.insert(
+            "splats.splat32".into(),
+            inputs.get("splats.splat0").ok_or("missing first")?.clone(),
+        );
+        assert!(invoke(extra, token.clone())?.is_err());
+        let result = invoke(inputs, token.clone())?;
+        let Some(expected) = case.output else {
+            assert!(result.is_err_and(|error| error.message.contains("batch size")));
+            continue;
+        };
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result?
+        else {
+            return Err("no merge output".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        let [NativeValue::Handle { value }] = outputs.as_slice() else {
+            return Err("expected a merged splat".into());
+        };
+        let resolved = store.resolve(value, value.handle_type(), &token)?;
+        let NativeStoredPayload::Splat(actual) = resolved.as_ref() else {
+            return Err("wrong merge type".into());
+        };
+        let expected = expected.materialize(&backend, &execution)?;
+        assert_eq!(actual.counts(), expected.counts());
+        assert_eq!(
+            actual.semantic_digest_sha256(),
+            expected.semantic_digest_sha256()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn task585_splat_merge_validates_dynamic_inputs_on_compile_and_restore()
+-> Result<(), Box<dyn Error>> {
+    let projection = generated_native_node_registry_projection(None)?;
+    let descriptor = |name| {
+        projection
+            .descriptor(name)
+            .cloned()
+            .ok_or("missing splat graph descriptor")
+    };
+    let mut source = descriptor("File3DToSplat")?;
+    source.schema_version = sim_nodes::LEGACY_NATIVE_NODE_CONTRACT_SCHEMA_VERSION;
+    source.source_schema = None;
+    source.class_type = "SplatFixture".to_owned();
+    source.inputs.clear();
+    let mut registry = sim_runtime::NativeNodeRegistry::default();
+    registry.register_descriptor(source)?;
+    for name in ["MergeSplat", "GetSplatCount", "PreviewAny"] {
+        registry.register_descriptor(descriptor(name)?)?;
+    }
+    let compiler = sim_runtime::PromptCompiler::new(&registry);
+    let compile = |ports: &[&str]| -> Result<CompiledPlan, Box<dyn Error>> {
+        let inputs = ports
+            .iter()
+            .map(|name| (*name, json!(["1", 0])))
+            .collect::<BTreeMap<_, _>>();
+        Ok(compiler.compile(serde_json::from_value(json!({"prompt":{
+            "1":{"class_type":"SplatFixture","inputs":{}},
+            "2":{"class_type":"MergeSplat","inputs":inputs},
+            "3":{"class_type":"GetSplatCount","inputs":{"splat":["2",0]}},
+            "4":{"class_type":"PreviewAny","inputs":{"source":["3",1]}}
+        }}))?)?)
+    };
+    let plan = compile(&["splats.splat0", "splats.splat1", "splats.splat31"])?;
+    let mut restored: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    restored.validate_integrity()?;
+    restored
+        .nodes
+        .get_mut(&NodeId("2".into()))
+        .ok_or("missing merge")?
+        .inputs
+        .remove("splats.splat1");
+    assert!(restored.validate_integrity().is_err());
+    assert!(compile(&["splats.splat0"]).is_err());
+    for invalid in ["splat2", "splats.splat32", "splats.splat02"] {
+        assert!(
+            compile(&["splats.splat0", "splats.splat1", invalid]).is_err(),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}

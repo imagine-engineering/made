@@ -981,6 +981,17 @@ impl CatalogNodeSchemaMetadata {
             dynamic.minimum_count = 1;
             dynamic.maximum_count = 10;
         }
+        if self.definition_sha256
+            == "6893c0a624e3b6952b83f3ea9bf454d242f07d50d8599134186bb7bf6f4fc16a"
+            && self.node.feature_id.as_deref() == Some("COMFY-NODE-0406")
+            && let [dynamic] = value.dynamic_inputs.as_mut_slice()
+        {
+            dynamic.identity = "splats.splat{index}".to_owned();
+            dynamic.prefix = Some("splats.splat".to_owned());
+            dynamic.start_index = 0;
+            dynamic.minimum_count = 2;
+            dynamic.maximum_count = 32;
+        }
         // The catalog preserves enum expressions. Resolve only this pinned definition
         // so unknown COMBO expressions stay opaque and the catalog remains intact.
         if self.definition_sha256

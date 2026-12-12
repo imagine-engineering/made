@@ -5,10 +5,15 @@ use crate::{
     generated_image_transform_02::{check_cancellation, invalid_inputs, required_exact_handle},
 };
 use futures::future::BoxFuture;
-use sim_media::{NativeFile3DFormat, splat_from_file, splat_to_file};
+use sim_media::{NativeFile3DFormat, merge_splats, splat_from_file, splat_to_file};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const NODE_DESCRIPTOR_IDS: &[&str] = &["File3DToSplat", "GetSplatCount", "SplatToFile3D"];
+pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
+    "File3DToSplat",
+    "GetSplatCount",
+    "MergeSplat",
+    "SplatToFile3D",
+];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
 
 fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractError> {
@@ -38,6 +43,18 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
             ],
         )?,
         NativeNodeBinding::mapped_pure(
+            SplatNode::Merge,
+            "Merge Splats",
+            "3d/splat",
+            &["splat"],
+            &[
+                "union splat",
+                "densify gaussian",
+                "combine splat",
+                "merge gaussian",
+            ],
+        )?,
+        NativeNodeBinding::mapped_pure(
             SplatNode::Encode,
             "Create 3D File (from Splat)",
             "3d/splat",
@@ -50,6 +67,7 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
 enum SplatNode {
     Count,
     Decode,
+    Merge,
     Encode,
 }
 
@@ -57,6 +75,7 @@ impl NativeNode for SplatNode {
     fn class_type(&self) -> &str {
         match self {
             Self::Count => "GetSplatCount",
+            Self::Merge => "MergeSplat",
             Self::Decode => "File3DToSplat",
             Self::Encode => "SplatToFile3D",
         }
@@ -90,12 +109,6 @@ impl NativeNode for SplatNode {
                     effects: Vec::new(),
                 })
             };
-            if inputs.len() != if matches!(self, Self::Encode) { 2 } else { 1 } {
-                return Err(invalid_inputs(format!(
-                    "Unexpected inputs to {}",
-                    self.class_type()
-                )));
-            }
             let compute = || {
                 let compute = context
                     .compute_session()
@@ -105,6 +118,50 @@ impl NativeNode for SplatNode {
                     .map_err(|error| fail(error.to_string()))?;
                 Ok::<_, NativeNodeFailure>((compute.backend(), execution))
             };
+            if matches!(self, Self::Merge) {
+                let mut sources = Vec::new();
+                for index in 0..32 {
+                    let name = format!("splats.splat{index}");
+                    let Some(input) = inputs.get(&name) else {
+                        if index < 2 {
+                            return Err(invalid_inputs(format!("Missing {name}")));
+                        }
+                        continue;
+                    };
+                    let value = required_exact_handle(
+                        Some(input),
+                        &name,
+                        NativeHandleKind::ThreeD,
+                        "SPLAT",
+                    )?;
+                    let resolved = context
+                        .handle_store()
+                        .resolve(value, value.handle_type(), &context.cancellation)
+                        .map_err(|error| fail(error.to_string()))?;
+                    sources.push(resolved);
+                }
+                if inputs.len() != sources.len() {
+                    return Err(invalid_inputs("Unexpected MergeSplat input"));
+                }
+                let splats = sources
+                    .iter()
+                    .map(|resolved| match resolved.as_ref() {
+                        NativeStoredPayload::Splat(payload) => Ok(payload.as_ref()),
+                        _ => Err(invalid_inputs("Expected SPLAT storage")),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (backend, execution) = compute()?;
+                let merged = merge_splats(&splats, backend, &execution)
+                    .map_err(|error| fail(error.to_string()))?;
+                return publish(NativeStoredPayload::Splat(Arc::new(merged)));
+            }
+            let expected = if matches!(self, Self::Encode) { 2 } else { 1 };
+            if inputs.len() != expected {
+                return Err(invalid_inputs(format!(
+                    "Unexpected inputs to {}",
+                    self.class_type()
+                )));
+            }
             if matches!(self, Self::Decode) {
                 let Some(NativeValue::Handle { value }) = inputs.get("model_3d") else {
                     return Err(invalid_inputs("Expected a 3D file"));

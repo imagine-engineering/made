@@ -1879,6 +1879,16 @@ impl NativeSplatPayload {
         self.positions.descriptor().shape()[0]
     }
 
+    pub fn active_splat_count(&self, batch: usize) -> Option<u64> {
+        if batch as u64 >= self.batch_count() {
+            return None;
+        }
+        self.counts.as_deref().map_or_else(
+            || self.positions.descriptor().shape().get(1).copied(),
+            |counts| counts.get(batch).copied(),
+        )
+    }
+
     pub fn splat_count(&self) -> u64 {
         self.counts.as_deref().map_or_else(
             || self.batch_count() * self.positions.descriptor().shape()[1],
@@ -3356,7 +3366,7 @@ fn validate_splat(
         || positions_shape.len() != 3
         || positions_shape[2] != 3
         || positions_shape[0] == 0
-        || positions_shape[1] == 0
+        || (positions_shape[1] == 0 && positions_shape[0] > MAX_ITEMS as u64)
         || scales.descriptor().dtype() != DType::F32
         || scales.descriptor().shape() != [positions_shape[0], positions_shape[1], 3]
         || rotations.descriptor().dtype() != DType::F32

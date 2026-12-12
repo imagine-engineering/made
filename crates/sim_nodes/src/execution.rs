@@ -4910,30 +4910,49 @@ impl NativeNodeBinding {
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
         let schema = catalog
-            .bind_execution_ports(&input_names, &[], &output_names)
+            .bind_execution_ports(&input_names, &catalog.dynamic_inputs, &output_names)
             .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
+        let mapped_input = |input: &NativeInputSchemaMetadata,
+                            required: bool|
+         -> Result<_, NativeNodeContractError> {
+            let accepted_types = crate::native_value_types_for_input_schema(input)
+                .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
+            let allows_literal = !input.force_input
+                && accepted_types
+                    .members()
+                    .iter()
+                    .any(|value_type| !matches!(value_type, NativeValueType::Handle(_)));
+            Ok(NativeInputDescriptor {
+                name: input.name.clone(),
+                accepted_types,
+                required,
+                hidden: false,
+                lazy: false,
+                cardinality: NativePortCardinality::Mapped,
+                allows_literal,
+            })
+        };
         let inputs = schema
             .inputs
             .iter()
             .zip(&catalog.inputs)
             .map(|(input, source)| {
-                let accepted_types =
-                    crate::native_value_types_for_input_schema(input).map_err(|error| {
-                        NativeNodeContractError::InvalidSourceSchema(error.to_string())
-                    })?;
-                let allows_literal = !input.force_input
-                    && accepted_types
-                        .members()
-                        .iter()
-                        .any(|value_type| !matches!(value_type, NativeValueType::Handle(_)));
-                Ok(NativeInputDescriptor {
-                    name: input.name.clone(),
-                    accepted_types,
-                    required: source.requirement == crate::NativeInputRequirement::Required,
-                    hidden: false,
-                    lazy: false,
-                    cardinality: NativePortCardinality::Mapped,
-                    allows_literal,
+                mapped_input(
+                    input,
+                    source.requirement == crate::NativeInputRequirement::Required,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let dynamic_inputs = schema
+            .dynamic_inputs
+            .iter()
+            .map(|dynamic| {
+                Ok(NativeDynamicInputDescriptor {
+                    name_template: dynamic.identity.clone(),
+                    start_index: dynamic.start_index,
+                    minimum_count: dynamic.minimum_count,
+                    maximum_count: dynamic.maximum_count,
+                    input: mapped_input(&dynamic.input, true)?,
                 })
             })
             .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
@@ -4961,7 +4980,7 @@ impl NativeNodeBinding {
                 implementation_version: node.implementation_version().to_owned(),
                 source_schema: Some(schema),
                 inputs,
-                dynamic_inputs: Vec::new(),
+                dynamic_inputs,
                 outputs,
                 output_node: false,
                 effect: NativeEffectClass::Pure,
