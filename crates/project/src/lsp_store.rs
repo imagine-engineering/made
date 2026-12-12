@@ -15209,15 +15209,23 @@ impl LspStore {
                 .jdtls_project_query_token(worktree_id)
                 .context("Gradle metadata synchronization did not start on the host")
         })?;
+        let synchronized = Self::wait_for_host_build_project_query(
+            &this,
+            JvmBuildTool::Gradle,
+            token,
+            scope,
+            &mut cx,
+        )
+        .await;
+        if !matches!(synchronized, Ok(true)) {
+            // The host deadline can expire while Java is still importing. A late ServiceReady
+            // must not execute build scripts for a request the client was told had failed.
+            this.update(&mut cx, |store, cx| {
+                store.cancel_local_jdtls_project_query_for_token(token, cx)
+            })?;
+        }
         ensure!(
-            Self::wait_for_host_build_project_query(
-                &this,
-                JvmBuildTool::Gradle,
-                token,
-                scope,
-                &mut cx
-            )
-            .await?,
+            synchronized?,
             "Gradle metadata synchronization failed or was superseded; check the host and retry"
         );
         Ok(proto::Ack {})
@@ -19616,6 +19624,22 @@ impl LspStore {
     }
 
     #[cfg(feature = "jvm-tools")]
+    pub fn local_gradle_sync_recovery(
+        &self,
+        worktree_id: WorktreeId,
+    ) -> Option<jvm_project::GradleSyncRecovery> {
+        self.as_local()?;
+        let state = self.jdtls_projects.get(&worktree_id)?;
+        let token = state.failed_query()?;
+        if token.worktree_id() != worktree_id
+            || self.live_jdtls_server_id(worktree_id) != Some(token.server_id())
+        {
+            return None;
+        }
+        state.query_recovery(token)
+    }
+
+    #[cfg(feature = "jvm-tools")]
     pub fn gradle_sync_waiting_for_startup(&self, worktree_id: WorktreeId) -> bool {
         self.jdtls_refresh_tasks
             .get(&worktree_id)
@@ -20157,7 +20181,7 @@ impl LspStore {
                     let timeout = if request_timeout.is_zero() { DEFAULT_LSP_REQUEST_TIMEOUT } else { request_timeout };
                     select_biased! {
                         ready = startup.changed().fuse() => ready.context("Java provider closed during startup")?,
-                        _ = background_executor.timer(timeout).fuse() => anyhow::bail!("Java startup timed out. Check Language Servers and synchronize Gradle metadata again."),
+                        _ = background_executor.timer(timeout).fuse() => return Err(jvm_project::GradleSyncRecovery::JavaStartupTimeout.into()),
                     }
                 }
                 background_executor.timer(Duration::from_millis(250)).await;
@@ -20360,7 +20384,7 @@ impl LspStore {
                     }
                     Err(error) => {
                         log::warn!("Could not refresh JDTLS project data: {error:#}");
-                        let recovery = error.downcast_ref::<jvm_project::GradleTopologyUnavailable>().copied();
+                        let recovery = error.downcast_ref::<jvm_project::GradleSyncRecovery>().copied();
                         if state.fail_with_recovery(token, recovery) {
                             if store.language_server_statuses.get(&server_id).is_some_and(|status| status.worktree == Some(worktree_id)) {
                                 store.clear_pending_jvm_startup(server_id, None);

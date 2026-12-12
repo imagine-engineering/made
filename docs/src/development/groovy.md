@@ -394,6 +394,11 @@ synchronization when the server is ready. You can use **Cancel** during either
 stage. If you edit a build file while waiting, synchronize again to use the
 updated project.
 
+If Java startup times out, open **Details** in Gradle or Dependencies. Check
+**Language Servers** and wait for Java to finish importing. Then choose
+**Synchronize Gradle metadata** in Details to retry. Opening Details does
+not run Gradle.
+
 On a trusted direct connection, **Synchronize Gradle metadata** reports when cached
 Gradle topology is unavailable on the project host. Use **Reimport Gradle
 projects** to apply the host's effective Gradle selection in offline mode, then

@@ -3558,6 +3558,7 @@ mod jvm_tools_runtime_tests {
         _transport: Entity<crate::NativeProjectTransport>,
         root: ProjectPath,
         maven: bool,
+        gradle_configurations: Arc<AtomicUsize>,
         java_servers: futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
         kotlin_servers: futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
         forbidden_java: futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
@@ -3650,6 +3651,8 @@ mod jvm_tools_runtime_tests {
                     ..Default::default()
                 });
             }
+            let gradle_configurations = Arc::new(AtomicUsize::new(0));
+            let configurations = gradle_configurations.clone();
             let java_servers = languages.register_fake_lsp("Java", FakeLspAdapter {
                 name:"jdtls",
                 capabilities:lsp::ServerCapabilities {execute_command_provider:Some(lsp::ExecuteCommandOptions {
@@ -3657,8 +3660,10 @@ mod jvm_tools_runtime_tests {
                 }), ..Default::default()},
                 initializer:Some(Box::new(move |server| {
                     let root_uri = root_uri.clone(); let module_uri = module_uri.clone(); let source_path = source_path.clone();
+                    let configurations = configurations.clone();
                     server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| {
                         let root_uri = root_uri.clone(); let module_uri = module_uri.clone(); let source_path = source_path.clone();
+                        let configurations = configurations.clone();
                         async move { match params.command.as_str() {
                             "java.project.getAll" => Ok(Some(json!([module_uri]))),
                             "java.project.getSettings" => Ok(Some(json!({"org.eclipse.jdt.ls.core.sourcePaths":[source_path],"org.eclipse.jdt.ls.core.classpathEntries":[]}))),
@@ -3675,6 +3680,7 @@ mod jvm_tools_runtime_tests {
                                 "projects":[{"pomUri":format!("{module_uri}pom.xml"),"groupId":"fixture","artifactId":"application","version":"1","packaging":"jar","moduleUris":[],"profiles":{},"inheritedProfileDefinitionsKnown":false,"plugins":[]}]
                             }))),
                             "groovy.gradle.projectDetails" if !maven => {
+                                configurations.fetch_add(1, Ordering::SeqCst);
                                 let details = json!({"javaSourceSetsKnown":false,"sourceSets":[],"tasks":[
                                     {"path":":application:check","optionsComplete":true,"options":[
                                         {"name":"probe","description":"Fixture Boolean property","declaredType":"org.gradle.api.provider.Property<java.lang.Boolean>"}]},
@@ -3763,6 +3769,7 @@ mod jvm_tools_runtime_tests {
                 _transport: transport,
                 root,
                 maven,
+                gradle_configurations,
                 java_servers,
                 kotlin_servers,
                 forbidden_java,
@@ -4070,6 +4077,107 @@ mod jvm_tools_runtime_tests {
             assert_eq!(release, expected);
         }
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+        fixture.assert_client_has_no_provider(cx);
+    }
+
+    #[gpui::test]
+    async fn remote_gradle_sync_deadline_retires_startup_wait_before_late_readiness(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        struct JavaStatus;
+        impl lsp::notification::Notification for JavaStatus {
+            type Params = serde_json::Value;
+            const METHOD: &'static str = "language/status";
+        }
+
+        let mut fixture = GroovyRemoteWorkspaceFixture::new(false, true, cx, server_cx).await;
+        fixture.trust(cx, server_cx);
+        let client = fixture
+            .project
+            .read_with(cx, |project, _| project.lsp_store());
+        client
+            .update(cx, |store, cx| {
+                store.set_default_jvm_project_languages_enabled(true, cx)
+            })
+            .expect("request direct host ownership");
+        cx.condition(&client, |store, _| {
+            store.remote_jvm_consumer_roots() == std::slice::from_ref(&fixture.root)
+        })
+        .await;
+        let worktree = fixture.root.worktree_id;
+        let host = fixture
+            .headless
+            .read_with(server_cx, |host, _| host.lsp_store.clone());
+        let server = fixture.java_servers.next().await.expect("host Java server");
+        server_cx
+            .condition(&host, |store, _| {
+                store
+                    .jdtls_project_snapshot(worktree)
+                    .is_some_and(|(_, current)| current)
+            })
+            .await;
+        server.notify::<JavaStatus>(json!({"type":"Starting"}));
+        server_cx.run_until_parked();
+        let synchronize = |cx: &mut TestAppContext| {
+            client
+                .update(cx, |store, cx| {
+                    store.synchronize_remote_gradle_metadata(Some(worktree), cx)
+                })
+                .expect("explicit Gradle metadata synchronization")
+        };
+        let pending = synchronize(cx);
+        server_cx
+            .condition(&host, |store, _| {
+                store.gradle_sync_waiting_for_startup(worktree)
+            })
+            .await;
+        server_cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(61));
+        server_cx.run_until_parked();
+        let error = pending.await.expect_err("host request should time out");
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        server.notify::<JavaStatus>(json!({"type":"ServiceReady"}));
+        server_cx.run_until_parked();
+        server_cx
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        server_cx.run_until_parked();
+        assert_eq!(
+            fixture.gradle_configurations.load(Ordering::SeqCst),
+            0,
+            "late readiness must not run Gradle configuration"
+        );
+        host.read_with(server_cx, |store, _| {
+            assert!(store.local_gradle_sync_token(worktree).is_none());
+            assert!(
+                !store
+                    .jdtls_project_snapshot(worktree)
+                    .is_some_and(|(snapshot, _)| {
+                        snapshot
+                            .projects
+                            .iter()
+                            .any(|module| module.gradle.is_some())
+                    }),
+                "late Java readiness must not synchronize a timed-out request"
+            );
+        });
+        synchronize(cx)
+            .await
+            .expect("a fresh explicit request can retry");
+        assert!(host.read_with(server_cx, |store, _| {
+            store
+                .jdtls_project_snapshot(worktree)
+                .is_some_and(|(snapshot, current)| {
+                    current
+                        && snapshot
+                            .projects
+                            .iter()
+                            .any(|module| module.gradle.is_some())
+                })
+        }));
+        assert_eq!(fixture.gradle_configurations.load(Ordering::SeqCst), 1);
         fixture.assert_client_has_no_provider(cx);
     }
 

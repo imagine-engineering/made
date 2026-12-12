@@ -4045,17 +4045,21 @@ pub struct ProviderRefreshToken {
 pub type JdtlsRefreshToken = ProviderRefreshToken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GradleTopologyUnavailable;
+pub enum GradleSyncRecovery {
+    TopologyUnavailable,
+    JavaStartupTimeout,
+}
 
-impl std::fmt::Display for GradleTopologyUnavailable {
+impl std::fmt::Display for GradleSyncRecovery {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "Cached Gradle build topology is unavailable on the project host. Use Reimport Gradle projects, then Synchronize metadata.",
-        )
+        formatter.write_str(match self {
+            Self::TopologyUnavailable => "Cached Gradle build topology is unavailable on the project host. Use Reimport Gradle projects, then Synchronize metadata.",
+            Self::JavaStartupTimeout => "Java startup timed out before Gradle synchronization. Check Language Servers. When Java is ready, choose Synchronize Gradle metadata to retry.",
+        })
     }
 }
 
-impl std::error::Error for GradleTopologyUnavailable {}
+impl std::error::Error for GradleSyncRecovery {}
 
 impl ProviderRefreshToken {
     pub fn generation(self) -> u64 {
@@ -4079,7 +4083,7 @@ pub struct ProviderProjectState<Project, Metadata = ()> {
     blocked_provider_import: Option<LanguageServerId>,
     pending_import_refresh: Option<LanguageServerId>,
     import_operation: Option<ProviderRefreshToken>,
-    failed_query: Option<(ProviderRefreshToken, Option<GradleTopologyUnavailable>)>,
+    failed_query: Option<(ProviderRefreshToken, Option<GradleSyncRecovery>)>,
     pending: Option<ProviderRefreshToken>,
     snapshot: Option<ProviderProjectSnapshot<Project, Metadata>>,
     pending_metadata: Metadata,
@@ -4298,7 +4302,7 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
     pub(crate) fn fail_with_recovery(
         &mut self,
         token: ProviderRefreshToken,
-        recovery: Option<GradleTopologyUnavailable>,
+        recovery: Option<GradleSyncRecovery>,
     ) -> bool {
         if self.pending != Some(token) {
             return false;
@@ -4457,10 +4461,7 @@ impl<Project, Metadata: Default> ProviderProjectState<Project, Metadata> {
         self.failed_query.map(|(token, _)| token)
     }
 
-    pub(crate) fn query_recovery(
-        &self,
-        token: ProviderRefreshToken,
-    ) -> Option<GradleTopologyUnavailable> {
+    pub(crate) fn query_recovery(&self, token: ProviderRefreshToken) -> Option<GradleSyncRecovery> {
         let (failed, recovery) = self.failed_query?;
         if failed == token && self.generation == token.generation {
             recovery
@@ -8520,7 +8521,7 @@ impl ScopedGradleImports {
             return Ok(Vec::new());
         }
         if self.grouping_roots.is_empty() {
-            return Err(GradleTopologyUnavailable.into());
+            return Err(GradleSyncRecovery::TopologyUnavailable.into());
         }
         self.imports.iter().filter(|import| !self.ignored.iter().any(|ignored| import.root.starts_with(ignored)))
             .map(|import| {
@@ -20425,9 +20426,9 @@ mod tests {
         assert_eq!(
             plan.metadata_queries()
                 .expect_err("unknown cache refuses metadata configuration")
-                .downcast::<GradleTopologyUnavailable>()
+                .downcast::<GradleSyncRecovery>()
                 .expect("typed cache-miss recovery"),
-            GradleTopologyUnavailable
+            GradleSyncRecovery::TopologyUnavailable
         );
         let mut plan = ScopedGradleImports::for_metadata(&snapshot, snapshot.id(), &settings)
             .expect("metadata selection");
@@ -22558,7 +22559,7 @@ mod tests {
         let failed = state.begin(server, worktree).expect("failed generation");
         assert_eq!(state.pending_query(), Some(failed));
         assert!(!state.snapshot_is_current());
-        let recovery = Some(GradleTopologyUnavailable);
+        let recovery = Some(GradleSyncRecovery::TopologyUnavailable);
         assert!(!state.fail_with_recovery(old, recovery));
         assert!(state.fail_with_recovery(failed, recovery));
         assert!(state.pending_query().is_none());

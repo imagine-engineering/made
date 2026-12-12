@@ -19,10 +19,11 @@ use language_tools::language_tool_tree::{
 use project::{
     Project, ProjectPath, WorktreeId,
     jvm_project::{
-        GradleAnnotationProcessorOutput, GradleProject, JdtlsImportedBuildKind, JdtlsProject,
-        JdtlsProjectMembership, JdtlsProjectSnapshot, JvmBuildOperation, JvmBuildOperationReceipt,
-        KotlinBuildSystem, KotlinWorkspaceDependency, KotlinWorkspaceSnapshot, MavenChecksumPolicy,
-        MavenLogLevel, MavenOperationOptions, MavenOperationProfile, MavenReactorFailurePolicy,
+        GradleAnnotationProcessorOutput, GradleProject, GradleSyncRecovery, JdtlsImportedBuildKind,
+        JdtlsProject, JdtlsProjectMembership, JdtlsProjectSnapshot, JvmBuildOperation,
+        JvmBuildOperationReceipt, KotlinBuildSystem, KotlinWorkspaceDependency,
+        KotlinWorkspaceSnapshot, MavenChecksumPolicy, MavenLogLevel, MavenOperationOptions,
+        MavenOperationProfile, MavenReactorFailurePolicy,
     },
     lsp_store::{
         LocalJvmBuildImport, RemoteJvmBuildReimport, RemoteJvmReimportCancellation,
@@ -5516,10 +5517,24 @@ impl DependenciesPanel {
                 "Trust this project to load JVM dependency data.".to_string(),
             )
         } else if query_failed {
-            LanguageToolProviderStatus::Error(
-                "Could not read JVM provider dependencies. View language server logs and refresh."
-                    .to_string(),
-            )
+            let gradle_recovery = self
+                .selected_build_worktree(cx)
+                .ok()
+                .filter(|worktree| {
+                    self.view != BuildToolView::Maven && !restricted_worktrees.contains(worktree)
+                })
+                .and_then(|worktree| {
+                    self.project
+                        .read(cx)
+                        .lsp_store()
+                        .read(cx)
+                        .local_gradle_sync_recovery(worktree)
+                });
+            LanguageToolProviderStatus::Error(match gradle_recovery {
+                Some(recovery @ GradleSyncRecovery::JavaStartupTimeout) => recovery.to_string(),
+                Some(GradleSyncRecovery::TopologyUnavailable) => "Cached Gradle build topology is unavailable. Use Import Gradle selection, then Synchronize Gradle metadata.".into(),
+                None => "Could not read JVM provider dependencies. View language server logs and refresh.".into(),
+            })
         } else if jdtls_import_failed {
             LanguageToolProviderStatus::Error(
                 "JVM build import failed or cancelled. Review build selection settings and Language Servers, then restart the Java server."
@@ -10588,10 +10603,9 @@ impl DependenciesPanel {
         let cancel_ordered = self.can_cancel_ordered_operations();
         let operation_active = !self.running_operations.is_empty();
         let store = self.project.read(cx).lsp_store().read(cx);
-        let gradle_sync = self
-            .selected_build_worktree(cx)
-            .ok()
-            .and_then(|worktree| store.local_gradle_sync_token(worktree));
+        let local_worktree = self.selected_build_worktree(cx).ok();
+        let gradle_sync =
+            local_worktree.and_then(|worktree| store.local_gradle_sync_token(worktree));
         let has_activity = cancel_graph
             || cancel_import
             || cancel_ordered
@@ -10599,16 +10613,24 @@ impl DependenciesPanel {
             || gradle_sync.is_some();
         let ordered_status = self.ordered_task_status();
         let project = self.project.read(cx);
-        let can_recover_gradle = gradle_sync.is_none()
-            && self.view == BuildToolView::Gradle
+        let retry_startup = self.view != BuildToolView::Maven
             && matches!(
                 state,
-                LanguageToolTreeStatus::Empty(_)
-                    | LanguageToolTreeStatus::Partial(_)
-                    | LanguageToolTreeStatus::Loading
-                    | LanguageToolTreeStatus::Refreshing
-                    | LanguageToolTreeStatus::Stale(_)
+                LanguageToolTreeStatus::Error(_) | LanguageToolTreeStatus::StaleError(_)
             )
+            && local_worktree.and_then(|worktree| store.local_gradle_sync_recovery(worktree))
+                == Some(GradleSyncRecovery::JavaStartupTimeout);
+        let can_recover_gradle = gradle_sync.is_none()
+            && (retry_startup
+                || self.view == BuildToolView::Gradle
+                    && matches!(
+                        state,
+                        LanguageToolTreeStatus::Empty(_)
+                            | LanguageToolTreeStatus::Partial(_)
+                            | LanguageToolTreeStatus::Loading
+                            | LanguageToolTreeStatus::Refreshing
+                            | LanguageToolTreeStatus::Stale(_)
+                    ))
             && !self.host_unavailable(cx)
             && !self.build_controls_busy()
             && if project.is_remote() {
@@ -10617,7 +10639,7 @@ impl DependenciesPanel {
                     .read(cx)
                     .can_synchronize_remote_gradle_metadata(self.selected_build_worktree_id(cx), cx)
             } else {
-                !self.build_controls_busy() && self.selected_build_worktree(cx).is_ok()
+                local_worktree.is_some()
             };
         let notices: Vec<(&str, String)> = [
             ("Dependency data", status_message(state)),
@@ -29776,6 +29798,44 @@ mod tests {
             cx.run_until_parked();
             assert!(lsp_store.read_with(cx, |store, _| {
                 store.gradle_sync_waiting_for_startup(worktree_id)
+            }));
+            cx.executor()
+                .advance_clock(lsp::DEFAULT_LSP_REQUEST_TIMEOUT);
+            cx.run_until_parked();
+            assert_eq!(configuring_queries.load(Ordering::SeqCst), 0);
+            assert!(lsp_store.read_with(cx, |store, _| {
+                store.jdtls_project_query_failed(worktree_id)
+                    && store.local_gradle_sync_token(worktree_id).is_none()
+            }));
+            focus_tree_control(cx, "Dependency status details");
+            press_tree_key(cx, "enter");
+            settle_tool_menu(cx);
+            cx.update(|window, _| {
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window
+                        .debug_a11y_tree_json()
+                        .expect("Gradle timeout details"),
+                )
+                .expect("accessibility JSON");
+                let message = tree["nodes"]
+                    .as_object()
+                    .expect("nodes")
+                    .values()
+                    .find(|node| node["aria"]["label"] == "Dependency data")
+                    .and_then(|node| node["aria"]["value"].as_str())
+                    .expect("dependency recovery message");
+                assert!(
+                    message.contains("Java startup timed out")
+                        && message.contains("Language Servers")
+                        && message.contains("Synchronize Gradle metadata"),
+                    "{message}"
+                );
+            });
+            assert_eq!(configuring_queries.load(Ordering::SeqCst), 0);
+            confirm_open_menu_item(cx, "Synchronize Gradle metadata");
+            assert!(lsp_store.read_with(cx, |store, _| {
+                store.gradle_sync_waiting_for_startup(worktree_id)
+                    && !store.jdtls_project_query_failed(worktree_id)
             }));
             focus_tree_control(cx, "Cancel Gradle metadata synchronization");
             press_tree_key(cx, "enter");
