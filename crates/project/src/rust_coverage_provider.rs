@@ -1375,7 +1375,10 @@ impl RustCoverageProviderStore {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    ))]
     pub(crate) fn owns_host_task_worktrees(&self, worktrees: &Entity<WorktreeStore>) -> bool {
         matches!(self.mode, RustCoverageProviderStoreMode::Local)
             && self.worktree_store == *worktrees

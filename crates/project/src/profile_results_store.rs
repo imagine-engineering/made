@@ -358,6 +358,47 @@ impl LocalCoverageTaskHelperImage {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "rust-coverage"))]
+async fn prepare_coverage_actor_image(
+    filesystem: Arc<dyn fs::Fs>,
+    identity: crate::profile_results::TaskHelperIdentity,
+) -> Result<Arc<terminal::MacOsTaskImage>> {
+    let process = filesystem.canonicalize(&std::env::current_exe()?).await?;
+    anyhow::ensure!(
+        process == identity.canonical_path(),
+        "Coverage Task helper requires the current host executable",
+    );
+    let image =
+        terminal::MacOsTaskImage::from_running_host(identity.retained_file()?, |file, offset| {
+            native_runtime_image_policy::coverage_code_directory(
+                file,
+                identity.canonical_path(),
+                offset,
+            )
+            .map_err(std::io::Error::other)
+        })
+        .context("Coverage Task helper signing policy could not be verified")?;
+    crate::profile_results::revalidate_task_helper_identity(
+        filesystem.as_ref(),
+        &identity,
+        &AtomicBool::new(false),
+    )
+    .await?;
+    Ok(Arc::new(image))
+}
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "rust-coverage",
+    feature = "cargo-workspace"
+))]
+pub(crate) struct RemoteCoverageTaskHelper {
+    helper: ProfileTaskHelper,
+    epoch: Arc<()>,
+    image: Arc<terminal::MacOsTaskImage>,
+    opt_in: crate::task_store::PendingExperimentalFeatureOperation,
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 enum NativeTaskHelperImagePurpose {
@@ -5563,11 +5604,82 @@ impl ProfileResultsStore {
 
     #[cfg(target_os = "macos")]
     fn helper_image_current(&self, image: &LocalNativeTaskHelperImage, cx: &App) -> bool {
+        self.helper_owner_current(&image.owner_helper, &image.epoch, cx)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn helper_owner_current(&self, helper: &ProfileTaskHelper, epoch: &Arc<()>, cx: &App) -> bool {
         self.remote_proxy.is_none()
             && self.transport_connected
             && !TrustedWorktrees::has_restricted_worktrees(&self.worktree_store, cx)
-            && self.task_helper.as_ref() == Some(&image.owner_helper)
-            && Arc::ptr_eq(&self.helper_admission_epoch, &image.epoch)
+            && self.task_helper.as_ref() == Some(helper)
+            && Arc::ptr_eq(&self.helper_admission_epoch, epoch)
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "rust-coverage",
+        feature = "cargo-workspace"
+    ))]
+    pub(crate) fn prepare_remote_coverage_task_helper(
+        &self,
+        worktrees: &Entity<WorktreeStore>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<RemoteCoverageTaskHelper>>> {
+        let opt_in = crate::task_store::PendingExperimentalFeatureOperation::new(
+            &[RustCoverageExperimentalFeatureFlag::NAME.to_string()],
+            cx,
+        )?;
+        let helper = self
+            .task_helper
+            .clone()
+            .filter(|helper| helper.mode == ProfileTaskHelperMode::RemoteServer)
+            .context("Coverage Task requires the RemoteServer helper")?;
+        let epoch = self.helper_admission_epoch.clone();
+        anyhow::ensure!(
+            self.worktree_store == *worktrees && self.helper_owner_current(&helper, &epoch, cx),
+            "Coverage Task requires the connected producing host"
+        );
+        let filesystem = worktrees
+            .read(cx)
+            .fs()
+            .context("Coverage Task helper filesystem is unavailable")?;
+        let path = helper.path.clone();
+        let prepared = cx.background_spawn(async move {
+            let identity = crate::profile_results::prepare_task_helper_identity(
+                filesystem.as_ref(),
+                path,
+                &AtomicBool::new(false),
+            )
+            .await?;
+            prepare_coverage_actor_image(filesystem, identity).await
+        });
+        Ok(cx.spawn(async move |_, _| {
+            Ok(RemoteCoverageTaskHelper {
+                helper,
+                epoch,
+                image: prepared.await?,
+                opt_in,
+            })
+        }))
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "rust-coverage",
+        feature = "cargo-workspace"
+    ))]
+    pub(crate) fn admit_remote_coverage_task_helper(
+        &self,
+        prepared: RemoteCoverageTaskHelper,
+        cx: &App,
+    ) -> Result<(PathBuf, Arc<terminal::MacOsTaskImage>)> {
+        prepared.opt_in.check(cx)?;
+        anyhow::ensure!(
+            self.helper_owner_current(&prepared.helper, &prepared.epoch, cx),
+            "Coverage Task host changed before launch"
+        );
+        Ok((prepared.helper.path, prepared.image))
     }
 
     #[cfg(target_os = "macos")]
@@ -9406,32 +9518,7 @@ impl crate::Project {
             let actor_image = cx
                 .background_spawn({
                     let identity = owner.identity.clone();
-                    async move {
-                        let process = filesystem.canonicalize(&std::env::current_exe()?).await?;
-                        anyhow::ensure!(
-                            process == identity.canonical_path(),
-                            "Coverage Task helper requires the current host executable",
-                        );
-                        let image = terminal::MacOsTaskImage::from_running_host(
-                            identity.retained_file()?,
-                            |file, offset| {
-                                native_runtime_image_policy::coverage_code_directory(
-                                    file,
-                                    identity.canonical_path(),
-                                    offset,
-                                )
-                                .map_err(std::io::Error::other)
-                            },
-                        )
-                        .context("Coverage Task helper signing policy could not be verified")?;
-                        crate::profile_results::revalidate_task_helper_identity(
-                            filesystem.as_ref(),
-                            &identity,
-                            &AtomicBool::new(false),
-                        )
-                        .await?;
-                        Ok::<_, anyhow::Error>(Arc::new(image))
-                    }
+                    prepare_coverage_actor_image(filesystem, identity)
                 })
                 .await?;
             this.read_with(cx, |project_state, cx| {
@@ -11290,6 +11377,68 @@ mod client_tests {
         prepare(cx)
             .await
             .expect("fresh opt-in issues a fresh image");
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        feature = "rust-coverage",
+        feature = "cargo-workspace",
+        feature = "test-support"
+    ))]
+    #[gpui::test]
+    async fn coverage_task_helper_requires_current_remote_owner(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+        let filesystem = Arc::new(fs::RealFs::new(None, cx.background_executor.clone()));
+        let project =
+            crate::Project::test(filesystem, std::iter::empty::<&std::path::Path>(), cx).await;
+        let worktrees = project.read_with(cx, |project, _| project.worktree_store());
+        let store = cx.new(|cx| ProfileResultsStore::local(worktrees.clone(), cx));
+        let host = std::env::current_exe().expect("running host");
+        let toggle = |enabled, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                crate::task_store::set_experimental_feature_for_test(
+                    RustCoverageExperimentalFeatureFlag::NAME,
+                    enabled,
+                    cx,
+                )
+            });
+        };
+        let prepare = |cx: &mut gpui::TestAppContext| {
+            store.update(cx, |store, cx| {
+                store.prepare_remote_coverage_task_helper(&worktrees, cx)
+            })
+        };
+        let admit = |image, cx: &mut gpui::TestAppContext| {
+            store.read_with(cx, |store, cx| {
+                store.admit_remote_coverage_task_helper(image, cx)
+            })
+        };
+        toggle(true, cx);
+        store.update(cx, |store, _| store.set_local_task_helper(host.clone()));
+        assert!(prepare(cx).is_err());
+        store.update(cx, |store, _| store.set_task_helper("/bin/sleep".into()));
+        assert!(prepare(cx).expect("configured route").await.is_err());
+        store.update(cx, |store, _| store.set_task_helper(host.clone()));
+        let pending = prepare(cx).expect("current host");
+        store.update(cx, |store, _| store.invalidate());
+        assert!(admit(pending.await.expect("signed host"), cx).is_err());
+        let pending = prepare(cx).expect("current host");
+        toggle(false, cx);
+        assert!(prepare(cx).is_err());
+        toggle(true, cx);
+        assert!(admit(pending.await.expect("signed host"), cx).is_err());
+        let fresh = prepare(cx)
+            .expect("fresh request")
+            .await
+            .expect("signed host");
+        let (path, image) = admit(fresh, cx).expect("fresh host admission");
+        assert_eq!(path, host);
+        image.revalidate_running_host().expect("same running image");
     }
 
     #[cfg(all(target_os = "macos", feature = "rust-coverage"))]

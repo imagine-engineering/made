@@ -1127,6 +1127,8 @@ wasmtime-environ = { opt-level = 3 }
 wasmtime-internal-cranelift = { opt-level = 3 }
 minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
+# Coverage verifies every signed page of the running macOS host before each helper launch.
+"sha2@0.11.0" = { opt-level = 3 }
 # The pinned registry initializer exceeds native dispatch-worker stacks without optimization.
 interpreted-executor = { opt-level = 1 }
 # Keep the pinned render preprocessor within the native dispatch-worker stack.

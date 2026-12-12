@@ -171,7 +171,10 @@ impl Drop for HostProfileCaptureLease {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 pub struct PreparedHostCoverageTask {
     run_id: String,
     resolved: task::ResolvedTask,
@@ -181,7 +184,10 @@ pub struct PreparedHostCoverageTask {
     prerequisite: Option<HostCoveragePrerequisite>,
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 pub struct HostCoveragePrerequisite {
     pub(crate) reference: String,
     pub(crate) package: ProjectPath,
@@ -190,7 +196,10 @@ pub struct HostCoveragePrerequisite {
     settings: settings::CargoSettingsContent,
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 impl HostCoveragePrerequisite {
     pub async fn revalidate(&self) -> Result<()> {
         let current = self
@@ -203,21 +212,33 @@ impl HostCoveragePrerequisite {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 #[derive(Debug)]
 pub struct HostCoveragePresetUnavailable;
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 impl std::fmt::Display for HostCoveragePresetUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("The named Coverage preset is unavailable on the producing host")
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 impl std::error::Error for HostCoveragePresetUnavailable {}
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 struct HostCoverageContext {
     template: task::TaskTemplate,
     directory: PathBuf,
@@ -226,7 +247,10 @@ struct HostCoverageContext {
     preset: Option<HostCoveragePreset>,
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 #[derive(Clone)]
 struct HostCoveragePreset {
     identifier: String,
@@ -240,7 +264,10 @@ struct HostCoveragePreset {
     target: crate::cargo_preset::CargoTargetSelector,
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "rust-coverage"
+))]
 impl HostCoveragePreset {
     async fn load_settings(&self) -> Result<settings::CargoSettingsContent> {
         use settings::{MergeFromTrait as _, RootUserSettings as _};
@@ -5699,7 +5726,10 @@ impl CargoWorkspaceStore {
         Some((snapshot, current))
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     pub fn prepare_host_coverage_task(
         &mut self,
         selection: CargoCoverageSelection,
@@ -5957,7 +5987,10 @@ impl CargoWorkspaceStore {
         }))
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     fn coverage_manifest_worktree(
         &self,
         manifest: &ProjectPath,
@@ -5994,7 +6027,10 @@ impl CargoWorkspaceStore {
         Ok(tree)
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     fn host_coverage_context(
         &self,
         selection: &CargoCoverageSelection,
@@ -6143,7 +6179,10 @@ impl CargoWorkspaceStore {
         })
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     fn validate_host_coverage_task(
         &self,
         prepared: &PreparedHostCoverageTask,
@@ -6171,7 +6210,10 @@ impl CargoWorkspaceStore {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     pub fn take_host_coverage_prerequisite(
         &self,
         prepared: &mut PreparedHostCoverageTask,
@@ -6181,7 +6223,10 @@ impl CargoWorkspaceStore {
         Ok(prepared.prerequisite.take())
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     pub fn take_host_coverage_launch(
         &self,
         prepared: PreparedHostCoverageTask,

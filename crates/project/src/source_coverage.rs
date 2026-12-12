@@ -767,7 +767,10 @@ impl SourceCoverageStore {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     pub fn export_host_rust_coverage(
         &self,
         completed: &SourceCoverageSnapshot,
@@ -797,7 +800,10 @@ impl SourceCoverageStore {
         Ok(snapshot_to_proto(&snapshot, None))
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "rust-coverage"
+    ))]
     pub fn disconnect_host_rust_coverage(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let provider = SourceCoverageProviderId(
             crate::rust_coverage_provider::RUST_COVERAGE_PROVIDER_ID.into(),

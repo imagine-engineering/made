@@ -1467,7 +1467,13 @@ fn admit_coverage_task_sources(
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-coverage"))]
+#[cfg(all(
+    feature = "rust-coverage",
+    any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "cargo-workspace")
+    )
+))]
 impl TaskStore {
     #[cfg(feature = "cargo-workspace")]
     pub fn run_host_coverage_prerequisite(
@@ -1679,6 +1685,9 @@ impl TaskStore {
     pub fn run_host_coverage_task(
         &self,
         provider: Entity<crate::rust_coverage_provider::RustCoverageProviderStore>,
+        #[cfg(target_os = "macos")] helper_store: Entity<
+            crate::profile_results_store::ProfileResultsStore,
+        >,
         run_id: String,
         launch: task::SpawnInTerminal,
         group: &task::TaskArtifactGroup,
@@ -1790,6 +1799,8 @@ impl TaskStore {
             cx,
         )?;
         let working_directory = working_directory.clone();
+        #[cfg(target_os = "macos")]
+        let worktrees = worktree_store.clone();
         let prepared = provider.update(cx, |store, cx| {
             store.prepare_capture_sources(capture, true, cx)
         });
@@ -1799,6 +1810,12 @@ impl TaskStore {
             let cancelled =
                 || smol::future::race(capture.stop.closed(), observer_released.closed());
             let run = async {
+                #[cfg(target_os = "macos")]
+                let helper = helper_store
+                    .update(cx, |store, cx| {
+                        store.prepare_remote_coverage_task_helper(&worktrees, cx)
+                    })?
+                    .await?;
                 anyhow::ensure!(
                     filesystem.canonicalize(&working_directory).await? == working_directory,
                     "Coverage Task working directory changed before launch"
@@ -1811,7 +1828,21 @@ impl TaskStore {
                     provider
                         .read(cx)
                         .revalidate_task_capture_before_launch(&capture, cx)?;
-                    TerminalBuilder::new_with_coverage_task(launch, None, invocation, report, 0, cx)
+                    #[cfg(target_os = "linux")]
+                    {
+                        TerminalBuilder::new_with_coverage_task(
+                            launch, None, invocation, report, 0, cx,
+                        )
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let (path, image) = helper_store
+                            .read(cx)
+                            .admit_remote_coverage_task_helper(helper, cx)?;
+                        TerminalBuilder::new_with_macos_coverage_task(
+                            launch, None, invocation, report, &path, image, 0, cx,
+                        )
+                    }
                 })?;
                 let builder = builder.await?;
                 let terminal = cx.new(|cx| builder.subscribe(cx));

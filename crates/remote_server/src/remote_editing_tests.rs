@@ -20823,7 +20823,10 @@ async fn rust_tools_headless_runtime_doctest_plan_and_terminal_admission(cx: &mu
     connection.kill().await.expect("stop the owned host");
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[gpui::test]
 async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut TestAppContext) {
     use project::{
@@ -20837,8 +20840,13 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
     let binary = std::env::var_os("RUST_TOOLS_ENABLED_HOST_BINARY")
         .map(PathBuf::from)
         .expect("independently built enabled host");
-    let fixture = tempfile::tempdir_in("/tmp").expect("create Rust workspace");
-    let host_data = tempfile::tempdir_in("/tmp").expect("create isolated host data");
+    let root = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let fixture = tempfile::tempdir_in(root).expect("create Rust workspace");
+    let host_data = tempfile::tempdir_in(root).expect("create isolated host data");
     std::fs::create_dir(host_data.path().join("config")).expect("host config directory");
     std::fs::write(
         host_data.path().join("config/settings.json"),
@@ -20953,7 +20961,7 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
             )
         })
         .await
-        .expect("connect to separate Linux host")
+        .expect("connect to separate Coverage host")
         .expect("remote client");
     let project = build_project_with_worktree_trust(client.clone(), true, cx);
     let (worktree, _) = project
@@ -21386,7 +21394,10 @@ async fn rust_tools_headless_runtime_coverage_task_capture_registered(cx: &mut T
     connection.kill().await.expect("stop owned host");
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 async fn exercise_native_cargo_panel_coverage(project: &Entity<Project>, cx: &mut TestAppContext) {
     use language_tools::language_tool_tree::{
         ExpandAll, SelectFirst, SelectFirstChild, SelectNext,
@@ -21631,7 +21642,10 @@ async fn rust_tools_headless_runtime_coverage_task_capture_legacy_host(cx: &mut 
     connection.kill().await.expect("stop owned legacy host");
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 async fn wait_for_coverage_workload(marker: &Path, cx: &mut TestAppContext) -> u32 {
     let mut child = None;
     for _ in 0..500 {
@@ -21648,16 +21662,28 @@ async fn wait_for_coverage_workload(marker: &Path, cx: &mut TestAppContext) -> u
     child.expect("the held workload actually starts")
 }
 
-#[cfg(all(feature = "rust-tools-process-test", target_os = "linux"))]
+#[cfg(all(
+    feature = "rust-tools-process-test",
+    any(target_os = "linux", target_os = "macos")
+))]
 async fn assert_coverage_workload_stopped(child: u32, cx: &mut TestAppContext) {
+    #[cfg(target_os = "linux")]
     let status_path = Path::new("/proc").join(child.to_string()).join("status");
     let mut stopped = false;
     for _ in 0..200 {
-        if match std::fs::read_to_string(&status_path) {
+        #[cfg(target_os = "linux")]
+        let exited = match std::fs::read_to_string(&status_path) {
             Ok(status) => status.lines().any(|line| line.starts_with("State:\tZ")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => panic!("read held process status: {error}"),
-        } {
+        };
+        #[cfg(target_os = "macos")]
+        let exited = {
+            let pid = libc::pid_t::try_from(child).expect("valid child process ID");
+            (unsafe { libc::kill(pid, 0) }) != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        if exited {
             stopped = true;
             break;
         }

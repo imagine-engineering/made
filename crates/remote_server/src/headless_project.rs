@@ -90,7 +90,7 @@ pub struct HeadlessProject {
     pub _toolchain_store: Entity<ToolchainStore>,
     pub kernels: HashMap<String, Child>,
     doctor_restart: Option<(String, bool, remote::RemoteRequestActivity)>,
-    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
     coverage_transport: Option<CoverageTaskTransport>,
     #[cfg(all(target_os = "linux", feature = "rust-tools"))]
     pub(crate) linux_cargo_profile_transport: Option<crate::linux_cargo_profile::ProfileTransport>,
@@ -98,7 +98,7 @@ pub struct HeadlessProject {
     jvm_transport_subscription: Option<gpui::Subscription>,
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
 struct CoverageTaskTransport {
     connection: Entity<crate::NativeProjectTransport>,
     _subscription: gpui::Subscription,
@@ -126,13 +126,13 @@ impl HostCargoProfileCapture {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
 struct CoverageTaskSession {
     token: uuid::Uuid,
     last_operation: u64,
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
 impl CoverageTaskSession {
     fn new() -> Self {
         Self {
@@ -142,7 +142,7 @@ impl CoverageTaskSession {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
 impl CoverageTaskTransport {
     fn session(
         &mut self,
@@ -214,7 +214,7 @@ impl CoverageTaskTransport {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "rust-tools"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
 struct ActiveCoverageTask {
     session: uuid::Uuid,
     operation_id: u64,
@@ -232,7 +232,7 @@ pub struct HeadlessAppState {
 }
 
 impl HeadlessProject {
-    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
     pub(crate) fn observe_coverage_transport(
         &mut self,
         connection: &Entity<crate::NativeProjectTransport>,
@@ -262,7 +262,7 @@ impl HeadlessProject {
         });
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
     fn coverage_transport_for(
         &mut self,
         peer: proto::PeerId,
@@ -285,7 +285,7 @@ impl HeadlessProject {
     ) -> Result<proto::RustCoverageTaskResponse> {
         let peer = message.sender_id;
         let authorization = message.payload.authorization;
-        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
         let outcome = {
             use feature_flags::{FeatureFlagAppExt as _, RustCoverageExperimentalFeatureFlag};
             let mut cx = cx;
@@ -301,7 +301,7 @@ impl HeadlessProject {
                 ))
             })
         };
-        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools")))]
         let outcome = {
             drop((this, cx));
             Err(CoverageFailure::Unsupported)
@@ -321,13 +321,13 @@ impl HeadlessProject {
     ) -> Result<proto::RustCoverageTaskResponse> {
         let peer = message.sender_id;
         let operation_id = message.payload.operation_id;
-        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
         let authorization = message.payload.authorization.clone();
-        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools")))]
         let authorization = message.payload.authorization;
-        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
         let outcome = Self::run_rust_coverage_request(this, message, cx).await;
-        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools")))]
         let outcome = {
             drop((this, cx));
             Err(CoverageFailure::Unsupported)
@@ -340,7 +340,7 @@ impl HeadlessProject {
         ))
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
     async fn run_rust_coverage_request(
         this: Entity<Self>,
         message: TypedEnvelope<proto::RunRustCoverageTask>,
@@ -465,7 +465,7 @@ impl HeadlessProject {
         let peer = message.sender_id;
         let operation_id = message.payload.operation_id;
         let authorization = message.payload.authorization;
-        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
         let outcome = {
             let mut cx = cx;
             this.update(&mut cx, |host, cx| {
@@ -499,7 +499,7 @@ impl HeadlessProject {
                 Ok(CoverageOutcome::Cancelled(true))
             })
         };
-        #[cfg(not(all(target_os = "linux", feature = "rust-tools")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools")))]
         let outcome = {
             drop((this, cx));
             Err(CoverageFailure::Unsupported)
@@ -530,7 +530,7 @@ impl HeadlessProject {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
     pub fn run_selected_host_coverage_task(
         &self,
         selection: project::cargo_workspace_store::CargoCoverageSelection,
@@ -641,7 +641,7 @@ impl HeadlessProject {
         }))
     }
 
-    #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
     pub fn run_host_coverage_task(
         &self,
         run_id: String,
@@ -652,6 +652,8 @@ impl HeadlessProject {
         self.task_store.update(cx, |store, cx| {
             store.run_host_coverage_task(
                 self.rust_coverage_provider_store.clone(),
+                #[cfg(target_os = "macos")]
+                self.profile_results_store.clone(),
                 run_id,
                 launch,
                 group,
@@ -1124,7 +1126,7 @@ impl HeadlessProject {
             _toolchain_store: toolchain_store,
             kernels: Default::default(),
             doctor_restart: None,
-            #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
             coverage_transport: None,
             #[cfg(all(target_os = "linux", feature = "rust-tools"))]
             linux_cargo_profile_transport: None,

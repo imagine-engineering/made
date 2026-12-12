@@ -1045,7 +1045,7 @@ fn execute_run_with_ownership(
 
         log::info!("gpui app started, initializing server");
         let project_transport = cx.new(|_| NativeProjectTransport::default());
-        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
         let coverage_transport = project_transport.clone();
         #[cfg(feature = "rust-tools")]
         let profile_import_transport = project_transport.clone();
@@ -1139,10 +1139,11 @@ fn execute_run_with_ownership(
                 store.observe_transport(&profile_import_transport, false, cx);
             });
         });
-        #[cfg(all(target_os = "linux", feature = "rust-tools"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
         if !isolated_recipe_test {
             project.update(cx, |project, cx| {
                 project.observe_coverage_transport(&coverage_transport, cx);
+                #[cfg(target_os = "linux")]
                 project.observe_linux_cargo_profile_transport(&coverage_transport, cx);
             });
         }
