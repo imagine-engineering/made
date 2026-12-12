@@ -64,7 +64,7 @@ pub trait NativeImageImporter: Send + Sync {
     ) -> Result<ImportedNativeImage, ExecutionFailure>;
 }
 
-pub trait NativeImageOutputReader: Send + Sync {
+pub trait NativeOutputReader: Send + Sync {
     fn binding(&self) -> NativeImageImportBinding;
     fn maximum_input_bytes(&self) -> u64;
     fn read(
@@ -219,7 +219,7 @@ impl NativeImageImporter for NativeImageImportService {
     }
 }
 
-impl NativeImageOutputReader for NativeImageImportService {
+impl NativeOutputReader for NativeImageImportService {
     fn binding(&self) -> NativeImageImportBinding {
         self.binding.clone()
     }
@@ -270,7 +270,7 @@ impl NativeImageOutputReader for NativeImageImportService {
             {
                 return Err(ExecutionFailure::new(
                     "native_image_output_digest_mismatch",
-                    "The image no longer matches the saved output.",
+                    "The file no longer matches the saved output.",
                 )
                 .with_origin(ExecutionFailureOrigin::Filesystem)
                 .retryable(true));

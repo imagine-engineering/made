@@ -8002,6 +8002,47 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         reference: reference.clone(),
         byte_length,
     };
+    let scene_bytes = b"v 0 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+    let scene_id = identifier(0x182006);
+    let scene = assets
+        .lock()
+        .expect("asset service lock")
+        .upload(
+            UploadRequest {
+                namespace: AssetNamespace::Temporary,
+                filename: "surface.obj".into(),
+                subfolder: PathBuf::new(),
+                bytes: scene_bytes.to_vec(),
+                overwrite: false,
+                tags: Default::default(),
+            },
+            &authorize_native_output_committer(profile_id.0.to_string())
+                .expect("canonical scene write grant"),
+            &CancellationToken::default(),
+        )
+        .expect("temporary scene");
+    let scene_reference = scene
+        .record
+        .identity
+        .to_reference()
+        .expect("scene reference");
+    let scene_output = ExecutionOutput {
+        output_id: scene_id,
+        node_id: NodeId("6".into()),
+        name: "surface.obj".into(),
+        media_kind: OutputMediaKind::ThreeD,
+        media_type: "application/octet-stream".into(),
+        subfolder: None,
+        storage_type: Some("temp".into()),
+        metadata: BTreeMap::from([("sha256".into(), json!(scene.record.sha256))]),
+        view_reference: Some(scene_reference.clone()),
+        download_reference: Some(scene_reference.clone()),
+        availability: ExecutionOutputAvailability::Ready {
+            reference: scene_reference.clone(),
+            byte_length: scene_bytes.len() as u64,
+        },
+        ..output.clone()
+    };
     let record = record_with_events(
         profile_id,
         prompt_id,
@@ -8015,6 +8056,12 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
             (
                 Some(output.node_id.clone()),
                 AttemptEventKind::OutputAvailable { output },
+            ),
+            (
+                Some(scene_output.node_id.clone()),
+                AttemptEventKind::OutputAvailable {
+                    output: scene_output,
+                },
             ),
             (None, AttemptEventKind::Succeeded),
         ],
@@ -8228,7 +8275,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         .expect("create test export directory");
     let begin_download = |cx: &mut TestAppContext| {
         cx.update(|cx| {
-            crate::output_view::download_native_output_image(
+            crate::output_view::download_native_output(
                 model.clone(),
                 attempt_id,
                 output_id,
@@ -8236,7 +8283,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
                 &destination_directory,
                 cx,
             )
-            .expect("prompt for a native image download")
+            .expect("prompt for a native output download")
         })
     };
     let destination = destination_directory.join("saved.png");
@@ -8279,6 +8326,43 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         sentinel
     );
 
+    let download_scene = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            crate::output_view::download_native_output(
+                model.clone(),
+                attempt_id,
+                scene_id,
+                scene_reference.clone(),
+                &destination_directory,
+                cx,
+            )
+            .expect("temporary scene download")
+        })
+    };
+    let scene_destination = destination_directory.join("surface.obj");
+    let download = download_scene(cx);
+    cx.simulate_new_path_selection(|_| Some(scene_destination.clone()));
+    assert_eq!(
+        download.await.expect("download scene"),
+        Some(scene_destination.clone())
+    );
+    assert_eq!(
+        filesystem
+            .load_bytes(&scene_destination)
+            .await
+            .expect("exported scene"),
+        scene_bytes.as_slice()
+    );
+    let modified_destination = destination_directory.join("changed.obj");
+    let download = download_scene(cx);
+    fs::write(
+        directory.path().join("temporary/surface.obj"),
+        b"v 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n",
+    )
+    .expect("change scene at the same length");
+    cx.simulate_new_path_selection(|_| Some(modified_destination.clone()));
+    assert!(download.await.is_err());
+    assert!(filesystem.load_bytes(&modified_destination).await.is_err());
     let stale_download = begin_download(cx);
     model
         .update(cx, |model, cx| {
@@ -8477,7 +8561,7 @@ async fn task18_native_saved_image_retry_recovers_verified_read_and_rejects_obso
     let old_reader = window.update(|_, cx| {
         crate::native_asset_services(cx)
             .expect("old service")
-            .image_output_reader()
+            .output_reader()
             .expect("old reader")
     });
     let replacement_directory = tempfile::tempdir().expect("replacement retry profile");

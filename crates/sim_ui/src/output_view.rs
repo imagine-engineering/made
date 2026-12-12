@@ -1,7 +1,7 @@
 use crate::execution_surfaces::short_attempt_label;
 use crate::{
     ExecutionOutputReferenceAction, ExecutionUiModel, ExecutionUiModelError,
-    NativeImageImportBinding, NativeImageOutputReader, native_asset_services,
+    NativeImageImportBinding, NativeOutputReader, native_asset_services,
 };
 use anyhow::{Context as _, anyhow, ensure};
 use gpui::{
@@ -417,7 +417,7 @@ fn render_attempt_output(
                             selected,
                             reference_actions_available
                                 || preview_pixels_available
-                                    && native_image_reference_available(
+                                    && native_output_reference_available(
                                         attempt.profile_id,
                                         output,
                                         ExecutionOutputReferenceAction::View,
@@ -425,7 +425,7 @@ fn render_attempt_output(
                                     ),
                             reference_actions_available
                                 || preview_pixels_available
-                                    && native_image_reference_available(
+                                    && native_output_reference_available(
                                         attempt.profile_id,
                                         output,
                                         ExecutionOutputReferenceAction::Download,
@@ -450,7 +450,7 @@ pub(super) struct NativePreviewScope {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct NativeImageOutputKey {
+struct NativeOutputKey {
     output_id: Uuid,
     reference: String,
     byte_length: u64,
@@ -459,17 +459,17 @@ struct NativeImageOutputKey {
     binding: NativeImageImportBinding,
 }
 
-impl NativeImageOutputKey {
+impl NativeOutputKey {
     fn read(
         &self,
-        reader: &dyn NativeImageOutputReader,
+        reader: &dyn NativeOutputReader,
         cancellation: &CancellationToken,
     ) -> Result<Vec<u8>, SharedString> {
         cancellation
             .check()
             .map_err(|error| SharedString::from(error.to_string()))?;
         if reader.binding() != self.binding || self.byte_length > reader.maximum_input_bytes() {
-            return Err("Image output service binding or byte limit changed".into());
+            return Err("Output service binding or byte limit changed".into());
         }
         let bytes = reader
             .read(&self.reference, self.sha256.as_deref(), cancellation)
@@ -477,7 +477,7 @@ impl NativeImageOutputKey {
                 SharedString::from(format!("{}: {}", failure.code, failure.message))
             })?;
         if u64::try_from(bytes.len()).ok() != Some(self.byte_length) {
-            return Err("Image output byte length does not match its durable metadata".into());
+            return Err("Output byte length does not match its durable metadata".into());
         }
         Ok(bytes)
     }
@@ -487,8 +487,8 @@ impl NativeImageOutputKey {
 enum NativeImageSource {
     Preview(Arc<ExecutionPreview>),
     Output {
-        key: NativeImageOutputKey,
-        reader: Arc<dyn NativeImageOutputReader>,
+        key: NativeOutputKey,
+        reader: Arc<dyn NativeOutputReader>,
         channel: Option<PngDisplayChannel>,
     },
 }
@@ -521,7 +521,7 @@ impl NativeImageSource {
         match self {
             Self::Preview(_) => true,
             Self::Output { key, .. } => native_asset_services(cx)
-                .and_then(|services| services.image_output_reader())
+                .and_then(|services| services.output_reader())
                 .is_some_and(|reader| {
                     reader.binding() == key.binding
                         && key.binding.profile_id() == scope.profile_id.0.to_string()
@@ -553,13 +553,23 @@ impl NativeImageSource {
     }
 }
 
-fn native_image_reference_available(
+fn native_output_reference_available(
     profile_id: sim_types::ProfileId,
     output: &ExecutionOutput,
     action: ExecutionOutputReferenceAction,
     cx: &App,
 ) -> bool {
-    if output.media_kind != OutputMediaKind::Image || output.media_type != "image/png" {
+    let png = output.media_kind == OutputMediaKind::Image && output.media_type == "image/png";
+    if !png
+        && (action == ExecutionOutputReferenceAction::View
+            || !output
+                .metadata
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+    {
         return false;
     }
     let ExecutionOutputAvailability::Ready {
@@ -569,16 +579,17 @@ fn native_image_reference_available(
     else {
         return false;
     };
-    declared_image_reference(output, action) == Some(reference.as_str())
+    (reference.starts_with("zed-asset://output/") || reference.starts_with("zed-asset://temp/"))
+        && declared_output_reference(output, action) == Some(reference.as_str())
         && native_asset_services(cx)
-            .and_then(|services| services.image_output_reader())
+            .and_then(|services| services.output_reader())
             .is_some_and(|reader| {
                 *byte_length <= reader.maximum_input_bytes()
                     && reader.binding().profile_id() == profile_id.0.to_string()
             })
 }
 
-fn declared_image_reference(
+fn declared_output_reference(
     output: &ExecutionOutput,
     action: ExecutionOutputReferenceAction,
 ) -> Option<&str> {
@@ -695,13 +706,13 @@ impl NativeOutputTarget {
             .into_iter()
             .find(|output| output.output_id == self.output_id)
             .ok_or(ExecutionUiModelError::OutputNotFound(self.output_id))?;
-        if declared_image_reference(&output, action) != Some(self.reference.as_str()) {
+        if declared_output_reference(&output, action) != Some(self.reference.as_str()) {
             return Err(ExecutionUiModelError::OutputReference {
                 code: "native_image_output_reference_changed".to_owned(),
                 message: "The current output has a different reference for this action".to_owned(),
             });
         }
-        if !native_image_reference_available(self.profile_id, &output, action, cx) {
+        if !native_output_reference_available(self.profile_id, &output, action, cx) {
             return Err(ExecutionUiModelError::OutputReferenceHandlerUnavailable);
         }
         Ok((
@@ -724,7 +735,7 @@ impl Drop for NativeDownloadCancellation {
     }
 }
 
-pub(super) fn download_native_output_image(
+pub(super) fn download_native_output(
     model: Entity<ExecutionUiModel>,
     attempt_id: AttemptId,
     output_id: Uuid,
@@ -743,7 +754,7 @@ pub(super) fn download_native_output_image(
         return Err(ExecutionUiModelError::OutputReferenceHandlerUnavailable.into());
     };
     let reader = native_asset_services(cx)
-        .and_then(|services| services.image_output_reader())
+        .and_then(|services| services.output_reader())
         .ok_or(ExecutionUiModelError::OutputReferenceHandlerUnavailable)?;
     let sha256 = output
         .metadata
@@ -752,10 +763,10 @@ pub(super) fn download_native_output_image(
             value
                 .as_str()
                 .map(str::to_owned)
-                .context("The saved image digest is invalid.")
+                .context("The saved output digest is invalid.")
         })
         .transpose()?;
-    let key = NativeImageOutputKey {
+    let key = NativeOutputKey {
         output_id,
         reference: reference.clone(),
         byte_length: *byte_length,
@@ -788,7 +799,7 @@ pub(super) fn download_native_output_image(
                 "The selected output changed during download."
             );
             let binding = native_asset_services(cx)
-                .and_then(|services| services.image_output_reader())
+                .and_then(|services| services.output_reader())
                 .map(|reader| reader.binding());
             ensure!(
                 binding.as_ref() == Some(&key.binding),
@@ -809,7 +820,7 @@ pub(super) fn download_native_output_image(
         filesystem
             .create_new_file_atomically(path.clone(), bytes.into())
             .await
-            .with_context(|| format!("Could not save the image at {}", path.display()))?;
+            .with_context(|| format!("Could not save the output at {}", path.display()))?;
         Ok(Some(path))
     }))
 }
@@ -1086,8 +1097,7 @@ fn selected_native_image_state(
         },
         None => None,
     };
-    let Some(reader) =
-        native_asset_services(cx).and_then(|services| services.image_output_reader())
+    let Some(reader) = native_asset_services(cx).and_then(|services| services.output_reader())
     else {
         return Err(native_preview_status(
             "Native image output service is not available",
@@ -1100,7 +1110,7 @@ fn selected_native_image_state(
         ));
     }
     let source = Arc::new(NativeImageSource::Output {
-        key: NativeImageOutputKey {
+        key: NativeOutputKey {
             output_id: output.output_id,
             reference: reference.clone(),
             byte_length: *byte_length,

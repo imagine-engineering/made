@@ -1886,12 +1886,7 @@ impl ExecutionPanel {
         }
     }
 
-    fn download_native_image(
-        &mut self,
-        output_id: Uuid,
-        reference: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn download_output(&mut self, output_id: Uuid, reference: String, cx: &mut Context<Self>) {
         if self.output_download_task.is_some() {
             return;
         }
@@ -1910,7 +1905,7 @@ impl ExecutionPanel {
             .selected_attempt_id(cx)
             .ok_or_else(|| anyhow!(crate::ExecutionUiModelError::NoSelectedAttempt))
             .and_then(|attempt_id| {
-                crate::output_view::download_native_output_image(
+                crate::output_view::download_native_output(
                     self.model.clone(),
                     attempt_id,
                     output_id,
@@ -1926,18 +1921,20 @@ impl ExecutionPanel {
                     if let Err(error) = this.update(cx, |this, cx| {
                         drop(this.output_download_task.take());
                         this.status_message = Some(match result {
-                            Ok(Some(path)) => format!("Saved image to {}", path.display()),
-                            Ok(None) => "Image download cancelled".to_owned(),
-                            Err(error) => format!("Image download failed: {error:#}"),
+                            Ok(Some(path)) => format!("Saved output to {}", path.display()),
+                            Ok(None) => "Output download cancelled".to_owned(),
+                            Err(error) => format!("Output download failed: {error:#}"),
                         });
                         cx.notify();
                     }) {
-                        log::debug!("Execution panel closed during native image download: {error}");
+                        log::debug!(
+                            "Execution panel closed during native output download: {error}"
+                        );
                     }
                 }));
             }
             Err(error) => {
-                self.status_message = Some(format!("Image download failed: {error:#}"));
+                self.status_message = Some(format!("Output download failed: {error:#}"));
                 cx.notify();
             }
         }
@@ -2046,7 +2043,7 @@ impl ExecutionPanel {
                     );
                     self.handle_result(result, cx);
                 } else {
-                    self.download_native_image(output_id, reference, cx);
+                    self.download_output(output_id, reference, cx);
                 }
             }
             OutputViewAction::RecoverOutput(output_id) => {

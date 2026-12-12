@@ -98,7 +98,7 @@ impl NativeAssetServices {
         Some(self.image_importer.clone())
     }
 
-    pub fn image_output_reader(&self) -> Option<std::sync::Arc<dyn NativeImageOutputReader>> {
+    pub fn output_reader(&self) -> Option<std::sync::Arc<dyn NativeOutputReader>> {
         Some(self.image_importer.clone())
     }
 }
