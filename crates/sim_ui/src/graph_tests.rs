@@ -2074,6 +2074,50 @@ async fn val_gpui_004(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn multiline_widgets_stay_inside_the_node_and_round_trip(cx: &mut TestAppContext) {
+    let mut model = fixture_model().expect("create graph fixture");
+    let mut node = fixture_node("shader", GraphPoint { x: 120.0, y: 420.0 }, None, None);
+    let source = format!(
+        "#version 300 es\r\n{}void main() {{}}",
+        "uniform float sample;\n".repeat(20)
+    );
+    node.widgets
+        .push(GraphWidget::preserved("fragment_shader", json!(source)));
+    node.widgets.push(fixture_widget());
+    model
+        .apply(GraphCommand::AddNode {
+            node,
+            source: sim_runtime::NodeCreationSource::Library,
+        })
+        .expect("add shader");
+    let (item, cx) =
+        cx.add_window_view(|_, cx| GraphWorkspaceItem::new(model, WeakEntity::new_invalid(), cx));
+    let node = cx.debug_bounds("SIM-NODE-shader").expect("node bounds");
+    let shader = cx
+        .debug_bounds("SIM-WIDGET-shader-fragment_shader")
+        .expect("shader bounds");
+    let steps = cx
+        .debug_bounds("SIM-WIDGET-shader-steps")
+        .expect("steps bounds");
+    assert_eq!(shader.size.height, steps.size.height);
+    assert!(shader.bottom() <= steps.top());
+    assert!(steps.bottom() <= node.bottom());
+    assert!(shader.right() <= node.right());
+    item.update(cx, |item, _| {
+        let document = item.model.document().expect("graph document");
+        let bytes = document.to_workflow_bytes().expect("save shader");
+        let restored = GraphDocument::from_workflow_bytes(&bytes).expect("reopen shader");
+        let widget = restored
+            .root
+            .nodes
+            .get(&GraphIdentifier::from("shader"))
+            .and_then(|node| node.widgets.first())
+            .expect("saved shader");
+        assert_eq!(widget.value, json!(source));
+    });
+}
+
+#[gpui::test]
 fn linked_inputs_hide_only_the_overridden_widget_until_disconnected(cx: &mut TestAppContext) {
     let mut model = fixture_model().expect("create graph fixture");
     let mut node = fixture_node(

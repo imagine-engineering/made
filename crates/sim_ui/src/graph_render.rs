@@ -2803,6 +2803,10 @@ fn render_widget(
     cx: &mut Context<GraphWorkspaceItem>,
 ) -> AnyElement {
     let display_value = widget_display_value(&widget.value);
+    let preview = match display_value.split_once(['\r', '\n']) {
+        Some((first_line, _)) => format!("{}: {first_line}…", widget.identifier),
+        None => format!("{}: {display_value}", widget.identifier),
+    };
     let validation = match &widget.validation {
         WidgetValidation::Valid => String::new(),
         WidgetValidation::Invalid(reason) => format!(", invalid: {reason}"),
@@ -2861,7 +2865,7 @@ fn render_widget(
                 ", unsupported native widget preserved as a read-only placeholder"
             }
         ))
-        .aria_value(display_value.clone())
+        .aria_value(display_value)
         .when_some(boolean_widget_state(&widget), |element, toggled| {
             element.aria_toggled(toggled)
         })
@@ -2883,7 +2887,8 @@ fn render_widget(
         .px(px(8.0 * scale))
         .py(px(2.0 * scale))
         .text_size(px((12.0 * scale).max(4.0)))
-        .child(format!("{}: {display_value}", widget.identifier))
+        .truncate()
+        .child(preview)
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
             let Some(value) = widget_value_for_key(&key_widget, event) else {
                 return;
