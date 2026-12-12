@@ -13883,3 +13883,182 @@ fn task584_load_3d_matches_captured_views_and_namespaces() -> Result<(), Box<dyn
     assert!(failed.output_proposals.is_empty());
     Ok(())
 }
+
+#[test]
+fn task584_3d_previews_preserve_files_and_viewer_overrides() -> Result<(), Box<dyn Error>> {
+    use sim_media::{NativeFile3DFormat, NativeFile3DPayload, NativeFile3DRole};
+    use sim_runtime::AssetNamespace;
+    let reference: Value = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/3d-previews.json"
+    ))?;
+    let scenes: Value = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/load-3d.json"
+    ))?;
+    let view = &scenes[0]["inputs"]["viewport_state"];
+    let alternate = &scenes[2]["inputs"]["viewport_state"];
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let backend = Arc::new(backend);
+    let mut proposals = BTreeSet::new();
+    for case in reference["cases"]
+        .as_array()
+        .ok_or("missing preview cases")?
+    {
+        let (role, format, bytes) = match case["extension"].as_str() {
+            Some("obj") => (
+                NativeFile3DRole::Obj,
+                NativeFile3DFormat::Obj,
+                b"v 0 0 0\n".to_vec(),
+            ),
+            Some("splat") => (
+                NativeFile3DRole::Splat,
+                NativeFile3DFormat::Splat,
+                vec![0; 32],
+            ),
+            Some("ply") => (
+                NativeFile3DRole::Ply,
+                NativeFile3DFormat::Ply,
+                b"ply\nformat ascii 1.0\nend_header\n".to_vec(),
+            ),
+            _ => return Err("unexpected preview format".into()),
+        };
+        let file = Arc::new(NativeFile3DPayload::checked(role, format, bytes)?);
+        let fixture = Arc::new(ThreeDInputFixture(NativeStoredPayload::File3D(
+            file.clone(),
+        )));
+        let register = |registry: &mut sim_runtime::NativeNodeRegistry| fixture.register(registry);
+        let mut registry = generated_native_node_registry_projection(None)?;
+        register(&mut registry)?;
+        let legacy = case["name"] == "Preview3D";
+        let linked = case["override"] == true;
+        let mut prompt = json!({"1":{"class_type":"ThreeDInputFixture","inputs":{}}});
+        if linked {
+            prompt["2"] = json!({"class_type":"Load3DAdvanced","inputs":{"model_file":"none","viewport_state":view,"width":384,"height":256}});
+        }
+        let inputs = match (legacy, linked) {
+            (true, true) => {
+                prompt["3"] = json!({"class_type":"EmptyImage","inputs":{"width":1,"height":1,"batch_size":1,"color":0xff7f00}});
+                prompt["4"] = json!({"class_type":"EmptyImage","inputs":{"width":1,"height":1,"batch_size":1,"color":255}});
+                prompt["5"] =
+                    json!({"class_type":"ImageBatch","inputs":{"image1":["3",0],"image2":["4",0]}});
+                json!({"model_file":"3d/nested/surface.OBJ","camera_info":["2",2],"bg_image":["5",0]})
+            }
+            (true, false) => json!({"model_file":["1",0]}),
+            (false, _) => {
+                let mut inputs = json!({"model_3d":["1",0],"viewport_state":if linked{alternate}else{view},"width":384,"height":256});
+                if linked {
+                    inputs["camera_info"] = json!(["2", 2]);
+                    inputs["model_3d_info"] = json!(["2", 1]);
+                }
+                for index in 1..=4 {
+                    prompt[format!("port{index}")] =
+                        json!({"class_type":"PreviewAny","inputs":{"source":["preview",index]}});
+                }
+                inputs
+            }
+        };
+        prompt["preview"] = json!({"class_type":case["name"],"inputs":inputs});
+        let plan = sim_runtime::PromptCompiler::new(&registry)
+            .compile(serde_json::from_value(json!({"prompt":prompt}))?)?;
+        let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        persisted.validate_integrity()?;
+        let executor = || {
+            NativeImageExecutor::new_with_generated_registry_and_registration(
+                PROFILE_ID,
+                BTreeMap::new(),
+                true,
+                backend.clone(),
+                register,
+            )
+        };
+        let worker = executor()?;
+        for worker in [&worker, &worker, &executor()?] {
+            let result = worker.execute_blocking(
+                &persisted,
+                AttemptId(Uuid::new_v4()),
+                CancellationToken::default(),
+                0,
+                authority.authorize_workspace(limit)?,
+            )?;
+            assert_eq!(
+                result.report.state,
+                AttemptState::Succeeded,
+                "{} {:?}",
+                case["name"],
+                result.report.error
+            );
+            let [proposal] = result.output_proposals.as_slice() else {
+                return Err("expected one file".into());
+            };
+            let node = NodeId::from("preview");
+            assert_eq!(proposal.node_id(), &node);
+            let output = proposal.output();
+            assert!(proposals.insert(output.proposal_id()));
+            let name = format!(
+                "{}_fixture.{}",
+                output.filename_prefix(),
+                output.extension()
+            );
+            let folder = match output.namespace() {
+                AssetNamespace::Temporary => "temp",
+                AssetNamespace::Output => "output",
+                _ => return Err("invalid preview destination".into()),
+            };
+            let path = format!("{folder}/{name}");
+            assert_eq!(case["files"], json!([path]));
+            let mut ui = result
+                .report
+                .ui_outputs
+                .get(&node)
+                .ok_or("missing scene UI")?
+                .clone();
+            let background = legacy && linked;
+            let slot = if background { 2 } else { 0 };
+            assert_eq!(
+                ui["result"][slot],
+                json!({"scene_output_id":output.proposal_id()})
+            );
+            if background {
+                let png = sim_media::decode_png(output.content(), PngLimits::default())?;
+                assert_eq!((png.width, png.height), (1, 1));
+                let rgb = png
+                    .pixels_bhwc
+                    .iter()
+                    .map(|value| (value * 255.).round() as u8)
+                    .collect::<Vec<_>>();
+                assert_eq!(json!(rgb), reference["backgrounds"][&path]);
+                ui["result"][slot] = json!(path);
+            } else {
+                assert_eq!(output.content(), file.bytes());
+                ui["result"][slot] = json!(name);
+            }
+            assert_eq!(ui, case["ui"]);
+            if !legacy {
+                assert_eq!(
+                    result
+                        .report
+                        .outputs
+                        .get(&node)
+                        .and_then(|values| values.first()),
+                    result
+                        .report
+                        .outputs
+                        .get(&NodeId::from("1"))
+                        .and_then(|values| values.first())
+                );
+                for index in 1..=4 {
+                    let text = result
+                        .report
+                        .ui_outputs
+                        .get(&NodeId(format!("port{index}")))
+                        .and_then(|ui| ui.pointer("/text/0"))
+                        .and_then(Value::as_str)
+                        .ok_or("missing preview port")?;
+                    assert_eq!(serde_json::from_str::<Value>(text)?, case["outputs"][index]);
+                }
+            }
+        }
+    }
+    assert_eq!(proposals.len(), 24);
+    Ok(())
+}

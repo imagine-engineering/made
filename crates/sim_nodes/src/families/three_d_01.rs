@@ -19,6 +19,10 @@ pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "CreateCameraInfo",
     "Load3D",
     "Load3DAdvanced",
+    "Preview3D",
+    "Preview3DAdvanced",
+    "PreviewGaussianSplat",
+    "PreviewPointCloud",
     "SaveGLB",
     "VoxelToMesh",
     "VoxelToMeshBasic",
@@ -39,7 +43,7 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
                 "look at camera",
             ],
         )?,
-        NativeNodeBinding::mapped_pure(
+        model_reader(NativeNodeBinding::mapped_pure(
             Load3D,
             "Load 3D & Animation",
             "3d",
@@ -54,8 +58,8 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
                 "model_3d_info",
             ],
             &[],
-        )?,
-        NativeNodeBinding::mapped_pure(
+        )?)?,
+        model_reader(NativeNodeBinding::mapped_pure(
             Load3DAdvanced,
             "Load 3D (Advanced)",
             "3d",
@@ -74,11 +78,25 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
                 "load fbx",
                 "load stl",
             ],
-        )?,
+        )?)?,
+        ScenePreview::Legacy.binding()?,
+        ScenePreview::Mesh.binding()?,
+        ScenePreview::Splat.binding()?,
+        ScenePreview::PointCloud.binding()?,
         save_glb_binding()?,
         voxel_binding(false)?,
         voxel_binding(true)?,
     ])
+}
+
+fn model_reader(
+    mut binding: NativeNodeBinding,
+) -> Result<NativeNodeBinding, NativeNodeContractError> {
+    let NativeNodeBinding::Executable { descriptor, .. } = &mut binding else {
+        return Err(NativeNodeContractError::InvalidFeatureId);
+    };
+    descriptor.effect = NativeEffectClass::ReadsArtifact;
+    Ok(binding)
 }
 
 struct CreateCameraInfo;
@@ -318,21 +336,13 @@ impl NativeNode for SaveGlb {
                                  content: Arc<[u8]>|
                  -> Result<(), NativeNodeFailure> {
                     check_cancellation(&context, self.class_type())?;
-                    let media_type = match extension {
-                        "glb" => "model/gltf-binary",
-                        "gltf" => "model/gltf+json",
-                        _ => "application/octet-stream",
-                    };
                     let index = u32::try_from(index)
                         .map_err(|_| invalid_inputs("Too many mesh batches"))?;
-                    let request = NativeOutputEffectRequest::checked_media(
+                    let request = model_request(
                         NativeOutputNamespace::Output,
                         prefix,
                         extension,
-                        media_type,
-                        NativeOutputMediaKind::ThreeD,
                         index,
-                        NativeOutputShape::File,
                         content,
                         service.maximum_output_bytes(),
                     )
@@ -962,6 +972,320 @@ impl NativeNode for Load3D {
                 ui: None,
                 effects: Vec::new(),
             })
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScenePreview {
+    Legacy,
+    Mesh,
+    Splat,
+    PointCloud,
+}
+
+impl ScenePreview {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Legacy => "preview3d",
+            Self::Mesh => "preview3d_advanced",
+            Self::Splat => "preview_splat",
+            Self::PointCloud => "preview_pointcloud",
+        }
+    }
+
+    fn binding(self) -> Result<NativeNodeBinding, NativeNodeContractError> {
+        let (name, aliases): (&str, &[&str]) = match self {
+            Self::Legacy => ("Preview 3D & Animation", &["view mesh", "3d viewer"]),
+            Self::Mesh => (
+                "Preview 3D (Advanced)",
+                &[
+                    "preview 3d",
+                    "3d viewer",
+                    "view mesh",
+                    "frame 3d",
+                    "3d camera output",
+                ],
+            ),
+            Self::Splat => (
+                "Preview Splat",
+                &[
+                    "view splat",
+                    "view gaussian",
+                    "view gaussian splat",
+                    "preview gaussian",
+                    "preview gaussian splat",
+                    "view 3dgs",
+                    "preview 3dgs",
+                    "preview ply",
+                    "preview spz",
+                    "preview splat",
+                    "preview ksplat",
+                ],
+            ),
+            Self::PointCloud => (
+                "Preview Point Cloud",
+                &[
+                    "view point cloud",
+                    "view pointcloud",
+                    "preview point cloud",
+                    "preview pointcloud",
+                    "preview ply",
+                ],
+            ),
+        };
+        let outputs: &[&str] = if self == Self::Legacy {
+            &[]
+        } else {
+            &[
+                "model_3d",
+                "model_3d_info",
+                "camera_info",
+                "width",
+                "height",
+            ]
+        };
+        let mut binding = NativeNodeBinding::mapped_pure(self, name, "3d", outputs, aliases)?;
+        let NativeNodeBinding::Executable { descriptor, .. } = &mut binding else {
+            return Err(NativeNodeContractError::InvalidFeatureId);
+        };
+        descriptor.output_node = true;
+        descriptor.effect = NativeEffectClass::WritesArtifact;
+        descriptor.cache = NativeCachePolicy::Never;
+        Ok(binding)
+    }
+}
+
+fn preview_handle(
+    context: &NativeNodeContext,
+    value: &NativeValue,
+) -> Result<crate::NativeResolvedPayload, NativeNodeFailure> {
+    let NativeValue::Handle { value } = value else {
+        return Err(invalid_inputs("Expected a 3D preview handle"));
+    };
+    context
+        .handle_store()
+        .resolve(value, value.handle_type(), &context.cancellation)
+        .map_err(|error| scene_failure(context, error))
+}
+
+fn preview_effect_error(error: NativeEffectServiceError) -> NativeNodeFailure {
+    NativeNodeFailure {
+        code: "scene_preview_output".into(),
+        message: error.to_string(),
+        retryable: false,
+        kind: if error == NativeEffectServiceError::Cancelled {
+            NativeNodeFailureKind::Interrupted
+        } else {
+            NativeNodeFailureKind::Failure
+        },
+    }
+}
+
+fn model_request(
+    namespace: NativeOutputNamespace,
+    prefix: &str,
+    extension: &str,
+    index: u32,
+    content: Arc<[u8]>,
+    maximum: u64,
+) -> Result<NativeOutputEffectRequest, NativeEffectServiceError> {
+    let media_type = match extension {
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        _ => "application/octet-stream",
+    };
+    NativeOutputEffectRequest::checked_media(
+        namespace,
+        prefix,
+        extension,
+        media_type,
+        NativeOutputMediaKind::ThreeD,
+        index,
+        NativeOutputShape::File,
+        content,
+        maximum,
+    )
+}
+
+impl NativeNode for ScenePreview {
+    fn class_type(&self) -> &str {
+        match self {
+            Self::Legacy => "Preview3D",
+            Self::Mesh => "Preview3DAdvanced",
+            Self::Splat => "PreviewGaussianSplat",
+            Self::PointCloud => "PreviewPointCloud",
+        }
+    }
+    fn implementation_version(&self) -> &str {
+        "source-b4d29c32-v1"
+    }
+    fn execute<'a>(
+        &'a self,
+        context: NativeNodeContext,
+        inputs: BTreeMap<String, NativeValue>,
+    ) -> BoxFuture<'a, Result<NativeNodeOutcome, NativeNodeFailure>> {
+        Box::pin(async move {
+            check_cancellation(&context, self.class_type())?;
+            let legacy = *self == Self::Legacy;
+            let optional = |name: &str| {
+                inputs.get(name).filter(|value| {
+                    !matches!(
+                        value,
+                        NativeValue::Primitive {
+                            value: NativePrimitive::Null
+                        }
+                    )
+                })
+            };
+            let scene = if legacy {
+                Value::Null
+            } else {
+                viewport(&context, inputs.get("viewport_state"))?
+            };
+            let model = inputs
+                .get(if legacy { "model_file" } else { "model_3d" })
+                .ok_or_else(|| invalid_inputs("Missing 3D preview model"))?;
+            let camera = optional("camera_info");
+            let camera_info = if let Some(value) = camera {
+                let resolved = preview_handle(&context, value)?;
+                let NativeStoredPayload::Camera(camera) = resolved.as_ref() else {
+                    return Err(invalid_inputs("Expected a preview camera"));
+                };
+                camera
+                    .viewer_info()
+                    .ok_or_else(|| invalid_inputs("Expected a viewer projection"))?
+            } else {
+                scene.get("camera_info").cloned().unwrap_or(Value::Null)
+            };
+            let models = optional("model_3d_info");
+            let model_info = if let Some(value) = models {
+                let resolved = preview_handle(&context, value)?;
+                let NativeStoredPayload::Scene(info) = resolved.as_ref() else {
+                    return Err(invalid_inputs("Expected 3D model transforms"));
+                };
+                if info.source_type_id() != "LOAD3D_MODEL_INFO" {
+                    return Err(invalid_inputs("Expected model transforms"));
+                }
+                info.value()
+                    .map_err(|error| scene_failure(&context, error))?
+            } else {
+                scene
+                    .get("model_3d_info")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]))
+            };
+            let service = context.prepared_effects().map_err(preview_effect_error)?;
+            let mut effects = Vec::new();
+            let result = (|| {
+                let file = match model {
+                    NativeValue::Primitive {
+                        value: NativePrimitive::String(path),
+                    } if legacy => {
+                        if !path.is_empty()
+                            && !crate::execution::is_safe_output_filename_prefix(path)
+                        {
+                            return Err(invalid_inputs("Invalid 3D preview locator"));
+                        }
+                        json!(path)
+                    }
+                    _ => {
+                        let resolved = preview_handle(&context, model)?;
+                        let NativeStoredPayload::File3D(file) = resolved.as_ref() else {
+                            return Err(invalid_inputs("Expected 3D file storage"));
+                        };
+                        let maximum = service.maximum_output_bytes();
+                        if file.bytes().len() as u64 > maximum {
+                            return Err(invalid_inputs("3D preview exceeds the output limit"));
+                        }
+                        let namespace = if legacy {
+                            NativeOutputNamespace::Output
+                        } else {
+                            NativeOutputNamespace::Temporary
+                        };
+                        let request = model_request(
+                            namespace,
+                            self.prefix(),
+                            file.format().extension(),
+                            0,
+                            Arc::from(file.bytes()),
+                            maximum,
+                        )
+                        .map_err(preview_effect_error)?;
+                        let effect = service
+                            .prepare_output(request, &context.cancellation)
+                            .map_err(preview_effect_error)?;
+                        let locator = json!({"scene_output_id":effect.transaction_id()});
+                        effects.push(effect);
+                        locator
+                    }
+                };
+                let mut outputs = Vec::new();
+                let last = if legacy {
+                    if let Some(background) = optional("bg_image") {
+                        let resolved = preview_handle(&context, background)?;
+                        let NativeStoredPayload::Tensor(tensor) = resolved.as_ref() else {
+                            return Err(invalid_inputs("Expected background image"));
+                        };
+                        let image = tensor
+                            .image()
+                            .ok_or_else(|| invalid_inputs("Expected background image storage"))?;
+                        let preview = context
+                            .prepare_image_preview_frames(image, "bg", 1)
+                            .map_err(|error| scene_failure(&context, error))?;
+                        let (prepared, _) = preview.into_parts();
+                        let background = prepared
+                            .first()
+                            .ok_or_else(|| invalid_inputs("Missing background frame"))?
+                            .transaction_id();
+                        effects.extend(prepared);
+                        json!({"scene_output_id":background})
+                    } else {
+                        Value::Null
+                    }
+                } else {
+                    let dimensions = scene_dimensions(&inputs)?;
+                    let mut payloads = Vec::new();
+                    if models.is_none() {
+                        payloads.push(Some(scene_models(&scene)?));
+                    }
+                    if camera.is_none() {
+                        payloads.push(scene_camera(&scene)?);
+                    }
+                    let mut published = publish_scene(&context, payloads)?.into_iter();
+                    let mut next = |original: Option<&NativeValue>| {
+                        original
+                            .cloned()
+                            .or_else(|| published.next())
+                            .ok_or_else(|| invalid_inputs("Missing preview output"))
+                    };
+                    outputs.extend([model.clone(), next(models)?, next(camera)?]);
+                    outputs.extend(dimensions);
+                    model_info
+                };
+                check_cancellation(&context, self.class_type())?;
+                let outcome = NativeNodeOutcome::Values {
+                    outputs,
+                    ui: Some(json!({"result":[file,camera_info,last]})),
+                    effects: effects.clone(),
+                };
+                outcome
+                    .validate()
+                    .map_err(|error| scene_failure(&context, error))?;
+                Ok(outcome)
+            })();
+            if result.is_err() {
+                let mut failure = None;
+                for effect in effects.iter().rev() {
+                    if let Err(error) = service.rollback_prepared(effect) {
+                        failure = Some(error);
+                    }
+                }
+                if let Some(error) = failure {
+                    return Err(preview_effect_error(error));
+                }
+            }
+            result
         })
     }
 }

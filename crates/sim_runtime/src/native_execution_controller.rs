@@ -18622,7 +18622,7 @@ impl NativeControllerState {
                 ) {
                     return Ok(());
                 }
-                let ui_outputs = match result.decode_ui_outputs() {
+                let mut ui_outputs = match result.decode_ui_outputs() {
                     Ok(ui_outputs) => ui_outputs,
                     Err(error) => {
                         self.abort_provider_sessions();
@@ -18908,6 +18908,11 @@ impl NativeControllerState {
                                                     error.to_string(),
                                                 )
                                             })?;
+                                            bind_scene_output_names(
+                                                &mut ui_outputs,
+                                                &proposals,
+                                                prepared,
+                                            )?;
                                             event_inputs.push(ExecutionActuatorEventInput {
                                                 node_id: None,
                                                 kind: terminal_kind.clone(),
@@ -19380,6 +19385,61 @@ fn native_worker_completion_matches_active(
         && attempt_id == active.attempt_id
 }
 
+fn bind_scene_output_names(
+    ui_outputs: &mut BTreeMap<NodeId, Value>,
+    proposals: &[NativeImageOutputProposal],
+    prepared: &[PreparedOutput],
+) -> Result<(), OutputCommitError> {
+    let invalid =
+        || OutputCommitError::PrecommitValidation("Invalid scene preview output reference".into());
+    let files = proposals
+        .iter()
+        .zip(prepared)
+        .map(|(proposal, file)| (proposal.proposal_id(), (proposal, file)))
+        .collect::<BTreeMap<_, _>>();
+    for (node, ui) in ui_outputs {
+        let results = match ui {
+            Value::Array(items) => items.as_mut_slice(),
+            single => std::slice::from_mut(single),
+        };
+        for result in results {
+            let Some(Value::Array(fields)) = result.get_mut("result") else {
+                continue;
+            };
+            for (slot, field) in fields.iter_mut().enumerate() {
+                let Some(reference) = field.get("scene_output_id") else {
+                    continue;
+                };
+                let id = reference
+                    .as_str()
+                    .and_then(|text| Uuid::parse_str(text).ok())
+                    .ok_or_else(invalid)?;
+                let (proposal, file) = files.get(&id).ok_or_else(invalid)?;
+                if proposal.node_id() != node
+                    || proposal.output.namespace() != file.identity.namespace
+                {
+                    return Err(invalid());
+                }
+                // The committer owns collision resolution. Only now is the final filename known.
+                let name = file.identity.relative_path.to_str().ok_or_else(invalid)?;
+                let locator = match (slot, proposal.media_kind(), file.identity.namespace) {
+                    (
+                        0,
+                        NativeOutputMediaKind::ThreeD,
+                        AssetNamespace::Output | AssetNamespace::Temporary,
+                    ) => name.to_owned(),
+                    (2, NativeOutputMediaKind::Image, AssetNamespace::Temporary) => {
+                        format!("temp/{name}")
+                    }
+                    _ => return Err(invalid()),
+                };
+                *field = Value::String(locator);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn committed_event_inputs(
     proposals: &[NativeImageOutputProposal],
     prepared: &[PreparedOutput],
@@ -19398,7 +19458,9 @@ fn committed_event_inputs(
             .identity
             .to_reference()
             .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
-        if proposal.output.namespace() == AssetNamespace::Temporary {
+        if proposal.output.namespace() == AssetNamespace::Temporary
+            && proposal.media_kind() != NativeOutputMediaKind::ThreeD
+        {
             let frame_index = u64::from(proposal.output.batch_index());
             // A node can publish multiple temporary images for the same frame.
             let next_output_index = preview_output_counts
@@ -21661,6 +21723,84 @@ mod tests {
         assert_eq!(output.media_kind, OutputMediaKind::Video);
         assert_eq!(output.media_type, "video/webm");
         assert_eq!(output.name, "preview_00001_.webm");
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_scene_outputs_bind_only_matching_committed_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let node = NodeId::from("preview");
+        let model = Uuid::new_v4();
+        let background = Uuid::new_v4();
+        let proposals = [
+            NativeImageOutputProposal::new_media(
+                node.clone(),
+                OutputProposal::new(
+                    model,
+                    AssetNamespace::Temporary,
+                    "preview3d_advanced",
+                    "obj",
+                    0,
+                    0,
+                    0,
+                    b"v 0 0 0\n".to_vec(),
+                )?,
+                NativeOutputMediaKind::ThreeD,
+                "application/octet-stream",
+            )?,
+            NativeImageOutputProposal::new_media(
+                node.clone(),
+                OutputProposal::new(
+                    background,
+                    AssetNamespace::Temporary,
+                    "bg",
+                    "png",
+                    0,
+                    1,
+                    1,
+                    vec![1],
+                )?,
+                NativeOutputMediaKind::Image,
+                "image/png",
+            )?,
+        ];
+        let file = |path: &str| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(PreparedOutput {
+                operation_id: Uuid::new_v4(),
+                identity: crate::AssetIdentity::new("profile", AssetNamespace::Temporary, path)?,
+                sha256: "a".repeat(64),
+                byte_size: 8,
+                collision_counter: 3,
+            })
+        };
+        let prepared = [
+            file("preview3d_advanced_00003_.obj")?,
+            file("bg_00003_.png")?,
+        ];
+        let events = committed_event_inputs(&proposals, &prepared, Utc::now())?;
+        let [model_event, image_preview, image_event] = events.as_slice() else {
+            return Err("wrong scene event count".into());
+        };
+        assert!(
+            matches!(&model_event.kind,AttemptEventKind::OutputAvailable{output} if output.media_kind==OutputMediaKind::ThreeD && output.output_id==model)
+        );
+        assert!(
+            matches!(&image_preview.kind,AttemptEventKind::Preview{preview} if preview.preview_id==background)
+        );
+        assert!(
+            matches!(&image_event.kind,AttemptEventKind::OutputAvailable{output} if output.output_id==background)
+        );
+        let ui = json!([{"result":[{"scene_output_id":model},null,[]]},{"result":["3d/path.obj",null,{"scene_output_id":background}]}]);
+        let mut foreign = BTreeMap::from([(NodeId::from("other"), ui.clone())]);
+        assert!(bind_scene_output_names(&mut foreign, &proposals, &prepared).is_err());
+        let mut outputs = BTreeMap::from([(node.clone(), ui)]);
+        bind_scene_output_names(&mut outputs, &proposals, &prepared)?;
+        assert_eq!(
+            outputs.get(&node),
+            Some(
+                &json!([{"result":["preview3d_advanced_00003_.obj",null,[]]},{"result":["3d/path.obj",null,"temp/bg_00003_.png"]}])
+            )
+        );
         Ok(())
     }
 

@@ -5576,7 +5576,7 @@ fn native_output_type_accepts(expected: &sim_nodes::NativeValueType, value: &Nat
                     && value.primitive_type() == sim_nodes::NativePrimitiveType::Integer)
         }
         (sim_nodes::NativeValueType::Handle(expected), NativeValue::Handle { value }) => {
-            expected == value.handle_type()
+            sim_nodes::native_handle_type_accepts(expected, value.handle_type())
         }
         (sim_nodes::NativeValueType::PreservedUnknown, NativeValue::PreservedUnknown { .. }) => {
             true

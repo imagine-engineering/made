@@ -4591,6 +4591,15 @@ impl NativeNodeContext {
         image: &ImageTensor,
         filename_prefix: &str,
     ) -> Result<NativePreparedImagePreview, NativeImagePreviewError> {
+        self.prepare_image_preview_frames(image, filename_prefix, u64::MAX)
+    }
+
+    pub(crate) fn prepare_image_preview_frames(
+        &self,
+        image: &ImageTensor,
+        filename_prefix: &str,
+        maximum_frames: u64,
+    ) -> Result<NativePreparedImagePreview, NativeImagePreviewError> {
         self.cancellation
             .check()
             .map_err(|_| NativeImagePreviewError::Effect(NativeEffectServiceError::Cancelled))?;
@@ -4602,7 +4611,7 @@ impl NativeNodeContext {
         let metadata = BTreeMap::new();
         let mut effects = Vec::new();
         let mut ui_images = Vec::new();
-        for batch_index in 0..batch {
+        for batch_index in 0..batch.min(maximum_frames) {
             let prepared = (|| {
                 self.cancellation.check().map_err(|_| {
                     NativeImagePreviewError::Effect(NativeEffectServiceError::Cancelled)
