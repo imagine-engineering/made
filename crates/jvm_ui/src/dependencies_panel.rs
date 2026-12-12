@@ -1286,9 +1286,11 @@ fn admitted_dependency_snapshot<'a>(
 }
 
 impl DependencyGraphReceipt {
-    pub(crate) fn canvas_nodes(&self) -> Option<Vec<CanvasNode>> {
+    pub(crate) fn canvas_nodes(&self, scope: MavenGraphScope) -> Option<Vec<CanvasNode>> {
         Some(match &self.graph {
-            DependencyGraphRevision::Maven(graph) => maven_canvas_nodes(graph.upgrade()?.as_ref()),
+            DependencyGraphRevision::Maven(graph) => {
+                maven_canvas_nodes(graph.upgrade()?.as_ref(), |edge| scope.matches(&edge.scope))
+            }
             DependencyGraphRevision::Gradle(graph) => {
                 gradle_canvas_nodes(&graph.upgrade()?.resolution)
             }
@@ -18257,6 +18259,12 @@ mod tests {
                                                 edges.push(late_edge);
                                             }
                                             response["projects"][0]["graphJson"] = serde_json::json!(graph.to_string());
+                                        } else if outcome == MavenGraphOutcome::PanelControls {
+                                            // An edge can be visible even when its source's path to the root is filtered out.
+                                            let edges = response["edges"].as_array_mut().expect("Maven edges");
+                                            let nested = edges.iter_mut().find(|edge| edge["direct"] == false).expect("transitive edge");
+                                            nested["scope"] = "provided".into();
+                                            nested["originalScope"] = "provided".into();
                                         }
                                         Ok(Some(response))
                                     }
@@ -19864,7 +19872,39 @@ mod tests {
                 let scoped_edges = diagram_item.read_with(cx, |item, cx| {
                     let graph = &item.canvas().read(cx).graph;
                     assert!(!graph.truncated);
+                    assert!(graph.edges.iter().any(|edge| edge.from == node));
+                    assert!(
+                        graph.nodes.iter().all(|occurrence| {
+                            occurrence.id == root
+                                || graph.edges.iter().any(|edge| {
+                                    edge.from == occurrence.id || edge.to == occurrence.id
+                                })
+                        }),
+                        "only the root and endpoints of provided edges belong on this canvas"
+                    );
                     graph.edges.len()
+                });
+                diagram_item.update(cx, |item, cx| {
+                    // A bounded canvas must still search every occurrence in this scope.
+                    let full = item.canvas().update(cx, |canvas, _| {
+                        let full = canvas.graph.clone();
+                        canvas
+                            .graph
+                            .nodes
+                            .retain(|occurrence| occurrence.id == root);
+                        canvas.graph.edges.clear();
+                        canvas.graph.truncated = true;
+                        full
+                    });
+                    let entries = item.search_entries(cx);
+                    assert_eq!(
+                        entries.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
+                        full.nodes
+                            .iter()
+                            .map(|occurrence| &occurrence.id)
+                            .collect::<Vec<_>>(),
+                    );
+                    item.canvas().update(cx, |canvas, _| canvas.graph = full);
                 });
                 diagram_item.update(cx, |item, cx| item.copy_diagram_source(cx));
                 let copied = cx

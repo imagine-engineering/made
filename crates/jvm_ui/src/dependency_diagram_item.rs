@@ -147,6 +147,7 @@ impl DependencySearch {
 fn diagram_search_entries(
     graph: &CanvasGraph,
     receipt: Option<&DependencyGraphReceipt>,
+    scope: &DependencyDiagramScope,
 ) -> Vec<DependencySearchEntry> {
     let entry = |node: &CanvasNode| {
         DependencySearchEntry::new(
@@ -159,7 +160,7 @@ fn diagram_search_entries(
         )
     };
     if graph.truncated
-        && let Some(nodes) = receipt.and_then(DependencyGraphReceipt::canvas_nodes)
+        && let Some(nodes) = receipt.and_then(|receipt| receipt.canvas_nodes(scope.maven_scope()))
     {
         return nodes.iter().map(entry).collect();
     }
@@ -690,11 +691,15 @@ impl DependencyDiagramItem {
         cx.notify();
     }
 
-    fn search_entries(&self, cx: &App) -> Vec<DependencySearchEntry> {
+    pub(crate) fn search_entries(&self, cx: &App) -> Vec<DependencySearchEntry> {
         if !self.receipt_is_current(cx) {
             return Vec::new();
         }
-        diagram_search_entries(&self.canvas.read(cx).graph, self.receipt.as_ref())
+        diagram_search_entries(
+            &self.canvas.read(cx).graph,
+            self.receipt.as_ref(),
+            &self.scope,
+        )
     }
 
     pub fn reveal_node_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2058,8 +2063,11 @@ impl Render for DependencyDiagramPopup {
                             let popup = search_popup.upgrade()?;
                             let popup = popup.read(cx);
                             let (_, receipt) = popup.current_source(cx)?;
-                            let entries =
-                                diagram_search_entries(&popup.canvas.read(cx).graph, Some(receipt));
+                            let entries = diagram_search_entries(
+                                &popup.canvas.read(cx).graph,
+                                Some(receipt),
+                                &popup.scope,
+                            );
                             let popup = search_popup.clone();
                             Some(
                                 DependencySearch::new(entries, move |id, cx| {

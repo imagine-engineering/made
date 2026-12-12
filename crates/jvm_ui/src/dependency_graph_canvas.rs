@@ -273,7 +273,19 @@ pub fn canvas_graph_from_gradle(graph: &GradleResolutionGraph, focus: Option<&st
     assemble_canvas_graph(nodes, edges, focus)
 }
 
-pub(crate) fn maven_canvas_nodes(graph: &MavenDependencyGraph) -> Vec<CanvasNode> {
+pub(crate) fn maven_canvas_nodes(
+    graph: &MavenDependencyGraph,
+    include_edge: impl Fn(&project::jvm_project::MavenDependencyEdge) -> bool,
+) -> Vec<CanvasNode> {
+    // Scope belongs to an edge. Its source can have a different incoming scope,
+    // and repeated occurrences of the same component can have different scopes.
+    let mut admitted = HashSet::from([graph.root_node.as_str()]);
+    for edge in &graph.edges {
+        if include_edge(edge) {
+            admitted.insert(edge.from_node.as_str());
+            admitted.insert(edge.target_node.as_str());
+        }
+    }
     let unavailable: HashSet<_> = graph
         .unavailable_descriptors
         .iter()
@@ -301,6 +313,9 @@ pub(crate) fn maven_canvas_nodes(graph: &MavenDependencyGraph) -> Vec<CanvasNode
     }
     let mut nodes = Vec::new();
     for node in &graph.nodes {
+        if !admitted.contains(node.id.as_str()) {
+            continue;
+        }
         let (label, version) = components
             .get(&node.component)
             .cloned()
@@ -330,7 +345,7 @@ pub fn canvas_graph_from_maven(
     include_edge: impl Fn(&project::jvm_project::MavenDependencyEdge) -> bool,
     focus: Option<&str>,
 ) -> CanvasGraph {
-    let nodes = maven_canvas_nodes(graph);
+    let nodes = maven_canvas_nodes(graph, &include_edge);
     let unresolved: HashSet<_> = nodes
         .iter()
         .filter(|node| node.kind == CanvasNodeKind::Unresolved)
@@ -2064,6 +2079,38 @@ mod tests {
             }"#,
         )
         .expect("maven fixture");
+        let compile = canvas_graph_from_maven(&graph, |edge| edge.scope == "compile", Some("n2"));
+        assert_eq!(
+            compile
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["n0", "n1", "n3"],
+            "the repeated runtime occurrence must not appear in compile scope"
+        );
+        assert_eq!(
+            compile
+                .edges
+                .iter()
+                .map(|edge| edge.provider_index)
+                .collect::<Vec<_>>(),
+            [0, 2],
+        );
+        let optional = canvas_graph_from_maven(&graph, |edge| edge.optional, None);
+        assert_eq!(
+            optional
+                .nodes
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            ["n0", "n1", "n3"],
+            "an admitted edge needs both endpoints even if its source has no admitted incoming edge"
+        );
+        let empty = canvas_graph_from_maven(&graph, |_| false, Some("n1"));
+        assert_eq!(empty.nodes.len(), 1);
+        assert!(empty.node("n0").is_some());
+        assert!(!empty.truncated);
         let canvas = canvas_graph_from_maven(&graph, |_| true, None);
         assert_eq!(canvas.nodes.len(), 4, "one node per occurrence");
         let occurrences = canvas
