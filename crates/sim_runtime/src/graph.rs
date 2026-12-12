@@ -6131,7 +6131,7 @@ pub(crate) fn source_widget_names(
             continue;
         }
         // Other extensions can supply dynamic options the native catalog cannot resolve.
-        let Ok(options) = schema.structured_options() else {
+        let Ok(options) = schema.structured_options_in_source_order() else {
             return Ok(None);
         };
         let Some(active) = options

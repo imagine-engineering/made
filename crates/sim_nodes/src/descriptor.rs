@@ -253,6 +253,18 @@ impl NativeInputSchemaMetadata {
     pub fn structured_options(
         &self,
     ) -> Result<Vec<NativeStructuredInputOption>, NativeSchemaError> {
+        let mut options = self.structured_options_in_source_order()?;
+        for option in &mut options {
+            option
+                .fields
+                .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        }
+        Ok(options)
+    }
+
+    pub fn structured_options_in_source_order(
+        &self,
+    ) -> Result<Vec<NativeStructuredInputOption>, NativeSchemaError> {
         if !self
             .source_type_names
             .iter()
@@ -1662,6 +1674,18 @@ mod tests {
             sha256: format!("{:x}", Sha256::digest(source.as_bytes())),
             source,
         });
+        let source = schema.structured_options_in_source_order()?;
+        let [option] = source.as_slice() else {
+            return Err("expected a single option".into());
+        };
+        assert_eq!(
+            option
+                .fields
+                .iter()
+                .map(|field| field.path.join("."))
+                .collect::<Vec<_>>(),
+            ["match", "crop"]
+        );
         let options = schema.structured_options()?;
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].selector, "match size");
