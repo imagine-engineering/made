@@ -1149,12 +1149,19 @@ async fn read_approved_legacy_document(
     )
 }
 
+enum StorageValidation {
+    Checking { _task: Task<()> },
+    Passed,
+    Failed(SharedString),
+}
+
 pub(crate) struct GraphiteDocumentItem {
     model: Entity<GraphiteDocumentProjectItem>,
     _model_subscription: Subscription,
     project: WeakEntity<Project>,
     focus_handle: FocusHandle,
     copy_task: Option<Task<()>>,
+    storage_validation: Option<StorageValidation>,
     copy_feedback: Option<(SharedString, Color)>,
     export_content: GddExportContent,
     embed_linked_resources: bool,
@@ -1836,13 +1843,25 @@ struct SavedSceneArtboard {
 
 #[derive(Clone, Default)]
 struct SavedSceneRenderMode {
+    preferences: graphite_graph_craft::application_io::EditorPreferences,
     mode: RenderMode,
     gpu: Option<Arc<CanvasGpuRenderer>>,
 }
 
 impl SavedSceneRenderMode {
+    fn preferences(cx: &App) -> graphite_graph_craft::application_io::EditorPreferences {
+        let mut preferences = graphite_graph_craft::application_io::EditorPreferences::default();
+        if let Some(size) =
+            crate::tools::graphite_settings(cx).and_then(|settings| settings.max_render_region_size)
+        {
+            preferences.max_render_region_size = size.0.clamp(256, 4096);
+        }
+        preferences
+    }
+
     fn target(&self, target: SavedSceneTarget) -> GddCanvasRenderTarget<'_> {
         GddCanvasRenderTarget {
+            preferences: Some(&self.preferences),
             resolution: target.resolution,
             scale: target.scale,
             budget: CpuSvgEvaluationBudget {
@@ -3445,6 +3464,7 @@ impl GraphiteDocumentItem {
     ) -> Self {
         let subscription = cx.observe_in(&model, window, |item, _, window, cx| {
             item.update_working_inspection(window, cx);
+            item.check_storage(cx);
             if let Some(target) = item.scene_canvas.as_ref().and_then(|canvas| canvas.target) {
                 item.update_scene_canvas(Some(target), false, window, cx);
                 item.refresh_scene_snapping(window, cx);
@@ -3452,7 +3472,17 @@ impl GraphiteDocumentItem {
             cx.emit(ItemEvent::UpdateTab);
             cx.notify();
         });
-        cx.observe_global::<settings::SettingsStore>(|item, cx| {
+        cx.observe_global_in::<settings::SettingsStore>(window, |item, window, cx| {
+            if item.storage_validation.is_some() != Self::storage_validation_enabled(cx) {
+                item.check_storage(cx);
+            }
+            let preferences = SavedSceneRenderMode::preferences(cx);
+            if item.canvas_render_mode.preferences != preferences {
+                item.canvas_render_mode.preferences = preferences;
+                if let Some(target) = item.scene_canvas.as_ref().and_then(|canvas| canvas.target) {
+                    item.update_scene_canvas(Some(target), true, window, cx);
+                }
+            }
             if !crate::tools::brush_tool_enabled(cx)
                 && let Some(canvas) = &mut item.scene_canvas
             {
@@ -3492,7 +3522,8 @@ impl GraphiteDocumentItem {
             item.clear_scene_artboard_arrows()
         })
         .detach();
-        Self {
+        let mut item = Self {
+            storage_validation: None,
             model,
             _model_subscription: subscription,
             project,
@@ -3514,14 +3545,65 @@ impl GraphiteDocumentItem {
             canvas_spiral_type: ShapeSpiralType::Archimedean,
             canvas_grid_type: ShapeGridType::Rectangular,
             canvas_shape_paint: HashMap::new(),
-            canvas_render_mode: SavedSceneRenderMode::default(),
+            canvas_render_mode: SavedSceneRenderMode {
+                preferences: SavedSceneRenderMode::preferences(cx),
+                ..Default::default()
+            },
             canvas_graph_fade: 80.,
             node_catalog: NodeCatalogPanel::Closed,
             node_copy: NodeCopyPanel::Closed,
             node_insert: None,
             transfer_curve_drag: None,
             transfer_curve_press: None,
+        };
+        item.check_storage(cx);
+        item
+    }
+
+    fn storage_validation_enabled(cx: &App) -> bool {
+        crate::tools::graphite_settings(cx)
+            .and_then(|settings| settings.validate_storage_round_trip)
+            .unwrap_or_default()
+    }
+
+    fn check_storage(&mut self, cx: &mut Context<Self>) {
+        self.storage_validation = None;
+        if !Self::storage_validation_enabled(cx) {
+            return;
         }
+        let Some(snapshot) = self.model.read(cx).gdd_contents().cloned() else {
+            return;
+        };
+        let task = cx.spawn(async move |item, cx| {
+            let result = cx
+                .background_spawn({
+                    let snapshot = snapshot.clone();
+                    async move { snapshot.validate_storage_round_trip().await }
+                })
+                .await;
+            if let Err(error) = item.update(cx, |item, cx| {
+                if !Self::storage_validation_enabled(cx)
+                    || !item
+                        .model
+                        .read(cx)
+                        .gdd_contents()
+                        .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+                {
+                    return;
+                }
+                item.storage_validation = Some(match result {
+                    Ok(()) => StorageValidation::Passed,
+                    Err(error) => {
+                        log::error!("Graphite storage round-trip: {error}");
+                        StorageValidation::Failed(error.to_string().into())
+                    }
+                });
+                cx.notify();
+            }) {
+                log::debug!("Graphite Inspector closed during storage validation: {error}");
+            }
+        });
+        self.storage_validation = Some(StorageValidation::Checking { _task: task });
     }
 
     fn open_scene_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -25165,6 +25247,19 @@ impl Render for GraphiteDocumentItem {
             .gap_2()
             .overflow_y_scroll()
             .child(Label::new(model.name.clone()).size(LabelSize::Large))
+            .when_some(self.storage_validation.as_ref(), |view, validation| {
+                view.child(match validation {
+                    StorageValidation::Checking { .. } => {
+                        Label::new("Checking GDD storage…").color(Color::Muted)
+                    }
+                    StorageValidation::Passed => {
+                        Label::new("GDD storage round-trip passed").color(Color::Muted)
+                    }
+                    StorageValidation::Failed(error) => {
+                        Label::new(format!("GDD storage check: {error}")).color(Color::Error)
+                    }
+                })
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -60990,6 +61085,40 @@ pub(crate) mod tests {
         });
         let (after_stale, _, _) = accepted(window, RenderMode::SvgPreview);
         assert!(Arc::ptr_eq(&after_stale, &svg));
+        let mut previous = svg.clone();
+        for (requested, expected) in [
+            (Some(1), 256u32),
+            (Some(768), 768),
+            (Some(4097), 4096),
+            (None, 1280),
+        ] {
+            window.update(|_, cx| {
+                let content =
+                    serde_json::json!({"graphite": {"max_render_region_size": requested}});
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(&content.to_string(), cx)
+                })
+                .expect("change render tile limit");
+            });
+            window.run_until_parked();
+            paint(window);
+            let (image, fill, updated_camera) = accepted(window, RenderMode::SvgPreview);
+            assert_eq!(fill, red);
+            assert_eq!(updated_camera, camera);
+            assert!(!Arc::ptr_eq(&image, &previous));
+            assert!(!window.update(|window, _| window.has_image_atlas_entry(&previous)));
+            item.read_with(window, |item, _| {
+                let target = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.target)
+                    .expect("active Canvas");
+                let render = item.canvas_render_mode.target(target);
+                assert_eq!(render.max_render_region_area(), expected.pow(2));
+                assert_eq!(render.budget.max_viewport_pixels, SAVED_SCENE_PIXEL_BUDGET);
+            });
+            previous = image;
+        }
         if !unavailable {
             select(window, "MENU_ITEM-Outline");
             accepted(window, RenderMode::Outline);
@@ -70716,12 +70845,68 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_pref_011_2_storage_diagnostic_reports_drift_without_mutating_artwork(
+        cx: &mut TestAppContext,
+    ) {
+        let (original, history) = numeric_graph_archive(NumericGraphFixture::SingleNode).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/storage-diagnostic.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("write source");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open archive")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite Inspector");
+        window.run_until_parked();
+        item.read_with(window, |item, _| assert!(item.storage_validation.is_none()));
+        for enabled in [true, false] {
+            window.update(|_, cx| {
+                let settings =
+                    serde_json::json!({"graphite":{"validate_storage_round_trip":enabled}});
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(&settings.to_string(), cx)
+                })
+                .expect("toggle storage diagnostics");
+            });
+            window.run_until_parked();
+            item.read_with(window, |item, cx| {
+                if enabled {
+                    assert!(matches!(&item.storage_validation, Some(StorageValidation::Failed(reason)) if reason.as_ref() == GddArchiveError::StorageRegistryDrift.to_string()));
+                } else {
+                    assert!(item.storage_validation.is_none());
+                }
+                assert!(!item.is_dirty(cx));
+                assert_eq!(item.model.read(cx).gdd_contents().expect("archive").history_len(),history);
+            });
+        }
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("read original"),
+            original
+        );
+    }
+
+    #[gpui::test]
     async fn at_r05_2_working_gdd_history_is_shared_across_focused_split_views(
         cx: &mut TestAppContext,
     ) {
         let (original, original_history) =
-            numeric_graph_archive(NumericGraphFixture::SingleNode).await;
+            numeric_graph_archive_with_layout(NumericGraphFixture::SingleNode, true).await;
         let (workspace, window) = native_workspace(cx).await;
+        window.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(r#"{"graphite":{"validate_storage_round_trip":true}}"#, cx)
+            })
+            .expect("enable storage diagnostics");
+        });
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
@@ -70788,6 +70973,10 @@ pub(crate) mod tests {
                               dirty,
                               window: &gpui::VisualTestContext| {
             current.read_with(window, |item, cx| {
+                assert!(
+                    matches!(item.storage_validation, Some(StorageValidation::Passed)),
+                    "validate the current history snapshot"
+                );
                 assert_eq!(item.is_dirty(cx), dirty);
                 let NodeCopyPanel::Ready(form) = &item.node_copy else {
                     panic!("open node editor")

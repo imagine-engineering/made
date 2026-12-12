@@ -759,6 +759,16 @@ pub enum GddArchiveError {
     Container(#[from] ContainerError),
     #[error("The pinned Graphite document storage operation failed: {0}")]
     Storage(#[from] graphite_document_format::Error),
+    #[error("The document has no stored graph to validate.")]
+    MissingValidationGraph,
+    #[error("This graph is too large for the storage order diagnostic.")]
+    StorageValidationBudget,
+    #[error("The Graphite registry changed when reconstructed from its runtime graph.")]
+    StorageRegistryDrift,
+    #[error("The Graphite registry timestamp order changed during reconstruction.")]
+    StorageOrderDrift,
+    #[error("The Graphite runtime graph changed during storage validation.")]
+    StorageNetworkDrift,
     #[error("The saved Graphite graph could not be resolved: {0}")]
     RuntimeRegistry(#[source] ConversionError),
     #[error("The saved Graphite graph could not restore its network metadata: {0}")]
@@ -825,10 +835,21 @@ pub struct GddDocumentCanvasOutput {
 
 #[derive(Clone, Copy)]
 pub struct GddCanvasRenderTarget<'a> {
+    pub preferences: Option<&'a graphite_graph_craft::application_io::EditorPreferences>,
     pub resolution: UVec2,
     pub scale: f64,
     pub budget: CpuSvgEvaluationBudget,
     pub raster: Option<(&'a CanvasGpuRenderer, RenderMode)>,
+}
+
+impl GddCanvasRenderTarget<'_> {
+    pub fn max_render_region_area(&self) -> u32 {
+        use graphite_std::application_io::GetEditorPreferences as _;
+        let viewport = self.budget.max_viewport_pixels;
+        self.preferences.map_or(viewport, |preferences| {
+            preferences.max_render_region_area().max(1).min(viewport)
+        })
+    }
 }
 
 enum ImagePlacement<'a> {
@@ -11164,6 +11185,7 @@ impl InspectedGddV1 {
     ) -> Result<GddDocumentCanvasOutput, GddArchiveError> {
         self.render_document_canvas(
             GddCanvasRenderTarget {
+                preferences: None,
                 resolution,
                 scale,
                 budget,
@@ -11251,6 +11273,7 @@ impl InspectedGddV1 {
         let canvas = self
             .render_canvas(
                 GddCanvasRenderTarget {
+                    preferences: None,
                     resolution,
                     scale: 1.,
                     budget,
@@ -11275,6 +11298,7 @@ impl InspectedGddV1 {
             node,
             location,
             GddCanvasRenderTarget {
+                preferences: None,
                 resolution: viewport.0,
                 scale: viewport.1,
                 budget,
@@ -11315,6 +11339,7 @@ impl InspectedGddV1 {
             pick,
             geometry,
             GddCanvasRenderTarget {
+                preferences: None,
                 resolution: viewport.0,
                 scale: viewport.1,
                 budget,
@@ -16713,6 +16738,7 @@ impl InspectedGddV1 {
                     target.budget,
                     resources,
                     &path_owners,
+                    target.max_render_region_area(),
                 )
                 .await
                 .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()));
@@ -16725,6 +16751,7 @@ impl InspectedGddV1 {
             target.budget,
             resources,
             &path_owners,
+            target.max_render_region_area(),
         )
         .await
         .map_err(|error| GddArchiveError::GraphLayerPreviewEvaluation(error.to_string()))
@@ -19967,6 +19994,7 @@ impl InspectedGddV1 {
         budget: &GddArchiveBudget,
     ) -> Result<Box<DocumentMessageHandler>, GddArchiveError> {
         let viewport = GddCanvasRenderTarget {
+            preferences: None,
             resolution: UVec2::splat(256),
             scale: 1.,
             budget: CpuSvgEvaluationBudget {
@@ -22712,6 +22740,65 @@ impl InspectedGddV1 {
         }
         if self.hot_log_len() != 0 {
             return Err(GddArchiveError::PendingGraphEdits);
+        }
+        Ok(())
+    }
+
+    pub async fn validate_storage_round_trip(&self) -> Result<(), GddArchiveError> {
+        if self.hot_log_len() != 0 {
+            return Err(GddArchiveError::PendingGraphEdits);
+        }
+        if self.graph_root_needs_initialization() {
+            return Err(GddArchiveError::MissingValidationGraph);
+        }
+        let stored = self.document.registry();
+        // The pinned diagnostic compares every pair of shared timestamps.
+        const MAX_VALIDATION_SLOTS: usize = 4096;
+        let slots = stored
+            .node_instances
+            .values()
+            .flat_map(|node| {
+                std::iter::once(node.attributes().len())
+                    .chain(node.inputs().iter().map(|input| 1 + input.attributes.len()))
+            })
+            .chain(
+                stored
+                    .networks
+                    .values()
+                    .map(|network| network.exports.len() + network.attributes.len()),
+            )
+            .chain(
+                stored
+                    .resources
+                    .values()
+                    .map(|entry| 1 + entry.sources.len()),
+            )
+            .fold(stored.attributes.len(), usize::saturating_add);
+        if slots > MAX_VALIDATION_SLOTS {
+            return Err(GddArchiveError::StorageValidationBudget);
+        }
+        let interface = self.runtime_graph().await?.into_interface()?;
+        let resources = stored
+            .to_resource_registry()
+            .map_err(GddArchiveError::RuntimeRegistry)?;
+        let conversion = Registry::convert_from_runtime(
+            interface.document_network(),
+            &StorageMetadataView::new(&interface),
+            &resources,
+            self.document.session().peer(),
+        )
+        .map_err(GddArchiveError::GraphNodePreparation)?;
+        if !stored.value_equal(&conversion.registry) {
+            return Err(GddArchiveError::StorageRegistryDrift);
+        }
+        if !stored.order_consistent(&conversion.registry) {
+            return Err(GddArchiveError::StorageOrderDrift);
+        }
+        let (network, _) = stored
+            .to_runtime_with_metadata(&conversion.declarations)
+            .map_err(GddArchiveError::RuntimeRegistry)?;
+        if &network != interface.document_network() {
+            return Err(GddArchiveError::StorageNetworkDrift);
         }
         Ok(())
     }
@@ -34135,6 +34222,7 @@ mod tests {
                 .find(|node| node.storage_id() == board.storage_id())
                 .expect("offset Artboard");
             let target = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::new(240, 200),
                 scale: 2.,
                 budget: CpuSvgEvaluationBudget {
@@ -34292,6 +34380,7 @@ mod tests {
                 let canvas = contents
                     .render_document_canvas(
                         GddCanvasRenderTarget {
+                            preferences: None,
                             resolution,
                             scale: 1.,
                             budget: CpuSvgEvaluationBudget {
@@ -35895,6 +35984,7 @@ mod tests {
             let renderer = CanvasGpuRenderer::new().await.expect("physical Metal");
             let adapter = renderer.metal_adapter_name().expect("Metal device");
             let target = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::new(80, 60),
                 scale: 1.,
                 budget: CpuSvgEvaluationBudget {
@@ -36039,6 +36129,7 @@ mod tests {
             let adapter = renderer.metal_adapter_name().expect("Metal device");
             let resolution = UVec2::new(280, 210);
             let target = GddCanvasRenderTarget {
+                preferences: None,
                 resolution,
                 scale: 1.,
                 budget: CpuSvgEvaluationBudget {
@@ -39732,6 +39823,7 @@ mod tests {
                 let frame = archive
                     .render_document_canvas(
                         GddCanvasRenderTarget {
+                            preferences: None,
                             resolution: UVec2::splat(256),
                             scale: 1.,
                             budget: path_monitor_viewport_budget(),
@@ -40797,6 +40889,7 @@ mod tests {
             let pane_delta = path_to_pane.transform_vector2(delta);
             let camera = canvas.document_ptz;
             let viewport = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::splat(256),
                 scale: 1.,
                 budget: path_monitor_viewport_budget(),
@@ -40973,6 +41066,7 @@ mod tests {
             let adapter = renderer.metal_adapter_name().expect("Metal adapter");
             let original = saved_path_monitor_fixture().await;
             let viewport = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::splat(256),
                 scale: 1.,
                 budget: path_monitor_viewport_budget(),
@@ -41156,6 +41250,7 @@ mod tests {
             let frame = original
                 .render_document_canvas(
                     GddCanvasRenderTarget {
+                        preferences: None,
                         resolution: UVec2::splat(256),
                         scale: 1.,
                         budget: path_monitor_viewport_budget(),
@@ -42961,6 +43056,7 @@ mod tests {
                 .expect("editable Text with a linked font");
             assert_eq!(text.artwork_font(), Some(&expected(false)));
             let target = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::new(500, 400),
                 scale: 1.,
                 budget: CpuSvgEvaluationBudget {
@@ -43147,6 +43243,7 @@ mod tests {
             let italic = saved_artwork_text_with_font(font_id, Some(italic), None).await;
             let fallback = saved_artwork_text_with_font(font_id, None, None).await;
             let target = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::new(320, 160),
                 scale: 1.,
                 budget: CpuSvgEvaluationBudget {
@@ -43333,6 +43430,7 @@ mod tests {
                 .await
                 .expect("blank destination GDD");
             let target = GddCanvasRenderTarget {
+                preferences: None,
                 resolution: UVec2::new(800, 600),
                 scale: 2.,
                 budget: CpuSvgEvaluationBudget {
@@ -47913,6 +48011,67 @@ mod tests {
             }
         }
         (owner, pending_network)
+    }
+
+    #[test]
+    fn at_gra_pref_011_storage_round_trip_is_read_only_and_rejects_pending_edits() {
+        futures::executor::block_on(async {
+            let (owner, _) = document_with_pending_network();
+            let bytes = export(&owner, None).await;
+            let pending = open_gdd_zip(&bytes, budget())
+                .await
+                .expect("pending source");
+            assert!(matches!(
+                pending.validate_storage_round_trip().await,
+                Err(GddArchiveError::PendingGraphEdits)
+            ));
+            let bytes = numeric_graph_fixture().await;
+            let saved = open_gdd_zip(&bytes, budget())
+                .await
+                .expect("saved numeric graph");
+            let history = saved.history_len();
+            // The source editor assigns an absolute position when an archive omits it.
+            assert!(matches!(
+                saved.validate_storage_round_trip().await,
+                Err(GddArchiveError::StorageRegistryDrift)
+            ));
+            let interface = saved
+                .runtime_graph()
+                .await
+                .expect("numeric graph")
+                .into_interface()
+                .expect("restore UI metadata");
+            let mut positioned = document();
+            let resources = HashMapResourceStorage::new();
+            positioned
+                .commit_from_runtime(
+                    interface.document_network(),
+                    &StorageMetadataView::new(&interface),
+                    &graphite_resource::ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("store explicit positions");
+            let positioned_bytes: Arc<[u8]> = positioned
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("save positioned archive with its declarations")
+                .into();
+            let positioned = open_gdd_zip(&positioned_bytes, budget())
+                .await
+                .expect("open positioned archive");
+            positioned
+                .validate_storage_round_trip()
+                .await
+                .expect("pinned registry and runtime agree");
+            assert_eq!(positioned.original_bytes(), positioned_bytes.as_ref());
+            assert_eq!(saved.original_bytes(), bytes.as_ref());
+            assert_eq!(saved.history_len(), history);
+        });
     }
 
     #[test]

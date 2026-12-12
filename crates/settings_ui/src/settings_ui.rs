@@ -649,6 +649,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::ShellDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::EditPredictionsMode>(render_dropdown)
         .add_basic_renderer::<settings::RelativeLineNumbers>(render_dropdown)
+        .add_basic_renderer::<settings::GraphiteRenderTileSize>(render_editable_number_field)
         .add_basic_renderer::<settings::GraphiteSelectionMode>(render_dropdown)
         .add_basic_renderer::<settings::GraphiteGraphWireStyle>(render_dropdown)
         .add_basic_renderer::<settings::WindowDecorations>(render_dropdown)

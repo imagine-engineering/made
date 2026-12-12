@@ -181,6 +181,58 @@ fn developer_page(cx: &App) -> SettingsPage {
             metadata: None,
             files: USER,
         }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Render Tile Resolution",
+            description: "Set the maximum edge of a Graphite render tile in pixels, from 256 to 4096. The default is 1280.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some("graphite.max_render_region_size"),
+                pick: |settings_content| settings_content.graphite.as_ref()?.max_render_region_size.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.graphite.get_or_insert_default().max_render_region_size = value.map(|size| settings::GraphiteRenderTileSize(size.0.clamp(256, 4096)));
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+        SettingsPageItem::DynamicItem(DynamicItem {
+            discriminant: SettingItem {
+                title: "Show Storage Preferences",
+                description: "Show additional Graphite storage settings. Hiding them retains their current values.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("graphite.show_storage_preferences"),
+                    pick: |content| content.graphite.as_ref()?.show_storage_preferences.as_ref(),
+                    write: |content, value, _| content.graphite.get_or_insert_default().show_storage_preferences = value,
+                }),
+                metadata: None,
+                files: USER,
+            },
+            pick_discriminant: |content| Some(usize::from(content.graphite.as_ref()?.show_storage_preferences?)),
+            fields: vec![vec![], vec![SettingItem {
+                title: "Validate Storage Round-Trip",
+                description: "Check GDD storage against the runtime graph on open, edits, history changes and working folder saves. See the Inspector for results. This may slow down large documents.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("graphite.validate_storage_round_trip"),
+                    pick: |content| content.graphite.as_ref()?.validate_storage_round_trip.as_ref(),
+                    write: |content, value, _| content.graphite.get_or_insert_default().validate_storage_round_trip = value,
+                }),
+                metadata: None,
+                files: USER,
+            }]],
+        }),
+        SettingsPageItem::ActionLink(ActionLink {
+            title: "Interface Scale".into(),
+            description: Some("Graphite follows the application’s UI font size. Changing it affects every workspace.".into()),
+            button_text: "Open UI Font Size".into(),
+            on_click: Arc::new(|settings, _, cx| {
+                // The settings window is already being updated during this callback.
+                let workspace = settings.original_window;
+                cx.defer(move |cx| crate::open_settings_editor(Some("ui_font_size"), None, workspace, cx));
+            }),
+            files: USER,
+        }),
         SettingsPageItem::ActionLink(ActionLink {
             title: "Reset Graphite Settings".into(),
             description: Some("Restore Graphite defaults without changing other user settings.".into()),
@@ -11048,7 +11100,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use settings::{GraphiteSelectionMode, SettingsStore};
-        let initial = r#"{"base_keymap":"Emacs","theme":"One Dark","graphite":{"brush_tool":true,"selection_mode":"directional","zoom_with_scroll":true,"viewport_zoom_wheel_rate":78,"graph_wire_style":"grid_aligned"}}"#;
+        let initial = r#"{"base_keymap":"Emacs","theme":"One Dark","ui_font_size":18,"graphite":{"brush_tool":true,"selection_mode":"directional","zoom_with_scroll":true,"viewport_zoom_wheel_rate":78,"graph_wire_style":"grid_aligned","max_render_region_size":512}}"#;
         let filesystem = fs::FakeFs::new(cx.executor());
         let path = paths::settings_file();
         let filename = path
@@ -11104,6 +11156,7 @@ mod tests {
                 .expect("read settings");
             let value: serde_json::Value = serde_json::from_str(&saved).expect("valid settings");
             assert_eq!(value.get("theme"), Some(&serde_json::json!("One Dark")));
+            assert_eq!(value.get("ui_font_size"), Some(&serde_json::json!(18)));
             assert_eq!(value.get("base_keymap"), Some(&serde_json::json!("Emacs")));
             if !confirm {
                 assert_eq!(saved, initial);
@@ -11117,6 +11170,10 @@ mod tests {
                     .expect("graphics defaults");
                 assert_eq!(settings.brush_tool, Some(!confirm));
                 assert_eq!(settings.zoom_with_scroll, Some(!confirm));
+                assert_eq!(
+                    settings.max_render_region_size.map(|size| size.0),
+                    Some(if confirm { 1280 } else { 512 })
+                );
                 assert_eq!(
                     settings.graph_wire_style,
                     Some(if confirm {
@@ -11172,6 +11229,131 @@ mod tests {
         }
         (rate.write)(&mut content, None, cx);
         assert!((rate.pick)(&content).is_none());
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    async fn at_gra_pref_008_interface_scale_opens_the_host_setting(cx: &mut gpui::TestAppContext) {
+        use crate::SettingsWindow;
+        use workspace::AppState;
+        cx.update(|cx| {
+            crate::test::register_settings(cx);
+            release_channel::init("0.0.0".parse().expect("test version"), cx);
+            crate::init(cx);
+            let state = AppState::test(cx);
+            AppState::set_global(state, cx);
+        });
+        let (settings, window) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
+        window.run_until_parked();
+        settings.update_in(window, |settings, window, cx| {
+            let page = developer_page(cx);
+            let action = page
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::ActionLink(link)
+                        if link.title.as_ref() == "Interface Scale" =>
+                    {
+                        Some(link)
+                    }
+                    _ => None,
+                })
+                .expect("scale action");
+            assert_eq!(action.files, USER);
+            (action.on_click)(settings, window, cx);
+        });
+        window.run_until_parked();
+        settings.read_with(window, |settings, cx| {
+            assert_eq!(settings.search_bar.read(cx).text(cx), "#ui_font_size");
+            let matches = settings.filter_by_json_path("#ui_font_size");
+            assert_eq!(matches.len(), 1);
+        });
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    fn at_gra_pref_011_013_storage_diagnostics_are_hidden_and_disabled_by_default(cx: &mut App) {
+        let page = developer_page(cx);
+        let storage = page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SettingsPageItem::DynamicItem(item)
+                    if item.discriminant.field.json_path()
+                        == Some("graphite.show_storage_preferences") =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            })
+            .expect("storage preferences");
+        let store = settings::SettingsStore::new(cx, &settings::default_settings());
+        let mut content = store.raw_default_settings().clone();
+        let visible = |content: &SettingsContent| {
+            storage
+                .fields
+                .get((storage.pick_discriminant)(content).expect("visibility"))
+                .expect("storage controls")
+        };
+        assert!(visible(&content).is_empty());
+        let toggle = storage
+            .discriminant
+            .field
+            .as_any()
+            .downcast_ref::<SettingField<bool>>()
+            .expect("visibility toggle");
+        (toggle.write)(&mut content, Some(true), cx);
+        let diagnostic = visible(&content).first().expect("diagnostic setting");
+        assert_eq!(
+            diagnostic.field.json_path(),
+            Some("graphite.validate_storage_round_trip")
+        );
+        assert_eq!(diagnostic.files, USER);
+        let diagnostic = diagnostic
+            .field
+            .as_any()
+            .downcast_ref::<SettingField<bool>>()
+            .expect("diagnostic toggle");
+        assert_eq!((diagnostic.pick)(&content), Some(&false));
+        (diagnostic.write)(&mut content, Some(true), cx);
+        (toggle.write)(&mut content, Some(false), cx);
+        assert!(visible(&content).is_empty());
+        assert_eq!((diagnostic.pick)(&content), Some(&true));
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    fn at_gra_pref_009_render_tile_controls_respect_source_bounds(cx: &mut App) {
+        use crate::NumberFieldType;
+        use settings::GraphiteRenderTileSize;
+        let page = developer_page(cx);
+        let field = page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SettingsPageItem::SettingItem(item)
+                    if item.field.json_path() == Some("graphite.max_render_region_size") =>
+                {
+                    assert_eq!(item.files, USER);
+                    item.field
+                        .as_any()
+                        .downcast_ref::<SettingField<GraphiteRenderTileSize>>()
+                }
+                _ => None,
+            })
+            .expect("render tile size");
+        assert_eq!(GraphiteRenderTileSize::default_step().0, 256);
+        assert_eq!(GraphiteRenderTileSize::min_value().0, 256);
+        assert_eq!(GraphiteRenderTileSize::max_value().0, 4096);
+        let mut settings = SettingsContent::default();
+        for (input, expected) in [(0, 256), (768, 768), (1000, 1000), (4097, 4096)] {
+            (field.write)(&mut settings, Some(GraphiteRenderTileSize(input)), cx);
+            assert_eq!(
+                (field.pick)(&settings),
+                Some(&GraphiteRenderTileSize(expected))
+            );
+        }
     }
 
     #[test]

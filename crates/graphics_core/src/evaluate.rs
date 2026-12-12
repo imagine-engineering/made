@@ -1241,9 +1241,16 @@ pub(crate) async fn evaluate_cpu_svg_with_resources(
     encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
     resources: &SavedGraphResources,
 ) -> Result<RenderOutput, CpuSvgEvaluationError> {
-    execute_checked_cpu_svg(network, configuration, budget, encoded_png, resources)
-        .await
-        .map(|(output, _)| output)
+    execute_checked_cpu_svg(
+        network,
+        configuration,
+        budget,
+        encoded_png,
+        resources,
+        budget.max_viewport_pixels,
+    )
+    .await
+    .map(|(output, _)| output)
 }
 
 pub(crate) struct CanvasGraphRender {
@@ -1257,9 +1264,17 @@ pub(crate) async fn evaluate_cpu_canvas_with_path_sources(
     budget: CpuSvgEvaluationBudget,
     resources: &SavedGraphResources,
     path_owners: &[NodeId],
+    max_render_region_area: u32,
 ) -> Result<CanvasGraphRender, CpuSvgEvaluationError> {
-    let (render, executor) =
-        execute_checked_cpu_svg(network, configuration, budget, None, resources).await?;
+    let (render, executor) = execute_checked_cpu_svg(
+        network,
+        configuration,
+        budget,
+        None,
+        resources,
+        max_render_region_area,
+    )
+    .await?;
     Ok(CanvasGraphRender {
         render,
         path_sources: read_path_source_monitors(&executor, path_owners),
@@ -1298,6 +1313,7 @@ async fn execute_checked_cpu_svg(
     budget: CpuSvgEvaluationBudget,
     encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
     resources: &SavedGraphResources,
+    max_render_region_area: u32,
 ) -> Result<(RenderOutput, DynamicExecutor), CpuSvgEvaluationError> {
     AssertUnwindSafe(async {
         // Both resource paths use memory-only proxies to keep rendering independent
@@ -1316,7 +1332,7 @@ async fn execute_checked_cpu_svg(
         let (output, executor) = execute_source_render(
             network,
             configuration,
-            budget,
+            max_render_region_area.min(budget.max_viewport_pixels),
             Arc::new(application_io),
             encoded_png,
             resources,
@@ -1354,7 +1370,7 @@ pub(crate) async fn evaluate_merge_thumbnail(
         let (_, executor) = execute_source_render(
             network,
             configuration,
-            budget,
+            budget.max_viewport_pixels,
             Arc::new(application_io),
             None,
             resources,
@@ -1437,14 +1453,14 @@ fn source_render_panic(payload: Box<dyn std::any::Any + Send>) -> CpuSvgEvaluati
 async fn execute_source_render(
     network: &NodeNetwork,
     configuration: RenderConfig,
-    budget: CpuSvgEvaluationBudget,
+    max_render_region_area: u32,
     application_io: Arc<PlatformApplicationIo>,
     encoded_png: Option<(NodeId, &CpuSvgEncodedPngInput)>,
     resources: &SavedGraphResources,
 ) -> Result<(RenderOutput, DynamicExecutor), CpuSvgEvaluationError> {
     let api = Arc::new(PlatformEditorApi {
         application_io: Some(application_io),
-        editor_preferences: Box::new(SvgPreferences(budget.max_viewport_pixels)),
+        editor_preferences: Box::new(SvgPreferences(max_render_region_area)),
         ..PlatformEditorApi::default()
     });
     let mut network =
@@ -1577,9 +1593,16 @@ impl CanvasGpuRenderer {
         budget: CpuSvgEvaluationBudget,
         resources: &SavedGraphResources,
     ) -> Result<RenderOutput, CanvasGpuError> {
-        self.render_with_path_sources(network, configuration, budget, resources, &[])
-            .await
-            .map(|output| output.render)
+        self.render_with_path_sources(
+            network,
+            configuration,
+            budget,
+            resources,
+            &[],
+            budget.max_viewport_pixels,
+        )
+        .await
+        .map(|output| output.render)
     }
 
     pub(crate) async fn render_with_path_sources(
@@ -1589,6 +1612,7 @@ impl CanvasGpuRenderer {
         budget: CpuSvgEvaluationBudget,
         resources: &SavedGraphResources,
         path_owners: &[NodeId],
+        max_render_region_area: u32,
     ) -> Result<CanvasGraphRender, CanvasGpuError> {
         if configuration.export_format != ExportFormat::Raster
             || configuration.for_export
@@ -1621,7 +1645,7 @@ impl CanvasGpuRenderer {
             let (RenderOutput { data, metadata }, graph) = execute_source_render(
                 network,
                 configuration,
-                budget,
+                max_render_region_area.min(budget.max_viewport_pixels),
                 application_io,
                 None,
                 resources,

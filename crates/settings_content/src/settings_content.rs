@@ -1518,7 +1518,32 @@ pub struct GraphiteSettingsContent {
     /// Graphite Canvas zoom speed. Defaults to 50.
     #[schemars(range(min = 1, max = 100))]
     pub viewport_zoom_wheel_rate: Option<u32>,
+    /// Maximum Graphite render tile edge in pixels. Defaults to 1280.
+    pub max_render_region_size: Option<GraphiteRenderTileSize>,
+    /// Show additional Graphite storage preferences in the settings editor.
+    pub show_storage_preferences: Option<bool>,
+    /// Check saved Graphite registry and runtime graph consistency after changes.
+    pub validate_storage_round_trip: Option<bool>,
 }
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    MergeFrom,
+    JsonSchema,
+    derive_more::FromStr,
+    derive_more::Display,
+    derive_more::From,
+)]
+#[serde(transparent)]
+pub struct GraphiteRenderTileSize(#[schemars(range(min = 256, max = 4096))] pub u32);
 
 #[derive(
     Clone,

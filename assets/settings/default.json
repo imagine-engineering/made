@@ -2644,6 +2644,10 @@
     "zoom_with_scroll": false,
     // Canvas wheel zoom speed, from 1 to 100.
     "viewport_zoom_wheel_rate": 50,
+    // Maximum Graphite render tile edge in pixels, from 256 to 4096.
+    "max_render_region_size": 1280,
+    "show_storage_preferences": false,
+    "validate_storage_round_trip": false,
   },
   // REPL settings.
   "repl": {
