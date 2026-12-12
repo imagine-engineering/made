@@ -322,12 +322,86 @@ pub(crate) enum StringOperation {
     Trim,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StringRowSource {
+    Read,
+    Reverse,
+    Trim { start: bool, end: bool },
+}
+
+impl StringRowSource {
+    pub(crate) fn resolve(reader: &DocumentNode, transform: Option<&DocumentNode>) -> Option<Self> {
+        StringOperation::Read.check_context(reader).ok()?;
+        if !reader.inputs.is_empty() {
+            return None;
+        }
+        let Some(node) = transform else {
+            return Some(Self::Read);
+        };
+        let operation = StringOperation::from_node(node)?;
+        operation.check_context(node).ok()?;
+        let (
+            NodeInput::Node {
+                output_index: 0, ..
+            },
+            options,
+        ) = node.inputs.split_first()?
+        else {
+            return None;
+        };
+        match (operation, options) {
+            (StringOperation::Reverse, []) => Some(Self::Reverse),
+            (StringOperation::Trim, [start, end]) => {
+                let (TaggedValue::Bool(start), TaggedValue::Bool(end)) =
+                    (start.as_value()?, end.as_value()?)
+                else {
+                    return None;
+                };
+                Some(Self::Trim {
+                    start: *start,
+                    end: *end,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    async fn map(self, strings: List<String>) -> List<String> {
+        use graphite_std::text_nodes::{
+            MapStringNode, ReadStringNode, StringReverseNode, StringTrimNode,
+        };
+        let reader = ReadStringNode::new();
+        match self {
+            Self::Read => {
+                MapStringNode::new(Input(strings), reader)
+                    .eval(Context::default())
+                    .await
+            }
+            Self::Reverse => {
+                MapStringNode::new(Input(strings), StringReverseNode::new(reader))
+                    .eval(Context::default())
+                    .await
+            }
+            Self::Trim { start, end } => {
+                let trim = StringTrimNode::new(
+                    reader,
+                    Input(Item::new_from_element(start)),
+                    Input(Item::new_from_element(end)),
+                );
+                MapStringNode::new(Input(strings), trim)
+                    .eval(Context::default())
+                    .await
+            }
+        }
+    }
+}
+
 pub(crate) enum StringListSource<'a> {
     Split(&'a DocumentNode),
     Map {
         node: &'a DocumentNode,
         split: &'a DocumentNode,
-        reader: Option<&'a DocumentNode>,
+        reader: Option<StringRowSource>,
     },
 }
 
@@ -450,10 +524,10 @@ impl StringOperation {
     pub(crate) async fn map(
         node: &DocumentNode,
         split: &DocumentNode,
-        reader: Option<&DocumentNode>,
+        reader: Option<StringRowSource>,
         limit: usize,
     ) -> Result<List<String>, &'static str> {
-        use graphite_std::text_nodes::{MapStringNode, ReadStringNode};
+        use graphite_std::text_nodes::MapStringNode;
         Self::Map.check_context(node)?;
         let [
             NodeInput::Node {
@@ -471,13 +545,8 @@ impl StringOperation {
                 },
                 Some(source),
             ) => {
-                Self::Read.check_context(source)?;
-                if !source.inputs.is_empty() {
-                    return Err("Read String must have no inputs.");
-                }
                 let strings = Self::split(split, limit).await?;
-                let map = MapStringNode::new(Input(strings), ReadStringNode::new());
-                Ok(map.eval(Context::default()).await)
+                Ok(source.map(strings).await)
             }
             (NodeInput::Value { .. }, None) => {
                 let Some(TaggedValue::String(value)) = mapped.as_value() else {
@@ -496,7 +565,7 @@ impl StringOperation {
                 );
                 Ok(map.eval(Context::default()).await)
             }
-            _ => Err("Connect Read String or enter a literal for Mapped."),
+            _ => Err("Connect a row source or enter a literal for Mapped."),
         }
     }
 

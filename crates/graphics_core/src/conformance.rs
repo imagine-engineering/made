@@ -395,7 +395,7 @@ fn mix_color_gamma_srgb_boundary_matches_original_channels_and_mode_opacity() {
 
 #[test]
 fn at_gra_node_036_176_nc23_reads_each_mapped_string_in_context() {
-    use crate::evaluate::StringOperation;
+    use crate::evaluate::{StringOperation, StringRowSource};
     use graphite_graph_craft::document::{
         DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
     };
@@ -425,9 +425,10 @@ fn at_gra_node_036_176_nc23_reads_each_mapped_string_in_context() {
             ..Default::default()
         };
         let wired = map(NodeInput::node(NodeId(2), 0));
-        let strings = StringOperation::map(&wired, &split, Some(&reader), 64)
-            .await
-            .expect("map reader");
+        let strings =
+            StringOperation::map(&wired, &split, StringRowSource::resolve(&reader, None), 64)
+                .await
+                .expect("map reader");
         assert_eq!(
             strings
                 .iter_element_values()
@@ -476,25 +477,22 @@ fn at_gra_node_036_176_nc23_reads_each_mapped_string_in_context() {
                 .await
                 .is_err()
         );
+        assert!(StringRowSource::resolve(&split, None).is_none());
         assert!(
-            StringOperation::map(&wired, &split, Some(&split), 64)
-                .await
-                .is_err()
-        );
-        assert!(
-            StringOperation::map(&constant, &split, Some(&reader), 64)
-                .await
-                .is_err()
+            StringOperation::map(
+                &constant,
+                &split,
+                StringRowSource::resolve(&reader, None),
+                64
+            )
+            .await
+            .is_err()
         );
         let missing_context = DocumentNode {
             context_features: Default::default(),
             ..reader
         };
-        assert!(
-            StringOperation::map(&wired, &split, Some(&missing_context), 64)
-                .await
-                .is_err()
-        );
+        assert!(StringRowSource::resolve(&missing_context, None).is_none());
         let many = DocumentNode {
             inputs: vec![
                 text(",,,,,,,,,,,,,,,"),

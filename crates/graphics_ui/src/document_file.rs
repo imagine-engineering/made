@@ -21720,7 +21720,11 @@ canvas.resize_armed = !canvas.resize_armed;
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let reader = port == 1;
+        let reader = node.reader_input_index() == Some(port)
+            || matches!(
+                draft.inputs.get(port).map(|input| &input.value),
+                Some(GddStringValue::Reader(_))
+            );
         let source = draft
             .inputs
             .get(port)
@@ -21728,12 +21732,12 @@ canvas.resize_armed = !canvas.resize_armed;
         let panel = v_flex().gap_1().when_some(source, |panel, source| {
             panel.child(Label::new(format!(
                 "{} from {}",
-                if reader { "Mapped" } else { "Strings" },
+                draft.inputs.get(port).map_or("Input", |input| input.name),
                 source.label()
             )))
         });
         if self.copy_task.is_some()
-            || !(node.can_choose_reader() && reader
+            || !(node.reader_input_index() == Some(port)
                 || matches!(
                     node.string_inputs().get(port).map(|input| &input.value),
                     Some(GddStringValue::StringList(None))
@@ -21755,6 +21759,9 @@ canvas.resize_armed = !canvas.resize_armed;
             })
             .peekable();
         if choices.peek().is_none() {
+            if reader && port == 0 {
+                return panel;
+            }
             return panel.child(Label::new(if reader {
                 "Enter a literal or add Read String to use the current row."
             } else if node.accepts_mapped_list() {
@@ -21799,7 +21806,9 @@ canvas.resize_armed = !canvas.resize_armed;
             }
             menu
         });
-        let label = if reader {
+        let label = if reader && port == 1 {
+            "Choose Row Source"
+        } else if reader {
             "Choose Read String"
         } else if source.is_some() {
             "Change List Source"
@@ -21845,7 +21854,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 input.value,
                 GddStringValue::StringList(_) | GddStringValue::Reader(_)
             );
-            if connected || (index == 1 && node.can_choose_reader()) {
+            if connected || node.reader_input_index() == Some(index) {
                 panel =
                     panel.child(self.render_string_source(form, node, draft, index, window, cx));
                 if connected {
@@ -27657,6 +27666,15 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn at_gra_node_036_176_workspace_maps_a_split_with_read_string(cx: &mut TestAppContext) {
+        map_split_in_workspace(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_176_188_workspace_reverses_each_split_row(cx: &mut TestAppContext) {
+        map_split_in_workspace(cx, true).await;
+    }
+
+    async fn map_split_in_workspace(cx: &mut TestAppContext, reverse: bool) {
         use graphite_graph_craft::document::{
             DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
         };
@@ -27665,7 +27683,7 @@ pub(crate) mod tests {
         let split = DocumentNode {
             implementation: DocumentNodeImplementation::ProtoNode(string_split::IDENTIFIER),
             inputs: vec![
-                text("π::β"),
+                text("πa::β👩‍💻"),
                 text(":"),
                 NodeInput::value(TaggedValue::Bool(false), false),
             ],
@@ -27687,9 +27705,20 @@ pub(crate) mod tests {
             },
             ..Default::default()
         };
-        let original =
-            inspector_nodes_archive([(NodeId(1), map), (NodeId(2), split), (NodeId(3), read)])
-                .await;
+        let mut nodes = vec![(NodeId(1), map), (NodeId(2), split), (NodeId(3), read)];
+        if reverse {
+            nodes.push((
+                NodeId(4),
+                DocumentNode {
+                    implementation: DocumentNodeImplementation::ProtoNode(
+                        graphite_std::text_nodes::string_reverse::IDENTIFIER,
+                    ),
+                    inputs: vec![NodeInput::node(NodeId(3), 0)],
+                    ..Default::default()
+                },
+            ));
+        }
+        let original = inspector_nodes_archive(nodes).await;
         let path = PathBuf::from("/project/map-strings.gdd.zip");
         let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
         let (map, split, reader) = item.read_with(window, |item, _| {
@@ -27700,7 +27729,7 @@ pub(crate) mod tests {
                 .nodes
                 .iter()
                 .enumerate()
-                .find(|(_, node)| node.can_choose_reader())
+                .find(|(_, node)| node.reader_input_index() == Some(1))
                 .expect("Map String");
             let split = form
                 .nodes
@@ -27710,7 +27739,10 @@ pub(crate) mod tests {
             let reader = form
                 .nodes
                 .iter()
-                .position(|node| map.reader_source_value(node).is_some())
+                .position(|node| {
+                    map.reader_source_value(node).is_some()
+                        && node.string_inputs().is_empty() != reverse
+                })
                 .expect("Read String");
             (index, split, reader)
         });
@@ -27721,7 +27753,8 @@ pub(crate) mod tests {
             match map {
                 0 => "GRAPHITE-GDD-NODE-COPY-ITEM-0",
                 1 => "GRAPHITE-GDD-NODE-COPY-ITEM-1",
-                _ => "GRAPHITE-GDD-NODE-COPY-ITEM-2",
+                2 => "GRAPHITE-GDD-NODE-COPY-ITEM-2",
+                _ => "GRAPHITE-GDD-NODE-COPY-ITEM-3",
             },
         );
         paint(window);
@@ -27732,7 +27765,8 @@ pub(crate) mod tests {
             match split {
                 0 => "GRAPHITE-GDD-STRING-SOURCE-0",
                 1 => "GRAPHITE-GDD-STRING-SOURCE-1",
-                _ => "GRAPHITE-GDD-STRING-SOURCE-2",
+                2 => "GRAPHITE-GDD-STRING-SOURCE-2",
+                _ => "GRAPHITE-GDD-STRING-SOURCE-3",
             },
         );
         paint(window);
@@ -27743,7 +27777,8 @@ pub(crate) mod tests {
             match reader {
                 0 => "GRAPHITE-GDD-STRING-READER-0",
                 1 => "GRAPHITE-GDD-STRING-READER-1",
-                _ => "GRAPHITE-GDD-STRING-READER-2",
+                2 => "GRAPHITE-GDD-STRING-READER-2",
+                _ => "GRAPHITE-GDD-STRING-READER-3",
             },
         );
         paint(window);
@@ -27760,7 +27795,14 @@ pub(crate) mod tests {
             let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
                 panic!("Map preview")
             };
-            assert_eq!(text, r#"["π","","β"]"#);
+            assert_eq!(
+                text,
+                if reverse {
+                    r#"["aπ","","👩‍💻β"]"#
+                } else {
+                    r#"["πa","","β👩‍💻"]"#
+                }
+            );
             assert!(item.is_dirty(cx));
         });
         assert_eq!(
