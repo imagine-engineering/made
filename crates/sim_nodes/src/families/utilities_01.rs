@@ -1,17 +1,25 @@
 use crate::{
-    NATIVE_NODE_CONTRACT_SCHEMA_VERSION, NativeCachePolicy, NativeEffectClass,
-    NativeInputDescriptor, NativeNode, NativeNodeBinding, NativeNodeBindingsFactory,
-    NativeNodeContext, NativeNodeContractError, NativeNodeDescriptor, NativeNodeFailure,
-    NativeNodeFailureKind, NativeNodeOutcome, NativeNodePresentation, NativeOutputDescriptor,
-    NativePortCardinality, NativePrimitive, NativeValue, built_in_source_schema,
+    NATIVE_NODE_CONTRACT_SCHEMA_VERSION, NativeCachePolicy, NativeEffectClass, NativeHandleKind,
+    NativeHandleStoreError, NativeHandleType, NativeInputDescriptor, NativeInputRequirement,
+    NativeNode, NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext,
+    NativeNodeContractError, NativeNodeDescriptor, NativeNodeFailure, NativeNodeFailureKind,
+    NativeNodeOutcome, NativeNodePresentation, NativeOutputDescriptor, NativePortCardinality,
+    NativePrimitive, NativeStoredPayload, NativeValue, built_in_source_schema,
     native_value_type_for_output_schema, native_value_types_for_input_schema,
     text_format::{python_unicode_15_decimal_digit, quoted},
 };
 use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use sim_tensor::NativeTensorRole;
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const NODE_DESCRIPTOR_IDS: &[&str] =
-    &["ColorToRGBInt", "ComfyNumberConvert", "ResolutionSelector"];
+pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
+    "ColorToRGBInt",
+    "ComfyNumberConvert",
+    "CurveEditor",
+    "ImageHistogram",
+    "ResolutionSelector",
+];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
 const INVALID_COLOR_MESSAGE: &str = "Color must be in format #RRGGBB";
 
@@ -30,6 +38,8 @@ pub(crate) const ASPECT_RATIOS: &[(&str, f64, f64)] = &[
 enum Utility {
     ColorPicker,
     NumberConvert,
+    CurveEditor,
+    ImageHistogram,
     ResolutionSelector,
 }
 
@@ -37,6 +47,8 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
     [
         Utility::ColorPicker,
         Utility::NumberConvert,
+        Utility::CurveEditor,
+        Utility::ImageHistogram,
         Utility::ResolutionSelector,
     ]
     .into_iter()
@@ -47,11 +59,11 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
 fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContractError> {
     let catalog = built_in_source_schema(node.class_type())
         .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
-    let (input_names, output_names, aliases): (&[&str], _, &[&str]) = match node {
-        Utility::ColorPicker => (&["color"], ["rgb_int", "hex"], &[]),
+    let (input_names, output_names, aliases): (&[&str], &[&str], &[&str]) = match node {
+        Utility::ColorPicker => (&["color"], &["rgb_int", "hex"], &[]),
         Utility::NumberConvert => (
             &["value"],
-            ["FLOAT", "INT"],
+            &["FLOAT", "INT"],
             &[
                 "int to float",
                 "float to int",
@@ -64,9 +76,15 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 "bool to int",
             ],
         ),
+        Utility::CurveEditor => (&["curve", "histogram"], &["curve"], &[]),
+        Utility::ImageHistogram => (
+            &["image"],
+            &["rgb", "luminance", "red", "green", "blue"],
+            &[],
+        ),
         Utility::ResolutionSelector => (
             &["aspect_ratio", "megapixels", "multiple"],
-            ["width", "height"],
+            &["width", "height"],
             &[],
         ),
     };
@@ -74,24 +92,29 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
         .iter()
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
-    let output_names = output_names.map(str::to_owned);
+    let output_names = output_names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
     let source_schema = catalog
         .bind_execution_ports(&input_names, &[], &output_names)
         .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
     let inputs = source_schema
         .inputs
         .iter()
-        .map(|input| {
+        .zip(&catalog.inputs)
+        .map(|(input, source)| {
             Ok(NativeInputDescriptor {
                 name: input.name.clone(),
                 accepted_types: native_value_types_for_input_schema(input).map_err(|error| {
                     NativeNodeContractError::InvalidSourceSchema(error.to_string())
                 })?,
-                required: true,
+                required: source.requirement == NativeInputRequirement::Required,
                 hidden: false,
                 lazy: false,
                 cardinality: NativePortCardinality::Scalar,
-                allows_literal: true,
+                allows_literal: !matches!(node, Utility::ImageHistogram)
+                    && input.name != "histogram",
             })
         })
         .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
@@ -137,7 +160,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 }
                 _ => catalog.presentation.description.unwrap_or_default(),
             },
-            output_names: Vec::from(output_names),
+            output_names,
             search_aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
             is_deprecated: false,
             is_experimental: false,
@@ -151,6 +174,8 @@ impl NativeNode for Utility {
         match self {
             Self::ColorPicker => "ColorToRGBInt",
             Self::NumberConvert => "ComfyNumberConvert",
+            Self::CurveEditor => "CurveEditor",
+            Self::ImageHistogram => "ImageHistogram",
             Self::ResolutionSelector => "ResolutionSelector",
         }
     }
@@ -159,6 +184,7 @@ impl NativeNode for Utility {
         match self {
             Self::ColorPicker => "source-61e37fc0-v1",
             Self::NumberConvert => "source-3249f74c-v1",
+            Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
             Self::ResolutionSelector => "source-2c6ca2d3-v1",
         }
     }
@@ -166,53 +192,188 @@ impl NativeNode for Utility {
     fn execute<'a>(
         &'a self,
         context: NativeNodeContext,
-        mut inputs: BTreeMap<String, NativeValue>,
+        inputs: BTreeMap<String, NativeValue>,
     ) -> BoxFuture<'a, Result<NativeNodeOutcome, NativeNodeFailure>> {
         Box::pin(async move {
             let check_cancellation = || {
-                context.cancellation.check().map_err(|_| NativeNodeFailure {
-                    code: "execution_interrupted".to_owned(),
-                    message: format!("{} execution was interrupted", self.class_type()),
-                    kind: NativeNodeFailureKind::Interrupted,
-                    retryable: false,
-                })
+                context
+                    .cancellation
+                    .check()
+                    .map_err(|_| interrupted(self.class_type()))
             };
             check_cancellation()?;
-            let mut take = |name: &str| match inputs.remove(name) {
-                Some(NativeValue::Primitive { value }) => Ok(value),
-                _ => Err(invalid(format!("Expected a primitive input for {name}"))),
-            };
-            let outputs = match self {
-                Self::ColorPicker => {
-                    let NativePrimitive::String(color) = take("color")? else {
-                        return Err(invalid(INVALID_COLOR_MESSAGE));
-                    };
-                    let rgb = parse_color(&color).ok_or_else(|| invalid(INVALID_COLOR_MESSAGE))?;
-                    [
-                        NativePrimitive::Integer(rgb),
-                        NativePrimitive::String(color),
-                    ]
-                }
-                Self::NumberConvert => convert_number(take("value")?)?,
-                Self::ResolutionSelector => resolution(
-                    take("aspect_ratio")?,
-                    take("megapixels")?,
-                    take("multiple")?,
-                )?,
-            };
-            if !inputs.is_empty() {
-                return Err(invalid("Unexpected utility inputs"));
-            }
+            let outcome = self.evaluate(&context, inputs)?;
             check_cancellation()?;
-            Ok(NativeNodeOutcome::Values {
-                outputs: outputs
-                    .into_iter()
-                    .map(|value| NativeValue::Primitive { value })
-                    .collect(),
-                ui: None,
-                effects: Vec::new(),
-            })
+            Ok(outcome)
         })
+    }
+}
+
+impl Utility {
+    fn evaluate(
+        &self,
+        context: &NativeNodeContext,
+        mut inputs: BTreeMap<String, NativeValue>,
+    ) -> Result<NativeNodeOutcome, NativeNodeFailure> {
+        let mut take = |name: &str| match inputs.remove(name) {
+            Some(NativeValue::Primitive { value }) => Ok(value),
+            _ => Err(invalid(format!("Expected a primitive input for {name}"))),
+        };
+        let outputs = match self {
+            Self::ImageHistogram => return image_histogram(context, inputs),
+            Self::CurveEditor => return curve_editor(inputs),
+            Self::ColorPicker => {
+                let NativePrimitive::String(color) = take("color")? else {
+                    return Err(invalid(INVALID_COLOR_MESSAGE));
+                };
+                let rgb = parse_color(&color).ok_or_else(|| invalid(INVALID_COLOR_MESSAGE))?;
+                [
+                    NativePrimitive::Integer(rgb),
+                    NativePrimitive::String(color),
+                ]
+            }
+            Self::NumberConvert => convert_number(take("value")?)?,
+            Self::ResolutionSelector => resolution(
+                take("aspect_ratio")?,
+                take("megapixels")?,
+                take("multiple")?,
+            )?,
+        };
+        if !inputs.is_empty() {
+            return Err(invalid("Unexpected utility inputs"));
+        }
+        Ok(NativeNodeOutcome::Values {
+            outputs: outputs
+                .into_iter()
+                .map(|value| NativeValue::Primitive { value })
+                .collect(),
+            ui: None,
+            effects: Vec::new(),
+        })
+    }
+}
+
+fn curve_editor(
+    mut inputs: BTreeMap<String, NativeValue>,
+) -> Result<NativeNodeOutcome, NativeNodeFailure> {
+    let curve = inputs
+        .remove("curve")
+        .ok_or_else(|| invalid("Missing curve"))?;
+    let parsed = crate::generated_image_shader_01::parse_curve(&curve)?;
+    let ui = match inputs.remove("histogram") {
+        None => None,
+        Some(NativeValue::PreservedUnknown {
+            type_name,
+            value: Value::Array(counts),
+        }) if type_name == "HISTOGRAM" => Some(json!({"histogram": counts})),
+        _ => return Err(invalid("Expected a HISTOGRAM array")),
+    };
+    if !inputs.is_empty() {
+        return Err(invalid("Unexpected Curve Editor inputs"));
+    }
+    let interpolation = if parsed.linear {
+        "linear"
+    } else {
+        "monotone_cubic"
+    };
+    Ok(NativeNodeOutcome::Values {
+        outputs: vec![NativeValue::PreservedUnknown {
+            type_name: "CURVE".to_owned(),
+            value: json!({"points": parsed.points, "interpolation": interpolation}),
+        }],
+        ui,
+        effects: Vec::new(),
+    })
+}
+
+fn image_histogram(
+    context: &NativeNodeContext,
+    inputs: BTreeMap<String, NativeValue>,
+) -> Result<NativeNodeOutcome, NativeNodeFailure> {
+    let Some(NativeValue::Handle { value: handle }) = inputs.get("image") else {
+        return Err(invalid("Image Histogram requires an IMAGE"));
+    };
+    if inputs.len() != 1 {
+        return Err(invalid("Unexpected Image Histogram inputs"));
+    }
+    let expected = NativeHandleType::new(NativeHandleKind::Image, "IMAGE")
+        .map_err(|error| invalid(error.to_string()))?;
+    let resolved = context
+        .handle_store()
+        .resolve(handle, &expected, &context.cancellation)
+        .map_err(|error| match error {
+            NativeHandleStoreError::Cancelled => interrupted("ImageHistogram"),
+            _ => NativeNodeFailure {
+                code: "invalid_image_handle".to_owned(),
+                ..invalid(error.to_string())
+            },
+        })?;
+    let NativeStoredPayload::Tensor(tensor) = resolved.as_ref() else {
+        return Err(invalid("Expected an IMAGE tensor"));
+    };
+    let image = tensor
+        .image()
+        .filter(|_| tensor.role() == NativeTensorRole::Image)
+        .ok_or_else(|| invalid("Image Histogram requires an IMAGE tensor"))?;
+    let (batch, height, width, channels) = image
+        .dimensions()
+        .map_err(|error| invalid(error.to_string()))?;
+    if batch == 0 || channels < 3 {
+        return Err(invalid("Image Histogram requires at least one RGB frame"));
+    }
+    let frame_length = height
+        .checked_mul(width)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .and_then(|length| usize::try_from(length).ok())
+        .ok_or_else(|| invalid("Image dimensions overflow"))?;
+    // The source samples only the first frame and ignores any alpha channel.
+    let frame = image
+        .as_f32_slice()
+        .map_err(|error| invalid(error.to_string()))?
+        .get(..frame_length)
+        .ok_or_else(|| invalid("Missing image frame"))?;
+    let mut red = [0u64; 256];
+    let mut green = [0u64; 256];
+    let mut blue = [0u64; 256];
+    let mut luminance = [0u64; 256];
+    let bin = |value: f32| usize::from((value * 255.0) as u8);
+    let channels = usize::try_from(channels).map_err(|_| invalid("Channel count overflow"))?;
+    for (index, pixel) in frame.chunks_exact(channels).enumerate() {
+        if index % 4096 == 0 {
+            context
+                .cancellation
+                .check()
+                .map_err(|_| interrupted("ImageHistogram"))?;
+        }
+        let [red_value, green_value, blue_value, ..] = pixel else {
+            return Err(invalid("Incomplete RGB pixel"));
+        };
+        red[bin(*red_value)] += 1;
+        green[bin(*green_value)] += 1;
+        blue[bin(*blue_value)] += 1;
+        luminance[bin(0.2126 * red_value + 0.7152 * green_value + 0.0722 * blue_value)] += 1;
+    }
+    let composite = std::array::from_fn(|index| (red[index] + green[index] + blue[index]) / 3);
+    let outputs = [composite, luminance, red, green, blue]
+        .into_iter()
+        .map(|counts| NativeValue::PreservedUnknown {
+            type_name: "HISTOGRAM".to_owned(),
+            value: Value::Array(counts.into_iter().map(Value::from).collect()),
+        })
+        .collect();
+    Ok(NativeNodeOutcome::Values {
+        outputs,
+        ui: None,
+        effects: Vec::new(),
+    })
+}
+
+fn interrupted(name: &str) -> NativeNodeFailure {
+    NativeNodeFailure {
+        code: "execution_interrupted".to_owned(),
+        message: format!("{name} execution was interrupted"),
+        kind: NativeNodeFailureKind::Interrupted,
+        retryable: false,
     }
 }
 

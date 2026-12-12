@@ -8896,3 +8896,285 @@ fn verify_utility_workflow(
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct CurveReference {
+    histograms: Vec<HistogramReference>,
+    curves: Vec<CurveCase>,
+}
+
+#[derive(Deserialize)]
+struct HistogramReference {
+    shape: [u64; 4],
+    pixels: Vec<f32>,
+    bins: [BTreeMap<usize, u64>; 5],
+}
+
+#[derive(Deserialize)]
+struct CurveCase {
+    input: Value,
+    points: Value,
+    class: String,
+    lut: Vec<f32>,
+}
+
+fn curve_reference() -> Result<CurveReference, Box<dyn Error>> {
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/curve-utilities-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "8a2fadf2282eac64279c2d0f17accc4a2596d6477679a45c51b1d037d444932d"
+    );
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+#[test]
+fn task679_histograms_and_curve_ui_match_source() -> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let histogram = registry
+        .node("ImageHistogram")
+        .ok_or("missing Image Histogram")?;
+    let editor = registry.node("CurveEditor").ok_or("missing Curve Editor")?;
+    let reference = curve_reference()?;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(1024 * 1024)?;
+    let generation = NativeHandleStoreGeneration::with_capacities(8, 1024 * 1024)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67905));
+    let store = generation.handle_store_for_attempt(attempt);
+    let context = |name: &str, cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67906)),
+            attempt,
+            NodeId(name.to_owned()),
+            cancellation,
+            authority.authorize_workspace(1024 * 1024)?,
+            store.clone(),
+        )?)
+    };
+    let curve_input = |value: Value| NativeValue::PreservedUnknown {
+        type_name: "CURVE".to_owned(),
+        value,
+    };
+    for case in &reference.histograms {
+        let cancellation = CancellationToken::default();
+        let execution = backend.execution_context(
+            StreamId::DEFAULT,
+            authority.authorize_workspace(1024 * 1024)?,
+            &cancellation,
+        );
+        let [batch, height, width, channels] = case.shape;
+        let image = ImageTensor::from_f32(
+            &backend,
+            &execution,
+            batch,
+            height,
+            width,
+            channels,
+            &case.pixels,
+        )?;
+        let handle = store.publish(
+            NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                NativeTensorRole::Image,
+                image,
+            )?)),
+            &cancellation,
+        )?;
+        let inputs = BTreeMap::from([("image".to_owned(), NativeValue::Handle { value: handle })]);
+        let result = smol::block_on(
+            histogram.execute(context("histogram", cancellation.clone())?, inputs.clone()),
+        )?;
+        result.validate()?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result
+        else {
+            return Err("histogram produced no values".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        assert_eq!(outputs.len(), case.bins.len());
+        for (value, expected) in outputs.iter().zip(&case.bins) {
+            let counts = (0..256)
+                .map(|index| expected.get(&index).copied().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                value,
+                &NativeValue::PreservedUnknown {
+                    type_name: "HISTOGRAM".to_owned(),
+                    value: json!(counts)
+                }
+            );
+            let inputs = BTreeMap::from([
+                ("curve".to_owned(), curve_input(json!([[1, 0], [0, 1]]))),
+                ("histogram".to_owned(), value.clone()),
+            ]);
+            let result =
+                smol::block_on(editor.execute(context("editor", cancellation.clone())?, inputs))?;
+            result.validate()?;
+            let NativeNodeOutcome::Values {
+                outputs,
+                ui,
+                effects,
+            } = result
+            else {
+                return Err("curve produced no values".into());
+            };
+            assert_eq!(ui, Some(json!({"histogram": counts})));
+            assert_eq!(
+                outputs,
+                [curve_input(
+                    json!({"points":[[0.0,1.0],[1.0,0.0]],"interpolation":"monotone_cubic"})
+                )]
+            );
+            assert!(effects.is_empty());
+        }
+        assert!(cancellation.cancel());
+        let failure =
+            smol::block_on(histogram.execute(context("histogram", cancellation)?, inputs))
+                .expect_err("cancelled histogram");
+        assert_eq!(failure.kind, NativeNodeFailureKind::Interrupted);
+    }
+    for case in &reference.curves {
+        let inputs = BTreeMap::from([("curve".to_owned(), curve_input(case.input.clone()))]);
+        let result = smol::block_on(
+            editor.execute(context("editor", CancellationToken::default())?, inputs),
+        )?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result
+        else {
+            return Err("curve produced no values".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        let interpolation = match case.class.as_str() {
+            "LinearCurve" => "linear",
+            "MonotoneCubicCurve" => "monotone_cubic",
+            _ => return Err("unsupported curve reference".into()),
+        };
+        assert_eq!(
+            outputs,
+            [curve_input(
+                json!({"points":case.points,"interpolation":interpolation})
+            )]
+        );
+    }
+    let cancelled = CancellationToken::default();
+    assert!(cancelled.cancel());
+    let malformed = BTreeMap::from([("curve".to_owned(), curve_input(json!([[1.0]])))]);
+    let failure = smol::block_on(editor.execute(context("editor", cancelled)?, malformed.clone()))
+        .expect_err("cancelled editor");
+    assert_eq!(failure.kind, NativeNodeFailureKind::Interrupted);
+    let failure =
+        smol::block_on(editor.execute(context("editor", CancellationToken::default())?, malformed))
+            .expect_err("missing y coordinate");
+    assert_eq!(failure.code, "invalid_node_inputs");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct CurveProbe(Vec<f32>);
+
+impl sim_tensor::NativeShaderExecutor for CurveProbe {
+    fn configuration_identity(&self) -> String {
+        "task679-curve-probe".to_owned()
+    }
+
+    fn execute(
+        &self,
+        request: &sim_tensor::NativeShaderRequest,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<sim_tensor::NativeShaderResult, sim_tensor::NativeShaderError> {
+        assert_eq!(request.curves.as_slice(), std::slice::from_ref(&self.0));
+        let image = ImageTensor::from_f32(backend, context, 1, 1, 2, 4, &[0.5; 8])?;
+        Ok(sim_tensor::NativeShaderResult {
+            outputs: vec![image; sim_tensor::MAX_SHADER_OUTPUTS],
+            pass_count: 1,
+        })
+    }
+}
+
+#[test]
+fn task679_curve_reaches_shader_through_persisted_graph_and_cache() -> Result<(), Box<dyn Error>> {
+    let input = encode_png_frame(
+        &[0.25, 0.5, 0.75, 1.0, 0.0, 0.5],
+        1,
+        1,
+        2,
+        3,
+        0,
+        &BTreeMap::new(),
+        PngLimits::default(),
+    )?;
+    let assets = BTreeMap::from([("fixture.png".to_owned(), input)]);
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(128 * 1024 * 1024)?;
+    let backend = Arc::new(backend);
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let mut workflow: Value = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/curve-utilities-workflow.json"
+    ))?;
+    for case in curve_reference()?.curves {
+        *workflow
+            .pointer_mut("/nodes/2/widgets_values/0")
+            .ok_or("missing curve literal")? = case.input;
+        let document = sim_runtime::WorkflowFormatDocument::parse(&serde_json::to_vec(&workflow)?)?;
+        assert!(document.validation_issues().is_empty());
+        let submission = graph_to_prompt(&document, &frontend, "task679-curve")?;
+        let plan = compile_generated_native_prompt(submission, None)?;
+        let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        persisted.validate_integrity()?;
+        let executor = || -> Result<_, Box<dyn Error>> {
+            Ok(NativeImageExecutor::new_with_generated_registry(
+                PROFILE_ID,
+                assets.clone(),
+                true,
+                backend.clone(),
+            )?
+            .with_shader_executor(Arc::new(CurveProbe(case.lut.clone()))))
+        };
+        let run = |executor: &NativeImageExecutor, attempt| {
+            Ok::<_, Box<dyn Error>>(executor.execute_blocking(
+                &persisted,
+                AttemptId(Uuid::from_u128(attempt)),
+                CancellationToken::default(),
+                0,
+                authority.authorize_workspace(64 * 1024 * 1024)?,
+            )?)
+        };
+        let first_executor = executor()?;
+        let first = run(&first_executor, 0x67940)?;
+        assert_eq!(
+            first.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            first.report.error
+        );
+        let cached = run(&first_executor, 0x67941)?;
+        let recovered = run(&executor()?, 0x67942)?;
+        assert!(cached.report.cache_hits > first.report.cache_hits);
+        for execution in [first, cached, recovered] {
+            assert_eq!(
+                execution.report.state,
+                AttemptState::Succeeded,
+                "{:?}",
+                execution.report.error
+            );
+            let histogram = execution
+                .report
+                .outputs
+                .get(&NodeId::from("2"))
+                .and_then(|values| values.get(1))
+                .ok_or("missing luminance")?;
+            let NativeValue::PreservedUnknown { value, .. } = histogram else {
+                return Err("wrong luminance type".into());
+            };
+            assert_eq!(
+                execution.report.ui_outputs.get(&NodeId::from("3")),
+                Some(&json!({"histogram":value}))
+            );
+        }
+    }
+    Ok(())
+}

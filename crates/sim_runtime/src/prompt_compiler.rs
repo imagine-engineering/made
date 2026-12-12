@@ -587,7 +587,13 @@ fn compile_inputs(
                 mode: input.cardinality,
             }
         } else {
-            let native_value = native_literal(value, &input.accepted_types, input.cardinality);
+            // Unwrap only after link detection. A literal two-element array may
+            // otherwise be mistaken for a connection to a node.
+            let native_value = native_literal(
+                crate::unwrap_literal(value),
+                &input.accepted_types,
+                input.cardinality,
+            );
             if !input.allows_literal || native_value.is_none() {
                 return Err(PromptCompileError::InvalidLiteral {
                     node: node_id.clone(),
@@ -1913,6 +1919,53 @@ pub(crate) mod tests {
         assert!(matches!(
             provider_error,
             PromptCompileError::UnsupportedHiddenInput { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_arrays_are_literals_even_when_they_resemble_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut output = descriptor("Output", true)?;
+        output.inputs.push(input(
+            "curve",
+            NativeValueType::NamedPreservedUnknown("CURVE".to_owned()),
+            false,
+            NativePortCardinality::Scalar,
+            true,
+        )?);
+        let mut registry = NativeNodeRegistry::default();
+        registry.register_descriptor(output)?;
+        let compile = |value| {
+            PromptCompiler::new(&registry).compile(submission(BTreeMap::from([(
+                NodeId::from("out"),
+                PromptNode {
+                    class_type: "Output".to_owned(),
+                    inputs: BTreeMap::from([("curve".to_owned(), value)]),
+                    unknown: BTreeMap::new(),
+                },
+            )])))
+        };
+        for literal in [json!([[0, 1], [1, 0]]), json!(["missing", 0])] {
+            for type_name in [Some("CURVE"), None] {
+                let plan = compile(crate::wrap_literal(literal.clone(), type_name))?;
+                plan.validate_integrity()?;
+                assert_eq!(
+                    plan.nodes
+                        .get(&NodeId::from("out"))
+                        .and_then(|node| node.inputs.get("curve")),
+                    Some(&InputBinding::Literal {
+                        value: NativeValue::PreservedUnknown {
+                            type_name: "CURVE".to_owned(),
+                            value: literal.clone(),
+                        }
+                    })
+                );
+            }
+        }
+        assert!(matches!(
+            compile(json!(["missing", 0])),
+            Err(PromptCompileError::UnknownLink { .. })
         ));
         Ok(())
     }

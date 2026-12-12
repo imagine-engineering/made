@@ -419,12 +419,17 @@ fn exact_image_handle(value: &NativeValue) -> Result<&NativeOpaqueHandle, Native
     Ok(value)
 }
 
-fn curve_lut(value: &NativeValue) -> Result<Vec<f32>, NativeNodeFailure> {
+pub(crate) struct ParsedCurve {
+    pub(crate) points: Vec<(f64, f64)>,
+    pub(crate) linear: bool,
+}
+
+pub(crate) fn parse_curve(value: &NativeValue) -> Result<ParsedCurve, NativeNodeFailure> {
     let NativeValue::PreservedUnknown { type_name, value } = value else {
-        return Err(invalid_inputs("shader curve inputs must be CURVE values"));
+        return Err(invalid_inputs("curve inputs must be CURVE values"));
     };
     if type_name != "CURVE" {
-        return Err(invalid_inputs("shader curve inputs must use the CURVE type"));
+        return Err(invalid_inputs("curve inputs must use the CURVE type"));
     }
     let (points, interpolation) = match value {
         Value::Object(object) => (
@@ -453,7 +458,15 @@ fn curve_lut(value: &NativeValue) -> Result<Vec<f32>, NativeNodeFailure> {
         parsed.push((json_f64(x, "CURVE x")?, json_f64(y, "CURVE y")?));
     }
     parsed.sort_by(|left, right| left.0.total_cmp(&right.0));
-    let slopes = if interpolation == Some("linear") {
+    Ok(ParsedCurve {
+        points: parsed,
+        linear: interpolation == Some("linear"),
+    })
+}
+
+fn curve_lut(value: &NativeValue) -> Result<Vec<f32>, NativeNodeFailure> {
+    let ParsedCurve { points: parsed, linear } = parse_curve(value)?;
+    let slopes = if linear {
         None
     } else {
         Some(monotone_slopes(&parsed)?)
