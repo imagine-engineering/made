@@ -506,11 +506,28 @@ impl RustTestDiscoveryRunner for RelayCancellationDiscoveryRunner {
 }
 
 #[cfg(feature = "rust-tools-test")]
-fn relay_paged_profile() -> Vec<u8> {
+fn relay_paged_profile(source_root: &str) -> (Vec<u8>, Vec<u8>) {
     let mut profile: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../crates/language_tools/test_fixtures/profiling/macos-samply-0.13.1.json"
     ))
     .expect("captured profile fixture");
+    let mut symbols: serde_json::Value = serde_json::from_str(
+        &include_str!("../../../../crates/language_tools/test_fixtures/profiling/macos-samply-0.13.1.syms.json")
+            .replace("/fixture/", source_root),
+    )
+    .expect("captured symbols fixture");
+    if cfg!(target_os = "linux") {
+        // The Linux importer requires matching ELF build IDs in both halves of the pair.
+        for (libraries, field) in [
+            (&mut profile["libs"], "codeId"),
+            (&mut symbols["data"], "code_id"),
+        ] {
+            for library in libraries.as_array_mut().expect("fixture libraries") {
+                let id = library[field].as_str().expect("fixture code ID");
+                library[field] = serde_json::Value::from(format!("{id}12345678"));
+            }
+        }
+    }
     let thread = &mut profile["threads"][0];
     let old_frames = thread["frameTable"]["length"].as_u64().expect("frames") as usize;
     let old_functions = thread["funcTable"]["length"].as_u64().expect("functions") as usize;
@@ -547,7 +564,10 @@ fn relay_paged_profile() -> Vec<u8> {
         thread["samples"]["stack"][old_samples + index] = serde_json::json!(old_stacks + index);
         thread["samples"]["weight"][old_samples + index] = serde_json::json!(1);
     }
-    serde_json::to_vec(&profile).expect("bounded paged profile fixture")
+    (
+        serde_json::to_vec(&profile).expect("bounded paged profile fixture"),
+        serde_json::to_vec(&symbols).expect("symbols for paged profile"),
+    )
 }
 
 #[cfg(any(feature = "rust-tools-test", feature = "structured-execution-test"))]
@@ -1636,10 +1656,13 @@ async fn rust_tools_relay_enforces_guest_capability(
         })
         .await
         .expect("member profile task request reaches the authoritative host");
-    assert_eq!(
-        profile_task_mismatch.status,
-        proto::ProfileResultStatus::Mismatch as i32
-    );
+    // Linux refuses forwarded task bindings before reading their protocol version.
+    let expected = if cfg!(target_os = "linux") {
+        proto::ProfileResultStatus::Restricted
+    } else {
+        proto::ProfileResultStatus::Mismatch
+    };
+    assert_eq!(profile_task_mismatch.status, expected as i32);
     assert!(profile_task_mismatch.token.is_none());
     client_b
         .client()
@@ -1939,9 +1962,10 @@ async fn rust_tools_relay_enforces_guest_capability(
         );
     }
 
+    let (profile, symbols) = relay_paged_profile("/relay/");
     client_a
         .fs()
-        .insert_file("/relay/profile.json", relay_paged_profile())
+        .insert_file("/relay/profile.json", profile)
         .await;
     client_a
         .fs()
@@ -1949,12 +1973,7 @@ async fn rust_tools_relay_enforces_guest_capability(
         .await;
     client_a
         .fs()
-        .insert_file(
-            "/relay/profile.syms.json",
-            include_str!("../../../../crates/language_tools/test_fixtures/profiling/macos-samply-0.13.1.syms.json")
-                .replace("/fixture/", "/relay/")
-                .into_bytes(),
-        )
+        .insert_file("/relay/profile.syms.json", symbols)
         .await;
     executor.run_until_parked();
     let (profile_path, symbols_path) = project_a.read_with(cx_a, |project, cx| {
@@ -4163,18 +4182,14 @@ async fn rust_tools_relay_reports_missing_host_capabilities(
             }),
         )
         .await;
+    let (profile, symbols) = relay_paged_profile("/relay/");
     client_a
         .fs()
-        .insert_file("/relay/profile.json", relay_paged_profile())
+        .insert_file("/relay/profile.json", profile)
         .await;
     client_a
         .fs()
-        .insert_file(
-            "/relay/profile.syms.json",
-            include_str!("../../../../crates/language_tools/test_fixtures/profiling/macos-samply-0.13.1.syms.json")
-                .replace("/fixture/", "/relay/")
-                .into_bytes(),
-        )
+        .insert_file("/relay/profile.syms.json", symbols)
         .await;
     let project_a = client_a
         .build_local_project_with_trust("/relay", cx_a)
@@ -4595,6 +4610,38 @@ fn linux_coverage_relay_fixture() -> tempfile::TempDir {
 }
 
 #[cfg(all(feature = "rust-tools-test", target_os = "linux"))]
+async fn wait_for_coverage_inputs(
+    projects: &[(&gpui::Entity<project::Project>, &TestAppContext)],
+    edited_source_size: Option<u64>,
+    executor: &BackgroundExecutor,
+) {
+    // Sharing, trust and source changes start discovery on multiple peers. Those
+    // requests can supersede a producer's catalog just before coverage admission.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !projects.iter().all(|&(project, cx)| {
+        project.read_with(cx, |project, cx| {
+            project
+                .rust_test_provider_store()
+                .read(cx)
+                .discovery_idle_for_test()
+                && edited_source_size.is_none_or(|size| {
+                    project.visible_worktrees(cx).any(|tree| {
+                        tree.read(cx)
+                            .entry_for_path(rel_path("src/bin/held.rs"))
+                            .is_some_and(|entry| entry.size == size)
+                    })
+                })
+        })
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "coverage peers must finish scanning and discovery"
+        );
+        executor.timer(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(all(feature = "rust-tools-test", target_os = "linux"))]
 struct LinuxCoverageRelayProducer {
     project: gpui::Entity<project::Project>,
     transport: gpui::Entity<remote::RemoteClient>,
@@ -4692,6 +4739,33 @@ impl LinuxCoverageRelayProducer {
             })
             .await
             .expect("explicit trust on the independent producer");
+    }
+
+    async fn require_target(
+        &self,
+        member: &crate::test_server::TestClient,
+        project_id: u64,
+        name: &str,
+    ) {
+        // A new producer has its own Cargo catalog. Wait for discovery through the
+        // member's route before asking that producer to run the selected target.
+        let catalog = member
+            .client()
+            .request(proto::GetCargoWorkspace {
+                project_id,
+                request_id: 1,
+                worktree_ids: vec![self.worktree_id.to_proto()],
+            })
+            .await
+            .expect("load the producing workspace through the relay");
+        assert!(
+            catalog.workspaces.iter().any(|workspace| workspace
+                .members
+                .iter()
+                .any(|member| member.targets.iter().any(|target| target.name == name))),
+            "missing {name} on the producing host: {:?}",
+            catalog.failures
+        );
     }
 
     fn coverage_failures(&self) -> Vec<String> {
@@ -4852,6 +4926,16 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
         })
         .await
         .expect("explicit trust from the owner of the separate producer");
+    wait_for_coverage_inputs(
+        &[
+            (&project_host, cx_host),
+            (&project_owner, cx_owner),
+            (&project_other, cx_other),
+        ],
+        None,
+        &executor,
+    )
+    .await;
     let get_session = || proto::GetRustCoverageTaskSession {
         project_id,
         authorization: None,
@@ -4904,23 +4988,7 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
         authorization: None,
         preset_id: None,
     };
-    let catalog = owner
-        .client()
-        .request(proto::GetCargoWorkspace {
-            project_id,
-            request_id: 1,
-            worktree_ids: vec![worktree_id.to_proto()],
-        })
-        .await
-        .expect("authoritative Cargo catalog through the relay");
-    assert!(
-        catalog.workspaces.iter().any(|workspace| workspace
-            .members
-            .iter()
-            .any(|member| member.targets.iter().any(|target| target.name == "held"))),
-        "producing host must catalogue the held target: {:?}",
-        catalog.failures
-    );
+    producer.require_target(&owner, project_id, "held").await;
     let pending = executor.spawn(owner.client().request(run(101, &owner_token, "held")));
     let marker = fixture.path().join("target/started");
     let (child, pending) = await_relay_coverage_start(pending, &marker, &producer, &executor).await;
@@ -5068,6 +5136,16 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
         ))
     );
 
+    wait_for_coverage_inputs(
+        &[
+            (&project_host, cx_host),
+            (&rejoined, cx_owner),
+            (&project_other, cx_other),
+        ],
+        None,
+        &executor,
+    )
+    .await;
     let provider = project_other.read_with(cx_other, |project, _| {
         project.rust_coverage_provider_store().clone()
     });
@@ -5119,13 +5197,32 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
     let held_source = fixture.path().join("src/bin/held.rs");
     let previous =
         std::fs::read_to_string(&held_source).expect("read the mapped source before the edit");
-    std::fs::write(held_source, format!("// changed after launch\n{previous}"))
-        .expect("edit the mapped producing source");
+    let edited = format!("// changed after launch\n{previous}");
+    std::fs::write(held_source, &edited).expect("edit the mapped producing source");
+    // Keep the real workload alive until the edit has crossed both relay hops.
+    wait_for_coverage_inputs(
+        &[
+            (&project_host, cx_host),
+            (&rejoined, cx_owner),
+            (&project_other, cx_other),
+        ],
+        Some(edited.len() as u64),
+        &executor,
+    )
+    .await;
     let release = fixture.path().join("target/release");
     std::fs::write(&release, "release").expect("complete the held workload");
     let result = futures::future::select(pending, executor.timer(Duration::from_secs(8))).await;
-    let futures::future::Either::Left((Ok(stale), _)) = result else {
-        panic!("the edited source must receive a typed stale result");
+    let stale = match result {
+        futures::future::Either::Left((reply, _)) => {
+            reply.expect("the edited source must receive a typed stale result")
+        }
+        futures::future::Either::Right(_) => {
+            panic!(
+                "timed out awaiting the stale result: {:?}",
+                producer.coverage_failures()
+            )
+        }
     };
     assert_eq!(
         stale.outcome,
@@ -5143,10 +5240,10 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
             call.unshare_project(project_host.clone(), cx)
         })
         .expect("retire the project host's share");
-    assert!(matches!(
-        futures::future::select(pending, executor.timer(Duration::from_secs(8))).await,
-        futures::future::Either::Left((Err(_), _))
-    ));
+    match futures::future::select(pending, executor.timer(Duration::from_secs(8))).await {
+        futures::future::Either::Left((Err(_), _)) => {}
+        result => panic!("unsharing must retire the pending Coverage Task: {result:?}"),
+    }
     wait_for_relay_coverage_child_to_stop(child, &executor).await;
     drop(project_owner);
     drop(project_other);
@@ -5322,23 +5419,13 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_replaces_p
         .await;
     }
     original.trust(cx_host).await;
-    let catalog = member
-        .client()
-        .request(proto::GetCargoWorkspace {
-            project_id: original_id,
-            request_id: 1,
-            worktree_ids: vec![original.worktree_id.to_proto()],
-        })
-        .await
-        .expect("find the original producing workspace");
-    assert!(
-        catalog.workspaces.iter().any(|workspace| workspace
-            .members
-            .iter()
-            .any(|member| member.targets.iter().any(|target| target.name == "held"))),
-        "{:?}",
-        catalog.failures
-    );
+    wait_for_coverage_inputs(
+        &[(&original.project, cx_host), (&original_member, cx_member)],
+        None,
+        &executor,
+    )
+    .await;
+    original.require_target(&member, original_id, "held").await;
     let original_token = token(
         member
             .client()
@@ -5392,6 +5479,13 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_replaces_p
         ))
     );
 
+    wait_for_coverage_inputs(
+        &[(&original.project, cx_host), (&original_member, cx_member)],
+        None,
+        &executor,
+    )
+    .await;
+    original.require_target(&member, original_id, "held").await;
     std::fs::remove_file(&marker).expect("clear the workload marker after revoking trust");
     let pending = executor.spawn(member.client().request(original_run(2)));
     let (child, pending) = await_relay_coverage_start(pending, &marker, &original, &executor).await;
@@ -5441,6 +5535,18 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_replaces_p
         true,
         cx_member,
     );
+    wait_for_coverage_inputs(
+        &[
+            (&replacement.project, cx_host),
+            (&replacement_member, cx_member),
+        ],
+        None,
+        &executor,
+    )
+    .await;
+    replacement
+        .require_target(&member, replacement_id, "short")
+        .await;
     let replacement_token = token(
         member
             .client()
@@ -5560,6 +5666,12 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_replaces_p
         ),
     ] {
         let control_fixture = linux_coverage_relay_fixture();
+        if compatibility == CompatibilityHost::BeforeNamedPresets {
+            // This older producer can start a background Cargo check while sharing.
+            // Index its ignored output root before admitting the default run.
+            std::fs::create_dir(control_fixture.path().join("target"))
+                .expect("prepare the earlier producer's build directory");
+        }
         std::fs::write(
             control_fixture.path().join("src/bin/short.rs"),
             "fn main() { std::fs::write(\"started\", \"\").expect(\"announce workload\"); }\n",
@@ -5669,6 +5781,13 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_replaces_p
             );
         }
         if named {
+            wait_for_coverage_inputs(
+                &[(&control.project, cx_host), (&remote, cx_member)],
+                None,
+                &executor,
+            )
+            .await;
+            control.require_target(&member, project_id, "short").await;
             let (_, default) = provider
                 .update(cx_member, |provider, cx| {
                     provider.start_native_cargo_coverage(source_selection(control.worktree_id), cx)
@@ -5973,14 +6092,10 @@ async fn run_separate_enabled_host_tools(
         "missing enabled host state: {server_state_dir:?}"
     );
     let fixture = tempfile::tempdir_in("/private/tmp").expect("create remote profile fixture");
-    std::fs::write(fixture.path().join("profile.json"), relay_paged_profile())
-        .expect("write paged profile");
-    std::fs::write(
-        fixture.path().join("profile.syms.json"),
-        include_str!("../../../../crates/language_tools/test_fixtures/profiling/macos-samply-0.13.1.syms.json")
-            .replace("/fixture/", &format!("{}/", fixture.path().display())),
-    )
-    .expect("write profile symbols");
+    let (profile, symbols) = relay_paged_profile(&format!("{}/", fixture.path().display()));
+    std::fs::write(fixture.path().join("profile.json"), profile).expect("write paged profile");
+    std::fs::write(fixture.path().join("profile.syms.json"), symbols)
+        .expect("write profile symbols");
     std::fs::write(fixture.path().join("workload.rs"), "fn leaf() {}\n")
         .expect("write mapped source");
     std::fs::create_dir(fixture.path().join("src")).expect("create Cargo source directory");
