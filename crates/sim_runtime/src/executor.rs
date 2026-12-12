@@ -4110,6 +4110,7 @@ pub struct ExecutionEngine {
     shader_executor: Option<Arc<dyn NativeShaderExecutor>>,
     ltxv_preprocess_service: Option<Arc<dyn NativeLtxvPreprocessService>>,
     webm_encode_service: Option<Arc<dyn NativeWebmEncodeService>>,
+    video_decode_service: Option<Arc<dyn sim_nodes::execution::NativeVideoDecodeService>>,
     component_h264_mp4_backing_service: Option<Arc<dyn NativeComponentH264Mp4BackingService>>,
     asset_resolvers: Option<Arc<NativeAssetResolverRegistry>>,
     worker_assets: BTreeMap<NodeId, Arc<dyn sim_nodes::NativeAssetResolver>>,
@@ -4179,6 +4180,7 @@ impl ExecutionEngine {
             shader_executor: None,
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             asset_resolvers: None,
             worker_assets: BTreeMap::new(),
@@ -4240,6 +4242,14 @@ impl ExecutionEngine {
 
     pub fn with_webm_encode_service(mut self, service: Arc<dyn NativeWebmEncodeService>) -> Self {
         self.webm_encode_service = Some(service);
+        self
+    }
+
+    pub(crate) fn with_video_decode_service(
+        mut self,
+        service: Arc<dyn sim_nodes::execution::NativeVideoDecodeService>,
+    ) -> Self {
+        self.video_decode_service = Some(service);
         self
     }
 
@@ -4739,6 +4749,11 @@ impl ExecutionEngine {
         if let Some(webm_encode) = &self.webm_encode_service {
             services = services
                 .with_webm_encode(webm_encode.clone())
+                .map_err(|error| ExecutionError::Effect(error.to_string()))?;
+        }
+        if let Some(decoder) = &self.video_decode_service {
+            services = services
+                .with_video_decode(decoder.clone())
                 .map_err(|error| ExecutionError::Effect(error.to_string()))?;
         }
         if let Some(component_h264_mp4_backing) = &self.component_h264_mp4_backing_service {

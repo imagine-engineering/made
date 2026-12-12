@@ -17144,8 +17144,22 @@ fn val_ownership_task563_video_demux_decode_001() -> Result<(), Box<dyn std::err
     assert_eq!(
         service.matches(".general_video_decode_service()").count(),
         0,
-        "Task563 decode port escaped the actor bundle before Task564"
+        "the codec actor must not initiate its own decode requests"
     );
+    let controller =
+        fs::read_to_string(root.join("crates/sim_runtime/src/native_execution_controller.rs"))?;
+    let worker = fs::read_to_string(root.join("crates/sim_worker/src/sim_worker.rs"))?;
+    let scenes = fs::read_to_string(root.join("crates/sim_nodes/src/families/three_d_01.rs"))?;
+    assert_eq!(
+        controller
+            .matches("services.general_video_decode_service()")
+            .count(),
+        1
+    );
+    assert_eq!(worker.matches(".with_video_decoder(services)").count(), 1);
+    assert!(scenes.contains("context.video_decode_service()?"));
+    assert!(scenes.contains("service.decode(request, &execution).await?"));
+    assert!(!scenes.contains("std::fs::"));
     let decode_service_start = service
         .find("impl NativeGeneralVideoDecodeService")
         .ok_or("general decode service implementation is absent")?;

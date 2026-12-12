@@ -421,10 +421,6 @@ pub enum NativeVideoCodecWorkerServicesError {
 }
 
 #[derive(Debug, Error)]
-#[allow(
-    dead_code,
-    reason = "retained actor-internal decode port is injected by the following Task564 adapter"
-)]
 pub(crate) enum NativeGeneralVideoDecodeServiceError {
     #[error("native general-video decode request was cancelled")]
     Cancelled,
@@ -439,20 +435,12 @@ pub(crate) enum NativeGeneralVideoDecodeServiceError {
 }
 
 #[derive(Clone)]
-#[allow(
-    dead_code,
-    reason = "retained actor-internal decode port is injected by the following Task564 adapter"
-)]
 pub(crate) struct NativeGeneralVideoDecodeService {
     proxy: NativeLtxvCodecRequestProxy,
     limits: NativeVideoDecodeLimits,
     configuration_sha256: String,
 }
 
-#[allow(
-    dead_code,
-    reason = "retained actor-internal decode port is injected by the following Task564 adapter"
-)]
 impl NativeGeneralVideoDecodeService {
     fn checked(proxy: NativeLtxvCodecRequestProxy, limits: NativeVideoDecodeLimits) -> Self {
         let mut digest = Sha256::new();
@@ -497,6 +485,51 @@ impl NativeGeneralVideoDecodeService {
     }
 }
 
+impl std::fmt::Debug for NativeGeneralVideoDecodeService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeGeneralVideoDecodeService")
+            .field("configuration_sha256", &self.configuration_sha256)
+            .finish_non_exhaustive()
+    }
+}
+
+impl sim_nodes::execution::NativeVideoDecodeService for NativeGeneralVideoDecodeService {
+    fn configuration_sha256(&self) -> &str {
+        self.configuration_sha256()
+    }
+    fn decode(
+        &self,
+        request: NativeVideoDecodeRequest,
+        context: &ExecutionContext<'_>,
+    ) -> BoxFuture<'static, Result<NativeDecodedVideo, sim_nodes::NativeNodeFailure>> {
+        self.decode(request, context)
+            .map(|result| {
+                result.map_err(|error| {
+                    use NativeGeneralVideoDecodeServiceError::*;
+                    let (code, retryable) = match error {
+                        Cancelled => ("interrupted", true),
+                        Busy => ("video_decode_busy", true),
+                        ResourceExhausted => ("video_decode_resource_exhausted", true),
+                        InvalidRequest => ("invalid_video", false),
+                        Unavailable => ("video_decode_unavailable", false),
+                    };
+                    sim_nodes::NativeNodeFailure {
+                        code: code.into(),
+                        message: error.to_string(),
+                        kind: if matches!(error, Cancelled) {
+                            sim_nodes::NativeNodeFailureKind::Interrupted
+                        } else {
+                            sim_nodes::NativeNodeFailureKind::Failure
+                        },
+                        retryable,
+                    }
+                })
+            })
+            .boxed()
+    }
+}
+
 fn admit_general_video_decode_request(
     encoded_byte_length: usize,
     limits: NativeVideoDecodeLimits,
@@ -515,10 +548,6 @@ pub struct NativeVideoCodecWorkerServices {
     ltxv_preprocess_service: Arc<dyn NativeLtxvPreprocessService>,
     webm_encode_service: Arc<dyn NativeWebmEncodeService>,
     component_h264_mp4_backing_service: Arc<dyn NativeComponentH264Mp4BackingService>,
-    #[allow(
-        dead_code,
-        reason = "retained actor-internal decode port is injected by the following Task564 adapter"
-    )]
     general_video_decode_service: NativeGeneralVideoDecodeService,
     cache_configuration_sha256: String,
     startup_resident_bytes: u64,
@@ -610,10 +639,6 @@ impl NativeVideoCodecWorkerServices {
         self.component_h264_mp4_backing_service.clone()
     }
 
-    #[allow(
-        dead_code,
-        reason = "retained actor-internal decode port is injected by the following Task564 adapter"
-    )]
     pub(crate) fn general_video_decode_service(&self) -> NativeGeneralVideoDecodeService {
         self.general_video_decode_service.clone()
     }
@@ -769,10 +794,6 @@ fn map_worker_actor_startup_error(
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "retained actor-internal decode port is injected by the following Task564 adapter"
-)]
 fn map_general_video_decode_service_error(
     error: NativeLtxvCodecThreadError,
 ) -> NativeGeneralVideoDecodeServiceError {

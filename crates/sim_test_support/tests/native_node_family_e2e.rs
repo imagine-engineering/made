@@ -13658,3 +13658,228 @@ fn task584_load_3d_seals_models_and_preserves_viewer_state() -> Result<(), Box<d
     }
     Ok(())
 }
+
+#[test]
+fn task584_load_3d_matches_captured_views_and_namespaces() -> Result<(), Box<dyn Error>> {
+    use sim_runtime::{
+        AssetNamespace, AssetRoots, AssetService, PermissionPolicy,
+        authorize_native_api_asset_reader, authorize_native_input_reader,
+    };
+    let reference: Value = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/viewport.json"
+    ))?;
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("input");
+    let temporary = directory.path().join("temporary");
+    for path in [
+        input.join("threed"),
+        temporary.join("threed"),
+        input.join("3d"),
+    ] {
+        std::fs::create_dir_all(path)?;
+    }
+    let model = [0., 0., 0., 0.2, 0.3, 0.4]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .chain([255, 128, 64, 255, 255, 128, 128, 128])
+        .collect::<Vec<_>>();
+    std::fs::write(input.join("3d/samples.splat"), &model)?;
+    let assets: BTreeMap<String, Vec<u8>> = serde_json::from_value(reference["assets"].clone())?;
+    for (selector, bytes) in &assets {
+        let (domain, name) = sim_media::scene_asset_selector(selector, false)?;
+        let path = if domain == "temp" { &temporary } else { &input };
+        std::fs::write(path.join(name), bytes)?;
+    }
+    let roots = AssetRoots::new(
+        PROFILE_ID.0.to_string(),
+        [
+            (AssetNamespace::Input, input),
+            (AssetNamespace::Temporary, temporary.clone()),
+        ],
+    )?;
+    let policy = PermissionPolicy::native_runtime_services(&roots.profile_id)?;
+    let authorization = authorize_native_api_asset_reader(&policy)?;
+    let input_only = authorize_native_input_reader(&roots.profile_id)?;
+    let service = Arc::new(std::sync::Mutex::new(AssetService::open(roots)?));
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let backend = Arc::new(backend);
+    let registry = generated_native_node_registry_projection(None)?;
+    let compile = |inputs: &Value, include_file: bool| -> Result<CompiledPlan, Box<dyn Error>> {
+        let mut prompt = json!({"1":{"class_type":"Load3D","inputs":inputs}});
+        for index in [0, 1, 2, 3, 4, 7] {
+            prompt[format!("preview{index}")] =
+                json!({"class_type":"PreviewAny","inputs":{"source":["1",index]}});
+        }
+        if include_file {
+            prompt["2"] = json!({"class_type":"File3DToSplat","inputs":{"model_3d":["1",6]}});
+            prompt["3"] = json!({"class_type":"GetSplatCount","inputs":{"splat":["2",0]}});
+            prompt["4"] = json!({"class_type":"PreviewAny","inputs":{"source":["3",1]}});
+            prompt["5"] = json!({"class_type":"SaveGLB","inputs":{"mesh":["1",6],"filename_prefix":"models/cloud"}});
+        }
+        Ok(sim_runtime::PromptCompiler::new(&registry)
+            .compile(serde_json::from_value(json!({"prompt":prompt}))?)?)
+    };
+    let prepare = |plan: CompiledPlan, permission: &sim_runtime::AuthorizedCapabilities| {
+        NativeImageWorkerPlan::from_asset_service(
+            plan,
+            &service,
+            permission,
+            &CancellationToken::default(),
+            true,
+            0,
+        )
+    };
+    let execute =
+        |worker: &NativeImageExecutor, plan: &CompiledPlan| -> Result<_, Box<dyn Error>> {
+            Ok(worker.execute_blocking(
+                plan,
+                AttemptId(Uuid::new_v4()),
+                CancellationToken::default(),
+                0,
+                authority.authorize_workspace(limit)?,
+            )?)
+        };
+    for case in reference["cases"].as_array().ok_or("viewport cases")? {
+        let expected = &case["outputs"];
+        let model_present = !expected[6].is_null();
+        let plan = compile(&case["inputs"], model_present)?;
+        assert!(prepare(plan.clone(), &input_only).is_err());
+        let packet = prepare(plan.clone(), &authorization)?;
+        let persisted =
+            NativeImageWorkerPlan::decode_from_worker_request(&packet.encode_for_worker()?)?;
+        assert_eq!(
+            persisted.input_assets.len(),
+            if model_present { 4 } else { 3 }
+        );
+        let executor = || {
+            NativeImageExecutor::new_with_generated_registry(
+                PROFILE_ID,
+                persisted.input_assets.clone(),
+                true,
+                backend.clone(),
+            )
+        };
+        let worker = executor()?;
+        let first = execute(&worker, &persisted.plan)?;
+        assert_eq!(
+            first.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            first.report.error
+        );
+        for index in [0, 1, 2, 3, 4, 7] {
+            let output = first
+                .report
+                .ui_outputs
+                .get(&NodeId(format!("preview{index}")))
+                .and_then(|value| value.pointer("/text/0"))
+                .and_then(Value::as_str)
+                .ok_or("missing Load3D preview")?;
+            let value = if index == 4 || index == 7 {
+                serde_json::from_str(output)?
+            } else {
+                json!(output)
+            };
+            assert_eq!(value, expected[index], "viewport output {index}");
+        }
+        if model_present {
+            assert_eq!(
+                first.report.ui_outputs.get(&NodeId::from("4")),
+                Some(&json!({"text":["1"]}))
+            );
+            let [proposal] = first.output_proposals.as_slice() else {
+                return Err("missing model".into());
+            };
+            assert_eq!(proposal.output().content(), model);
+            for frames in [1_i32, -3] {
+                let render=sim_runtime::PromptCompiler::new(&registry).compile(serde_json::from_value(json!({"prompt":{
+                    "1":{"class_type":"Load3D","inputs":case["inputs"]},
+                    "2":{"class_type":"File3DToSplat","inputs":{"model_3d":["1",6]}},
+                    "3":{"class_type":"RenderSplat","inputs":{"splat":["2",0],"camera_info":["1",4],"width":384,"height":256,"frames":frames,"splat_scale":1,"sharpen":2,"headlight_shading":0.4,"opacity_threshold":0,"render_style":"color","background":"#103050"}},
+                    "4":{"class_type":"SaveImage","inputs":{"images":["3",0],"filename_prefix":"viewport"}}
+                }}))?)?;
+                let packet = prepare(render, &authorization)?;
+                let pixel_bytes = packet.splat_render_pixel_workspace_bytes();
+                assert!(pixel_bytes >= 384 * 256 * (72 + 16 * u64::from(frames.unsigned_abs())));
+                let scratch = authority.authorize_workspace(pixel_bytes + 4 * 1024 * 1024)?;
+                let rendered = worker.execute_blocking(
+                    &packet.plan,
+                    AttemptId(Uuid::new_v4()),
+                    CancellationToken::default(),
+                    0,
+                    scratch.clone(),
+                )?;
+                assert_eq!(
+                    rendered.report.state,
+                    AttemptState::Succeeded,
+                    "{:?}",
+                    rendered.report.error
+                );
+                assert!(scratch.peak_bytes() >= pixel_bytes);
+                assert_eq!(
+                    rendered.output_proposals.len(),
+                    frames.unsigned_abs() as usize
+                );
+                for proposal in &rendered.output_proposals {
+                    let png =
+                        sim_media::decode_png(proposal.output().content(), PngLimits::default())?;
+                    assert_eq!((png.width, png.height), (384, 256));
+                }
+            }
+        }
+        let cached = execute(&worker, &plan)?;
+        assert!(cached.report.cache_hits > first.report.cache_hits);
+        let mut changed = persisted.input_assets.clone();
+        changed.insert(
+            "threed/view.png".into(),
+            assets.get("threed/view.png [temp]").ok_or("view")?.clone(),
+        );
+        worker.replace_input_assets(changed)?;
+        let updated = execute(&worker, &plan)?;
+        assert_eq!(updated.report.state, AttemptState::Succeeded);
+        assert!(updated.report.cache_hits < cached.report.cache_hits);
+        assert_eq!(
+            updated.report.ui_outputs.get(&NodeId::from("preview3")),
+            first.report.ui_outputs.get(&NodeId::from("preview0"))
+        );
+        let restarted = execute(&executor()?, &plan)?;
+        assert_eq!(restarted.report.state, AttemptState::Succeeded);
+        for (node, value) in &first.report.ui_outputs {
+            if node.0 == "5" {
+                assert_ne!(restarted.report.ui_outputs.get(node), Some(value));
+                let [file] = restarted.output_proposals.as_slice() else {
+                    return Err("missing restarted model".into());
+                };
+                assert_eq!(file.output().content(), model);
+            } else {
+                assert_eq!(restarted.report.ui_outputs.get(node), Some(value));
+            }
+        }
+    }
+    let mut recording = reference.pointer("/cases/0/inputs").ok_or("scene")?.clone();
+    recording["image"]["recording"] = json!("threed/clip.mp4 [temp]");
+    let plan = compile(&recording, false)?;
+    assert!(prepare(plan.clone(), &authorization).is_err());
+    std::fs::write(temporary.join("threed/clip.mp4"), b"invalid video")?;
+    let packet = prepare(plan.clone(), &authorization)?;
+    let worker = NativeImageExecutor::new_with_generated_registry(
+        PROFILE_ID,
+        packet.input_assets,
+        true,
+        backend,
+    )?;
+    let failed = execute(&worker, &plan)?;
+    assert_eq!(failed.report.state, AttemptState::Failed);
+    assert!(
+        failed
+            .report
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("verified native video codec service")),
+        "{:?}",
+        failed.report.error
+    );
+    assert!(failed.output_proposals.is_empty());
+    Ok(())
+}

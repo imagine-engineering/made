@@ -2600,6 +2600,30 @@ impl NativeImageWorkerPlan {
         Ok(plan)
     }
 
+    pub fn splat_render_pixel_workspace_bytes(&self) -> u64 {
+        self.plan
+            .static_required_nodes
+            .iter()
+            .filter_map(|id| self.plan.nodes.get(id))
+            .filter(|node| node.class_type == "RenderSplat")
+            .filter_map(|node| {
+                let width = literal_image_dimension(node.inputs.get("width")?)?;
+                let height = literal_image_dimension(node.inputs.get("height")?)?;
+                let frames = match node.inputs.get("frames")? {
+                    InputBinding::Literal {
+                        value:
+                            NativeValue::Primitive {
+                                value: NativePrimitive::Integer(frames),
+                            },
+                    } => frames.unsigned_abs(),
+                    binding => literal_image_dimension(binding)?,
+                };
+                sim_media::splat_render_pixel_workspace_bytes(width, height, frames)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn explicit_png_staging_bytes(&self) -> u64 {
         if !self.plan.output_nodes.iter().any(|node_id| {
             self.plan.nodes.get(node_id).is_some_and(|node| {
@@ -2646,7 +2670,8 @@ impl NativeImageWorkerPlan {
         metadata_enabled: bool,
         injected_delay_millis: u64,
     ) -> Result<Self, NativeImageRuntimeError> {
-        let input_assets = collect_worker_input_assets(&plan, assets, authorization, cancellation)?;
+        let input_assets =
+            collect_worker_input_assets(&plan, assets, authorization, authorization, cancellation)?;
         Self::new(plan, input_assets, metadata_enabled, injected_delay_millis)
     }
 
@@ -12962,6 +12987,7 @@ pub struct NativeImageExecutor {
     shader_executor: Arc<dyn NativeShaderExecutor>,
     ltxv_preprocess_service: Option<Arc<dyn NativeLtxvPreprocessService>>,
     webm_encode_service: Option<Arc<dyn NativeWebmEncodeService>>,
+    video_decode_service: Option<Arc<dyn sim_nodes::execution::NativeVideoDecodeService>>,
     component_h264_mp4_backing_service: Option<Arc<dyn NativeComponentH264Mp4BackingService>>,
     model_source_transport: Option<(
         NativeModelSourceWorkerBinding,
@@ -13021,6 +13047,7 @@ impl NativeImageExecutor {
             shader_executor: default_native_shader_executor(),
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             model_source_transport: None,
             #[cfg(feature = "test-support")]
@@ -13061,6 +13088,7 @@ impl NativeImageExecutor {
             shader_executor: default_native_shader_executor(),
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             model_source_transport: None,
             #[cfg(feature = "test-support")]
@@ -13102,6 +13130,7 @@ impl NativeImageExecutor {
             shader_executor: default_native_shader_executor(),
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             model_source_transport: None,
             #[cfg(feature = "test-support")]
@@ -13146,6 +13175,7 @@ impl NativeImageExecutor {
             shader_executor: default_native_shader_executor(),
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             model_source_transport: None,
             #[cfg(feature = "test-support")]
@@ -13187,6 +13217,7 @@ impl NativeImageExecutor {
             shader_executor: default_native_shader_executor(),
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             model_source_transport: None,
             #[cfg(feature = "test-support")]
@@ -13233,6 +13264,7 @@ impl NativeImageExecutor {
             shader_executor: default_native_shader_executor(),
             ltxv_preprocess_service: None,
             webm_encode_service: None,
+            video_decode_service: None,
             component_h264_mp4_backing_service: None,
             model_source_transport: None,
             #[cfg(feature = "test-support")]
@@ -13282,6 +13314,11 @@ impl NativeImageExecutor {
 
     pub fn with_webm_encode_service(mut self, service: Arc<dyn NativeWebmEncodeService>) -> Self {
         self.webm_encode_service = Some(service);
+        self
+    }
+
+    pub fn with_video_decoder(mut self, services: &crate::NativeVideoCodecWorkerServices) -> Self {
+        self.video_decode_service = Some(Arc::new(services.general_video_decode_service()));
         self
     }
 
@@ -13431,6 +13468,10 @@ impl NativeImageExecutor {
         if let Some(webm_identity) = webm_identity {
             configuration_token.push_str(":webm=");
             configuration_token.push_str(webm_identity);
+        }
+        if let Some(decoder) = &self.video_decode_service {
+            configuration_token.push_str(":video-decode=");
+            configuration_token.push_str(decoder.configuration_sha256());
         }
         if let Some(component_h264_mp4_identity) = component_h264_mp4_identity {
             configuration_token.push_str(":h264-mp4=");
@@ -13596,6 +13637,9 @@ impl NativeImageExecutor {
         }
         if let Some(webm_encode_service) = &self.webm_encode_service {
             engine = engine.with_webm_encode_service(webm_encode_service.clone());
+        }
+        if let Some(decoder) = &self.video_decode_service {
+            engine = engine.with_video_decode_service(decoder.clone());
         }
         if let Some(component_h264_mp4_backing_service) = &self.component_h264_mp4_backing_service {
             engine = engine.with_component_h264_mp4_backing_service(
@@ -14960,16 +15004,29 @@ fn worker_scene_requests(
     for node in plan
         .nodes
         .values()
-        .filter(|node| node.class_type == "Load3DAdvanced")
+        .filter(|node| matches!(node.class_type.as_str(), "Load3D" | "Load3DAdvanced"))
     {
         let Some(InputBinding::Literal { value }) = node.inputs.get("model_file") else {
             return Err(NativeImageRuntimeError::Encoding(
                 "Expected a literal 3D model selector".into(),
             ));
         };
-        let selected = sim_nodes::generated_three_d_01::selected_model_asset(value, true)
+        let advanced = node.class_type == "Load3DAdvanced";
+        let selected = sim_nodes::generated_three_d_01::selected_model_asset(value, advanced)
             .map_err(|error| NativeImageRuntimeError::Encoding(error.message))?;
-        requests.insert(node.id.clone(), selected.into_iter().collect());
+        let mut inputs = selected.into_iter().collect::<Vec<_>>();
+        if !advanced {
+            let Some(InputBinding::Literal { value }) = node.inputs.get("image") else {
+                return Err(NativeImageRuntimeError::Encoding(
+                    "Expected a literal 3D viewport".into(),
+                ));
+            };
+            inputs.extend(
+                sim_nodes::generated_three_d_01::selected_capture_assets(value)
+                    .map_err(|error| NativeImageRuntimeError::Encoding(error.message))?,
+            );
+        }
+        requests.insert(node.id.clone(), inputs);
     }
     Ok(requests)
 }
@@ -15007,11 +15064,14 @@ fn worker_scene_assets(
     Ok(resolvers)
 }
 
+// A NUL cannot be part of an input filename, so the private frame cannot alias a temporary capture.
+const TEMPORARY_SCENE_PREFIX: &str = "\0temp/";
 fn scene_input_key(
     request: &NativeAssetNameResolutionRequest,
 ) -> Result<String, NativeImageRuntimeError> {
     match (request.folder_category(), request.names()) {
         ("input", [name]) => Ok(name.to_owned()),
+        ("temp", [name]) => Ok(format!("{TEMPORARY_SCENE_PREFIX}{name}")),
         _ => Err(NativeImageRuntimeError::Asset(
             "Invalid scene file selection".into(),
         )),
@@ -15042,9 +15102,9 @@ fn required_worker_input_ids(
                 node.id
             )));
         };
-        if logical_id.is_empty() {
+        if logical_id.is_empty() || logical_id.contains('\0') {
             return Err(NativeImageRuntimeError::Encoding(
-                "LoadImage identity is empty".to_owned(),
+                "LoadImage identity is empty or invalid".to_owned(),
             ));
         }
         input_ids.insert(logical_id.to_owned());
@@ -15077,6 +15137,7 @@ fn collect_worker_input_assets(
     plan: &CompiledPlan,
     shared_assets: &SharedAssetService,
     authorization: &AuthorizedCapabilities,
+    temporary_authorization: &AuthorizedCapabilities,
     cancellation: &CancellationToken,
 ) -> Result<BTreeMap<String, Vec<u8>>, NativeImageRuntimeError> {
     let mut assets = shared_assets.lock().map_err(|error| {
@@ -15085,20 +15146,42 @@ fn collect_worker_input_assets(
     assets
         .scan_namespaces(&[AssetNamespace::Input], authorization, cancellation)
         .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
+    let ids = required_worker_input_ids(plan)?;
+    if ids
+        .iter()
+        .any(|name| name.starts_with(TEMPORARY_SCENE_PREFIX))
+    {
+        assets
+            .scan_namespaces(
+                &[AssetNamespace::Temporary],
+                temporary_authorization,
+                cancellation,
+            )
+            .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
+    }
     let mut input_assets = BTreeMap::new();
-    for logical_id in required_worker_input_ids(plan)? {
+    let mut remaining = MAX_NATIVE_WORKER_INPUT_BYTES as u64;
+    for logical_id in ids {
+        let (namespace, name, authorization) = match logical_id.strip_prefix(TEMPORARY_SCENE_PREFIX)
+        {
+            Some(name) => (AssetNamespace::Temporary, name, temporary_authorization),
+            None => (AssetNamespace::Input, logical_id.as_str(), authorization),
+        };
         let identity = assets
             .roots()
-            .identity(AssetNamespace::Input, PathBuf::from(&logical_id))
+            .identity(namespace, PathBuf::from(name))
             .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
         let bytes = assets
             .read_verified(
                 &identity,
                 authorization,
                 cancellation,
-                MAX_NATIVE_IMAGE_INPUT_BYTES,
+                remaining.min(MAX_NATIVE_IMAGE_INPUT_BYTES),
             )
             .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
+        remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+            NativeImageRuntimeError::Encoding("Worker input budget exceeded".to_owned())
+        })?;
         input_assets.insert(logical_id, bytes);
     }
     validate_worker_input_assets(&input_assets)?;
@@ -18026,10 +18109,14 @@ impl NativeControllerState {
                 )?;
                 continue;
             }
+            let temporary_reader =
+                crate::authorize_native_image_output_reader(self.config.roots()?.profile_id)
+                    .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
             let input_assets = match collect_worker_input_assets(
                 &lease.plan,
                 &self.config.assets,
                 &self.input_authorization,
+                &temporary_reader,
                 &lease.cancellation,
             ) {
                 Ok(input_assets) => input_assets,
@@ -26573,6 +26660,7 @@ mod tests {
             plan,
             &assets,
             &authorization,
+            &crate::authorize_native_image_output_reader(&roots.profile_id)?,
             &CancellationToken::default(),
         )?)
     }

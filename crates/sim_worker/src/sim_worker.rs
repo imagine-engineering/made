@@ -1071,6 +1071,7 @@ async fn run_initialized_worker_process(
                                                 .with_webm_encode_service(
                                                     services.webm_encode_service(),
                                                 )
+                                                .with_video_decoder(services)
                                                 .with_component_h264_mp4_backing_service(
                                                     services.component_h264_mp4_backing_service(),
                                                 )
@@ -1786,6 +1787,8 @@ fn prepare_native_image_memory(
     )?;
     memory_request.workspace_bytes = memory_request
         .workspace_bytes
+        .checked_add(worker_plan.splat_render_pixel_workspace_bytes())
+        .ok_or_else(|| anyhow::anyhow!("splat render workspace accounting overflowed"))?
         .max(worker_plan.explicit_png_staging_bytes());
     let memory_snapshot = session.memory_snapshot()?;
     let backend = session

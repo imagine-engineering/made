@@ -2333,6 +2333,15 @@ impl NativeComponentH264Mp4BackingRequest {
     }
 }
 
+pub trait NativeVideoDecodeService: Send + Sync + fmt::Debug {
+    fn configuration_sha256(&self) -> &str;
+    fn decode(
+        &self,
+        request: sim_media::NativeVideoDecodeRequest,
+        context: &ExecutionContext<'_>,
+    ) -> BoxFuture<'static, Result<sim_media::NativeDecodedVideo, NativeNodeFailure>>;
+}
+
 pub trait NativeComponentH264Mp4BackingService: Send + Sync + fmt::Debug {
     fn identity(&self) -> &NativeComponentH264Mp4BackingServiceIdentity;
 
@@ -3580,6 +3589,7 @@ pub struct NativeNodeServices {
     shader: Option<Arc<dyn NativeShaderExecutor>>,
     ltxv_preprocess: Option<Arc<dyn NativeLtxvPreprocessService>>,
     webm_encode: Option<Arc<dyn NativeWebmEncodeService>>,
+    video_decode: Option<Arc<dyn NativeVideoDecodeService>>,
     component_h264_mp4_backing: Option<Arc<dyn NativeComponentH264Mp4BackingService>>,
     text_generation: Option<Arc<dyn NativeTextGenerationService>>,
     model_resources: Option<Arc<dyn NativeModelResourceService>>,
@@ -3640,6 +3650,7 @@ impl NativeNodeServices {
             shader: None,
             ltxv_preprocess: None,
             webm_encode: None,
+            video_decode: None,
             component_h264_mp4_backing: None,
             text_generation: None,
             model_resources: None,
@@ -3674,6 +3685,17 @@ impl NativeNodeServices {
             service.identity().configuration_sha256().to_owned(),
         )?;
         self.webm_encode = Some(service);
+        Ok(self)
+    }
+
+    pub fn with_video_decode(
+        mut self,
+        service: Arc<dyn NativeVideoDecodeService>,
+    ) -> Result<Self, NativeNodeContractError> {
+        if !valid_sha256(service.configuration_sha256()) {
+            return Err(NativeNodeContractError::InvalidNodeServiceIdentity);
+        }
+        self.video_decode = Some(service);
         Ok(self)
     }
 
@@ -3998,6 +4020,19 @@ impl NativeNodeContext {
             .webm_encode
             .as_deref()
             .ok_or(NativeWebmEncodeServiceError::Unavailable)
+    }
+
+    pub fn video_decode_service(&self) -> Result<&dyn NativeVideoDecodeService, NativeNodeFailure> {
+        self.services
+            .video_decode
+            .as_deref()
+            .ok_or_else(|| NativeNodeFailure {
+                code: "video_decode_unavailable".into(),
+                message: "Decoding a recording requires the verified native video codec service"
+                    .into(),
+                kind: NativeNodeFailureKind::Failure,
+                retryable: false,
+            })
     }
 
     pub fn component_h264_mp4_backing_service(

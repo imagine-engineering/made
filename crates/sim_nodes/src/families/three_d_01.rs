@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "CreateCameraInfo",
+    "Load3D",
     "Load3DAdvanced",
     "SaveGLB",
     "VoxelToMesh",
@@ -37,6 +38,22 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
                 "orbit camera",
                 "look at camera",
             ],
+        )?,
+        NativeNodeBinding::mapped_pure(
+            Load3D,
+            "Load 3D & Animation",
+            "3d",
+            &[
+                "image",
+                "mask",
+                "mesh_path",
+                "normal",
+                "camera_info",
+                "recording_video",
+                "model_3d",
+                "model_3d_info",
+            ],
+            &[],
         )?,
         NativeNodeBinding::mapped_pure(
             Load3DAdvanced,
@@ -715,6 +732,231 @@ impl NativeNode for Load3DAdvanced {
                 ],
             )?;
             outputs.extend(dimensions);
+            Ok(NativeNodeOutcome::Values {
+                outputs,
+                ui: None,
+                effects: Vec::new(),
+            })
+        })
+    }
+}
+
+struct Load3D;
+
+fn capture_selectors(
+    scene: &Value,
+) -> Result<BTreeMap<&'static str, crate::NativeAssetNameResolutionRequest>, NativeNodeFailure> {
+    let mut requests = BTreeMap::new();
+    for (key, source_type) in [
+        ("image", "IMAGE"),
+        ("mask", "MASK"),
+        ("normal", "IMAGE"),
+        ("recording", "VIDEO"),
+    ] {
+        let selector = scene
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_inputs(format!("Missing Load3D {key} selector")))?;
+        if key == "recording" && selector.is_empty() {
+            continue;
+        }
+        let (category, name) = sim_media::scene_asset_selector(selector, key == "recording")
+            .map_err(|error| invalid_inputs(error.to_string()))?;
+        let request = crate::NativeAssetNameResolutionRequest::checked(
+            category,
+            vec![name.to_owned()],
+            source_type,
+        )
+        .map_err(|error| invalid_inputs(error.to_string()))?;
+        requests.insert(key, request);
+    }
+    Ok(requests)
+}
+
+pub fn selected_capture_assets(
+    value: &NativeValue,
+) -> Result<Vec<crate::NativeAssetNameResolutionRequest>, NativeNodeFailure> {
+    let NativeValue::PreservedUnknown { type_name, value } = value else {
+        return Err(invalid_inputs("Expected captured viewport data"));
+    };
+    if type_name != "LOAD_3D" {
+        return Err(invalid_inputs("Expected a LOAD_3D selector"));
+    }
+    sim_media::NativeScenePayload::checked(sim_media::NativeSceneKind::Viewport, value)
+        .map_err(|error| invalid_inputs(error.to_string()))?;
+    Ok(capture_selectors(value)?.into_values().collect())
+}
+
+fn capture_assets(
+    context: &NativeNodeContext,
+    scene: &Value,
+) -> Result<BTreeMap<&'static str, crate::NativeResolvedAsset>, NativeNodeFailure> {
+    capture_selectors(scene)?
+        .into_iter()
+        .map(|(key, request)| {
+            let [name] = request.names() else {
+                return Err(invalid_inputs("Expected one file per capture"));
+            };
+            let asset = context
+                .read_asset(
+                    request.folder_category(),
+                    name,
+                    request.source_type_id(),
+                    256 * 1024 * 1024,
+                )
+                .map_err(|error| scene_failure(context, error))?;
+            Ok((key, asset))
+        })
+        .collect()
+}
+
+fn capture_image(
+    context: &NativeNodeContext,
+    assets: &BTreeMap<&str, crate::NativeResolvedAsset>,
+    key: &str,
+) -> Result<NativeStoredPayload, NativeNodeFailure> {
+    use sim_tensor::{ImageTensor, NativeTensorPayload, NativeTensorRole};
+    check_cancellation(context, "Load3D")?;
+    let file = assets
+        .get(key)
+        .ok_or_else(|| invalid_inputs(format!("Missing captured {key}")))?;
+    let decoded = sim_media::decode_png(file.bytes(), sim_media::PngLimits::default())
+        .map_err(|error| scene_failure(context, error))?;
+    let compute = context
+        .compute_session()
+        .map_err(|error| scene_failure(context, error))?;
+    let execution = compute
+        .execution_context(context)
+        .map_err(|error| scene_failure(context, error))?;
+    let (role, height, width, channels, pixels) = if key == "mask" {
+        (
+            NativeTensorRole::Mask,
+            decoded.mask_height,
+            decoded.mask_width,
+            1,
+            decoded.mask_bhw,
+        )
+    } else {
+        (
+            NativeTensorRole::Image,
+            decoded.height,
+            decoded.width,
+            3,
+            decoded.pixels_bhwc,
+        )
+    };
+    let image = ImageTensor::from_f32(
+        compute.backend(),
+        &execution,
+        1,
+        height.into(),
+        width.into(),
+        channels,
+        &pixels,
+    )
+    .map_err(|error| scene_failure(context, error))?;
+    let payload = NativeTensorPayload::from_image(role, image)
+        .map_err(|error| scene_failure(context, error))?;
+    Ok(NativeStoredPayload::Tensor(Arc::new(payload)))
+}
+
+async fn capture_video(
+    context: &NativeNodeContext,
+    asset: Option<&crate::NativeResolvedAsset>,
+) -> Result<Option<NativeStoredPayload>, NativeNodeFailure> {
+    let Some(asset) = asset else {
+        return Ok(None);
+    };
+    let service = context.video_decode_service()?;
+    let window = sim_media::NativeVideoDecodeWindow::checked(0., 0.)
+        .map_err(|error| scene_failure(context, error))?;
+    let request = sim_media::NativeVideoDecodeRequest::checked(asset.bytes().clone(), window)
+        .map_err(|error| scene_failure(context, error))?;
+    let compute = context
+        .compute_session()
+        .map_err(|error| scene_failure(context, error))?;
+    let execution = compute
+        .execution_context(context)
+        .map_err(|error| scene_failure(context, error))?;
+    let decoded = service.decode(request, &execution).await?;
+    check_cancellation(context, "Load3D")?;
+    Ok(Some(NativeStoredPayload::Video(Arc::new(
+        decoded.into_video(),
+    ))))
+}
+
+impl NativeNode for Load3D {
+    fn class_type(&self) -> &str {
+        "Load3D"
+    }
+    fn implementation_version(&self) -> &str {
+        "source-b4d29c32-v1"
+    }
+    fn cache_dependencies(
+        &self,
+        context: &NativeNodeContext,
+        inputs: &BTreeMap<String, NativeValue>,
+    ) -> Result<crate::NativeCacheDependencies, NativeNodeFailure> {
+        check_cancellation(context, self.class_type())?;
+        let mut dependencies = crate::NativeCacheDependencies::default();
+        if let Some((_, asset)) = selected_model(context, inputs, false)? {
+            dependencies
+                .artifact_digests
+                .insert("model_file".into(), asset.sha256().to_owned());
+        }
+        let scene = viewport(context, inputs.get("image"))?;
+        for (key, asset) in capture_assets(context, &scene)? {
+            dependencies
+                .artifact_digests
+                .insert(key.into(), asset.sha256().to_owned());
+        }
+        Ok(dependencies)
+    }
+    fn execute<'a>(
+        &'a self,
+        context: NativeNodeContext,
+        inputs: BTreeMap<String, NativeValue>,
+    ) -> BoxFuture<'a, Result<NativeNodeOutcome, NativeNodeFailure>> {
+        Box::pin(async move {
+            check_cancellation(&context, self.class_type())?;
+            if inputs.len() != 4 {
+                return Err(invalid_inputs("Unexpected Load3D inputs"));
+            }
+            scene_dimensions(&inputs)?;
+            let scene = viewport(&context, inputs.get("image"))?;
+            let file = model_payload(selected_model(&context, &inputs, false)?)?;
+            let mesh_path = if file.is_some() {
+                model_selector(
+                    inputs
+                        .get("model_file")
+                        .ok_or_else(|| invalid_inputs("Missing model_file"))?,
+                    false,
+                )?
+                .0
+                .to_owned()
+            } else {
+                String::new()
+            };
+            let assets = capture_assets(&context, &scene)?;
+            let video = capture_video(&context, assets.get("recording")).await?;
+            let mut outputs = publish_scene(
+                &context,
+                vec![
+                    Some(capture_image(&context, &assets, "image")?),
+                    Some(capture_image(&context, &assets, "mask")?),
+                    Some(capture_image(&context, &assets, "normal")?),
+                    scene_camera(&scene)?,
+                    video,
+                    file,
+                    Some(scene_models(&scene)?),
+                ],
+            )?;
+            outputs.insert(
+                2,
+                NativeValue::Primitive {
+                    value: NativePrimitive::String(mesh_path),
+                },
+            );
             Ok(NativeNodeOutcome::Values {
                 outputs,
                 ui: None,

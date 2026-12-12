@@ -1317,6 +1317,18 @@ impl SplatRenderOptions<'_> {
     }
 }
 
+pub fn splat_render_pixel_workspace_bytes(width: u64, height: u64, frames: u64) -> Option<u64> {
+    if !(64..=2048).contains(&width) || !(64..=2048).contains(&height) || frames > 240 {
+        return None;
+    }
+    // RGB and coverage stay live for the sequence. Rasterization reuses one depth slab per frame.
+    let sequence = frames.max(1).checked_mul(size_of::<[f32; 4]>() as u64)?;
+    let raster = (size_of::<Pixel>() + size_of::<SlabPixel>().max(size_of::<[f32; 4]>())) as u64;
+    width
+        .checked_mul(height)?
+        .checked_mul(sequence.checked_add(raster)?)
+}
+
 pub fn render_splats(
     splat: &NativeSplatPayload,
     options: &SplatRenderOptions<'_>,
