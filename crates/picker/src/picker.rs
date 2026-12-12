@@ -367,6 +367,12 @@ pub trait PickerDelegate: Sized + 'static {
     /// then change how much space they use for rendering the match
     fn preview_layout_changed(&mut self, _layout_is_horizontal: bool) {}
 
+    /// Labels the clickable row itself so assistive tools can activate a menu
+    /// item without focusing a separate, non-interactive child.
+    fn menu_item_label(&self, _index: usize) -> Option<SharedString> {
+        None
+    }
+
     fn render_match(
         &self,
         ix: usize,
@@ -1365,7 +1371,16 @@ impl<D: PickerDelegate> Picker<D> {
 
         div()
             .id(("item", ix))
-            .when(selectable, |this| this.cursor_pointer())
+            .when(selectable, |this| {
+                this.cursor_pointer()
+                    .when_some(self.delegate.menu_item_label(ix), |row, label| {
+                        row.role(gpui::Role::MenuItem)
+                            .aria_label(label)
+                            .when(ix == self.delegate.selected_index(), |row| {
+                                row.aria_active_descendant()
+                            })
+                    })
+            })
             .when(use_fallback_indicator, |this| {
                 this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
             })

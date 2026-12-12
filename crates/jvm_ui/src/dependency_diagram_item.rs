@@ -241,6 +241,10 @@ impl PickerDelegate for DependencySearch {
 
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
 
+    fn menu_item_label(&self, index: usize) -> Option<SharedString> {
+        Some(self.entry(index)?.label.clone().into())
+    }
+
     fn render_match(
         &self,
         index: usize,
@@ -255,9 +259,6 @@ impl PickerDelegate for DependencySearch {
             ui::ListItem::new(index)
                 .inset(true)
                 .toggle_state(selected)
-                .aria_role(gpui::Role::MenuItem)
-                .aria_label(entry.label.clone())
-                .when(selected, ui::ListItem::aria_active_descendant)
                 .child(ui::Label::new(entry.label.clone())),
         )
     }

@@ -18773,35 +18773,37 @@ mod tests {
                         });
                     }
                 };
-                let search_and_confirm = |cx: &mut gpui::VisualTestContext,
-                                          control_label: &str,
-                                          query: &str,
-                                          label: &str| {
-                    open_search(cx, control_label);
-                    cx.simulate_input(query);
-                    cx.update(|window, cx| {
-                        window.draw(cx).clear(cx);
-                        let tree: serde_json::Value = serde_json::from_str(
-                            &window.debug_a11y_tree_json().expect("dependency search"),
-                        )
-                        .expect("accessibility JSON");
-                        assert_eq!(
-                            tree["nodes"]
+                let search_and_confirm =
+                    |cx: &mut gpui::VisualTestContext,
+                     control_label: &str,
+                     query: &str,
+                     label: &str| {
+                        open_search(cx, control_label);
+                        cx.simulate_input(query);
+                        cx.update(|window, cx| {
+                            window.draw(cx).clear(cx);
+                            let tree: serde_json::Value = serde_json::from_str(
+                                &window.debug_a11y_tree_json().expect("dependency search"),
+                            )
+                            .expect("accessibility JSON");
+                            let mut matches = tree["nodes"]
                                 .as_object()
                                 .expect("a11y nodes")
                                 .values()
-                                .filter(|node| node["aria"]["label"] == label)
-                                .count(),
-                            1,
-                            "search renders one matching occurrence"
-                        );
-                        let confirm = cx
-                            .build_action("menu::Confirm", None)
-                            .expect("picker confirm action");
-                        window.dispatch_action(confirm, cx);
-                    });
-                    cx.run_until_parked();
-                };
+                                .filter(|node| node["aria"]["label"] == label);
+                            let result = matches.next().expect("matching dependency");
+                            assert!(matches.next().is_none(), "one accessible row per match");
+                            assert_eq!(result["aria"]["role"], "MenuItem");
+                            assert!(result["aria"]["on_action"].as_array().is_some_and(
+                                |actions| actions.iter().any(|action| action == "Click")
+                            ));
+                            let confirm = cx
+                                .build_action("menu::Confirm", None)
+                                .expect("picker confirm action");
+                            window.dispatch_action(confirm, cx);
+                        });
+                        cx.run_until_parked();
+                    };
                 search_and_confirm(
                     cx,
                     diagram_search,
