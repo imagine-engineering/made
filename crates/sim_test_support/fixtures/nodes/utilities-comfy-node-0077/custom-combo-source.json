@@ -1,0 +1,71 @@
+[
+  {
+    "inputs": {
+      "choice": "default"
+    },
+    "result": [
+      "default",
+      0
+    ]
+  },
+  {
+    "inputs": {
+      "choice": "blue",
+      "index": 1,
+      "option1": "red",
+      "option2": "blue",
+      "option3": ""
+    },
+    "result": [
+      "blue",
+      1
+    ]
+  },
+  {
+    "inputs": {
+      "choice": "",
+      "index": 0,
+      "option1": ""
+    },
+    "result": [
+      "",
+      0
+    ]
+  },
+  {
+    "inputs": {
+      "choice": "unlisted",
+      "index": -1,
+      "option1": "red"
+    },
+    "result": [
+      "unlisted",
+      -1
+    ]
+  },
+  {
+    "inputs": {
+      "choice": "\u96ea",
+      "index": 2,
+      "option1": "red",
+      "option2": "",
+      "option3": "\u96ea"
+    },
+    "result": [
+      "\u96ea",
+      2
+    ]
+  },
+  {
+    "inputs": {
+      "choice": "same",
+      "index": 0,
+      "option1": "same",
+      "option2": "same"
+    },
+    "result": [
+      "same",
+      0
+    ]
+  }
+]

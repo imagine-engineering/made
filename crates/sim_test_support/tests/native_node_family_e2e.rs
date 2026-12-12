@@ -8960,6 +8960,194 @@ fn task679_tensor_previews_match_source_and_reject_foreign_handles() -> Result<(
 }
 
 #[test]
+fn task679_custom_combo_matches_pinned_choice_and_index() -> Result<(), Box<dyn Error>> {
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/custom-combo-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "25165b4f73bb02b1678d451be7d6fa8575414b7772e4149c93802cffd00883d1"
+    );
+    let cases: Vec<Value> = serde_json::from_slice(bytes)?;
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry.node("CustomCombo").ok_or("missing CustomCombo")?;
+    let descriptor = registry
+        .descriptor("CustomCombo")
+        .ok_or("missing combo descriptor")?;
+    assert!(
+        registry
+            .presentation("CustomCombo")
+            .is_some_and(|presentation| presentation.is_experimental)
+    );
+    assert!(
+        matches!(descriptor.inputs.as_slice(), [choice,index] if choice.name == "choice" && !choice.hidden && choice.required && index.name=="index" && !index.required && index.hidden)
+    );
+    let (_, authority) = CpuWorkspaceAuthority::create_backend(1)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67957));
+    let generation = NativeHandleStoreGeneration::with_capacities(1, 1)?;
+    let store = generation.handle_store_for_attempt(attempt);
+    let context = |cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67958)),
+            attempt,
+            NodeId::from("7"),
+            cancellation,
+            authority.authorize_workspace(0)?,
+            store.clone(),
+        )?)
+    };
+    assert_eq!(cases.len(), 6);
+    for case in cases {
+        let mut inputs = BTreeMap::new();
+        for (name, value) in case["inputs"].as_object().ok_or("missing inputs")? {
+            inputs.insert(name.clone(), numeric_fixture_value(value)?);
+        }
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = smol::block_on(node.execute(context(CancellationToken::default())?, inputs))?
+        else {
+            return Err("unexpected combo outcome".into());
+        };
+        let expected = case["result"]
+            .as_array()
+            .ok_or("missing combo output")?
+            .iter()
+            .map(numeric_fixture_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(outputs, expected, "{case}");
+        assert!(ui.is_none() && effects.is_empty());
+    }
+    let malformed = BTreeMap::from([
+        ("choice".to_owned(), numeric_fixture_value(&json!("x"))?),
+        ("index".to_owned(), numeric_fixture_value(&json!("1"))?),
+    ]);
+    for inputs in [BTreeMap::new(), malformed] {
+        let error = smol::block_on(node.execute(context(CancellationToken::default())?, inputs))
+            .expect_err("invalid combo");
+        assert_eq!(error.code, "invalid_node_inputs");
+    }
+    let cancelled = CancellationToken::default();
+    assert!(cancelled.cancel());
+    let error = smol::block_on(node.execute(context(cancelled)?, BTreeMap::new()))
+        .expect_err("cancelled combo");
+    assert_eq!(error.kind, NativeNodeFailureKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn task679_custom_combo_edits_persist_and_execute_selected_index() -> Result<(), Box<dyn Error>> {
+    use sim_runtime::{
+        GraphCommand, GraphCommandEngine, GraphDocument, GraphIdentifier, GraphWidgetKind,
+        WorkflowFormatDocument,
+    };
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/custom-combo-workflow.json");
+    let workflow = WorkflowFormatDocument::parse(bytes)?;
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-combo")?;
+    let combo = NodeId::from("7");
+    let inputs = &submission
+        .prompt
+        .0
+        .get(&combo)
+        .ok_or("missing combo")?
+        .inputs;
+    assert_eq!(inputs.get("option2"), Some(&json!("blue")));
+    assert_eq!(inputs.get("index"), Some(&json!(1)));
+    let plan = compile_generated_native_prompt(submission.clone(), None)?;
+    verify_preview_plan(
+        plan,
+        json!({"text":["blue"]}),
+        numeric_fixture_value(&json!("blue"))?,
+    )?;
+    let mut engine = GraphCommandEngine::new(GraphDocument::from_workflow(&workflow)?)?;
+    let identifier = GraphIdentifier::from("7");
+    let widgets = &engine
+        .document
+        .root
+        .nodes
+        .get(&identifier)
+        .ok_or("missing combo node")?
+        .widgets;
+    assert!(
+        matches!(widgets.as_slice(), [choice, index, ..] if matches!(choice.kind, GraphWidgetKind::Combo{..}) && !index.visible)
+    );
+    let edit = |name: &str, value: &str| GraphCommand::SetWidget {
+        node: identifier.clone(),
+        widget: name.to_owned(),
+        value: json!(value),
+    };
+    engine.apply(edit("choice", "red"))?;
+    let saved = engine.document.to_workflow_bytes()?;
+    let restored = WorkflowFormatDocument::parse(&saved)?;
+    let mut submission = graph_to_prompt(&restored, &frontend, "task679-combo-edit")?;
+    let inputs = &submission
+        .prompt
+        .0
+        .get(&combo)
+        .ok_or("missing edited combo")?
+        .inputs;
+    assert_eq!(inputs.get("choice"), Some(&json!("red")));
+    assert_eq!(inputs.get("index"), Some(&json!(0)));
+    let preview = submission
+        .prompt
+        .0
+        .get_mut(&NodeId::from("8"))
+        .ok_or("missing preview")?;
+    preview.inputs.insert("source".to_owned(), json!(["7", 1]));
+    let plan = compile_generated_native_prompt(submission, None)?;
+    verify_preview_plan(
+        plan,
+        json!({"text":["0"]}),
+        numeric_fixture_value(&json!("0"))?,
+    )?;
+    assert!(engine.undo());
+    engine.apply(edit("option3", "green"))?;
+    engine.apply(edit("choice", "green"))?;
+    let value = engine.document.to_workflow_value()?;
+    let widgets = value["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|node| node["type"] == "CustomCombo"))
+        .ok_or("missing custom combo")?;
+    assert_eq!(
+        widgets["widgets_values"],
+        json!(["green", 2, "red", "blue", "green", ""])
+    );
+    engine.apply(edit("option3", ""))?;
+    let saved = engine.document.to_workflow_bytes()?;
+    let restored = WorkflowFormatDocument::parse(&saved)?;
+    let submission = graph_to_prompt(&restored, &frontend, "task679-combo-fallback")?;
+    let inputs = &submission
+        .prompt
+        .0
+        .get(&combo)
+        .ok_or("missing combo")?
+        .inputs;
+    assert_eq!(inputs.get("choice"), Some(&json!("red")));
+    assert_eq!(inputs.get("index"), Some(&json!(0)));
+    assert!(!inputs.contains_key("option4"));
+    engine.apply(edit("option2", "red"))?;
+    engine.apply(edit("option3", "green"))?;
+    let widgets = &engine
+        .document
+        .root
+        .nodes
+        .get(&identifier)
+        .ok_or("missing combo")?
+        .widgets;
+    let [choice, index, first, second, ..] = widgets.as_slice() else {
+        return Err("missing duplicate options".into());
+    };
+    assert_eq!(index.prompt_value, json!(0));
+    assert_eq!(first.value, second.value);
+    assert!(
+        matches!(&choice.kind, GraphWidgetKind::Combo { values, .. } if values == &["red", "green"])
+    );
+    Ok(())
+}
+
+#[test]
 fn task679_math_matches_pinned_source_and_limits() -> Result<(), Box<dyn Error>> {
     let bytes = include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/math-source.json");
     assert_eq!(

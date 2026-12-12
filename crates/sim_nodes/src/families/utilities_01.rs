@@ -20,6 +20,7 @@ pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "ComfyNumberConvert",
     "CreateList",
     "CurveEditor",
+    "CustomCombo",
     "ImageHistogram",
     "PreviewAny",
     "ResolutionSelector",
@@ -45,6 +46,7 @@ enum Utility {
     NumberConvert,
     CreateList,
     CurveEditor,
+    CustomCombo,
     ImageHistogram,
     PreviewAny,
     ResolutionSelector,
@@ -57,6 +59,7 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
         Utility::NumberConvert,
         Utility::CreateList,
         Utility::CurveEditor,
+        Utility::CustomCombo,
         Utility::ImageHistogram,
         Utility::PreviewAny,
         Utility::ResolutionSelector,
@@ -104,6 +107,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             &["Image Iterator", "Text Iterator", "Iterator"],
         ),
         Utility::CurveEditor => (&["curve", "histogram"], &["curve"], &[]),
+        Utility::CustomCombo => (&["choice"], &["STRING", "INDEX"], &[]),
         Utility::ImageHistogram => (
             &["image"],
             &["rgb", "luminance", "red", "green", "blue"],
@@ -134,10 +138,10 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
         .iter()
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
-    let source_schema = catalog
+    let mut source_schema = catalog
         .bind_execution_ports(&input_names, &catalog.dynamic_inputs, &output_names)
         .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
-    let inputs = source_schema
+    let mut inputs = source_schema
         .inputs
         .iter()
         .zip(&catalog.inputs)
@@ -150,7 +154,10 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 required: source.requirement == NativeInputRequirement::Required,
                 hidden: false,
                 lazy: false,
-                cardinality: if matches!(node, Utility::PreviewAny | Utility::MathExpression) {
+                cardinality: if matches!(
+                    node,
+                    Utility::PreviewAny | Utility::MathExpression | Utility::CustomCombo
+                ) {
                     NativePortCardinality::Mapped
                 } else {
                     NativePortCardinality::Scalar
@@ -160,6 +167,22 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             })
         })
         .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
+    if matches!(node, Utility::CustomCombo) {
+        // The frontend sends the selected index as a hidden widget. The backend
+        // accepts it via keyword arguments outside the declared choice schema.
+        let index = crate::NativeInputSchemaMetadata::compatibility("index", "INT");
+        inputs.push(NativeInputDescriptor {
+            name: index.name.clone(),
+            accepted_types: native_value_types_for_input_schema(&index)
+                .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?,
+            required: false,
+            hidden: true,
+            lazy: false,
+            cardinality: NativePortCardinality::Mapped,
+            allows_literal: true,
+        });
+        source_schema.inputs.push(index);
+    }
     let dynamic_inputs = source_schema
         .dynamic_inputs
         .iter()
@@ -235,7 +258,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             output_names,
             search_aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
             is_deprecated: false,
-            is_experimental: false,
+            is_experimental: catalog.presentation.is_experimental,
         },
         node: Arc::new(node),
     })
@@ -249,6 +272,7 @@ impl NativeNode for Utility {
             Self::NumberConvert => "ComfyNumberConvert",
             Self::CreateList => "CreateList",
             Self::CurveEditor => "CurveEditor",
+            Self::CustomCombo => "CustomCombo",
             Self::ImageHistogram => "ImageHistogram",
             Self::PreviewAny => "PreviewAny",
             Self::ResolutionSelector => "ResolutionSelector",
@@ -262,6 +286,7 @@ impl NativeNode for Utility {
             Self::NumberConvert => "source-3249f74c-v1",
             Self::CreateList => "source-d27a5381-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
+            Self::CustomCombo => "source-2cb1ce14-v1",
             Self::PreviewAny => "source-06539abd-v2",
             Self::ResolutionSelector => "source-2c6ca2d3-v1",
         }
@@ -303,6 +328,36 @@ impl Utility {
             Self::ImageHistogram => return image_histogram(context, inputs),
             Self::PreviewAny => return preview_any(context, inputs),
             Self::CurveEditor => return curve_editor(inputs),
+            Self::CustomCombo => {
+                let choice = match inputs.remove("choice") {
+                    Some(NativeValue::PreservedUnknown {
+                        type_name,
+                        value: Value::String(choice),
+                    }) if type_name == "COMBO" => choice,
+                    Some(NativeValue::Primitive {
+                        value: NativePrimitive::String(choice),
+                    }) => choice,
+                    _ => return Err(invalid("Expected a CustomCombo choice")),
+                };
+                let index = match inputs.remove("index") {
+                    None => NativePrimitive::Integer(0),
+                    Some(NativeValue::Primitive {
+                        value:
+                            index @ (NativePrimitive::Integer(_) | NativePrimitive::UnsignedInteger(_)),
+                    }) => index,
+                    _ => return Err(invalid("Expected an integer CustomCombo index")),
+                };
+                return Ok(NativeNodeOutcome::Values {
+                    outputs: vec![
+                        NativeValue::Primitive {
+                            value: NativePrimitive::String(choice),
+                        },
+                        NativeValue::Primitive { value: index },
+                    ],
+                    ui: None,
+                    effects: Vec::new(),
+                });
+            }
             Self::ColorPicker => {
                 let NativePrimitive::String(color) = take("color")? else {
                     return Err(invalid(INVALID_COLOR_MESSAGE));

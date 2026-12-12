@@ -1633,6 +1633,19 @@ pub fn graph_to_prompt(
         if let Some(widget_values) = prompt_widget_values(node, node_index)? {
             let widget_names = widget_names(node, descriptor);
             for (index, widget) in widget_values.iter().enumerate() {
+                if class_type == "CustomCombo" {
+                    let name = crate::graph::custom_combo_widget_name(index);
+                    if widget
+                        .identifier
+                        .as_ref()
+                        .is_none_or(|identifier| *identifier == name)
+                    {
+                        if !linked_names.contains(&name) {
+                            inputs.insert(name, wrap_literal(widget.prompt_value.clone(), None));
+                        }
+                        continue;
+                    }
+                }
                 let name = if let Some(identifier) = &widget.identifier {
                     if descriptor.is_some_and(|descriptor| {
                         !descriptor

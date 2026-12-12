@@ -1736,6 +1736,9 @@ fn apply_command(document: &mut GraphDocument, command: &GraphCommand) -> Result
             widget.value = normalized.clone();
             widget.prompt_value = normalized;
             widget.validation = WidgetValidation::Valid;
+            if node.type_identifier == "CustomCombo" {
+                update_custom_combo(&mut node.widgets, true);
+            }
         }
         GraphCommand::ConvertWidgetToInput {
             node,
@@ -6032,7 +6035,10 @@ fn parse_node(value: &Value) -> Result<GraphNode, GraphError> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let widgets = parse_widgets(object, &widget_names)?;
+    let mut widgets = parse_widgets(object, &widget_names)?;
+    if type_identifier == "CustomCombo" && !object.contains_key(NATIVE_WIDGETS_FIELD) {
+        update_custom_combo(&mut widgets, false);
+    }
     let mode = match object
         .get("mode")
         .and_then(Value::as_i64)
@@ -6074,6 +6080,74 @@ fn parse_node(value: &Value) -> Result<GraphNode, GraphError> {
         quarantine: BTreeMap::new(),
         source_fields: object.clone(),
     })
+}
+
+pub(crate) fn custom_combo_widget_name(index: usize) -> String {
+    match index {
+        0 => "choice".to_owned(),
+        1 => "index".to_owned(),
+        index => format!("option{}", index - 1),
+    }
+}
+
+fn update_custom_combo(widgets: &mut Vec<GraphWidget>, edited: bool) {
+    let [choice, index, options @ ..] = widgets.as_slice() else {
+        return;
+    };
+    if !choice.value.is_string()
+        || index.value.as_i64().is_none()
+        || !options.iter().all(|option| option.value.is_string())
+        || !widgets.iter().enumerate().all(|(position, widget)| {
+            widget.identifier == custom_combo_widget_name(position)
+                || widget.identifier == format!("widget-{position}")
+        })
+    {
+        return;
+    }
+    if edited {
+        if options.last().is_none_or(|option| option.value != "") {
+            widgets.push(GraphWidget::preserved(
+                custom_combo_widget_name(widgets.len()),
+                Value::String(String::new()),
+            ));
+        } else if matches!(options, [.., previous, _] if previous.value == "") {
+            widgets.pop();
+        }
+    }
+    let [choice, index, options @ ..] = widgets.as_mut_slice() else {
+        return;
+    };
+    let mut values = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (position, option) in options.iter_mut().enumerate() {
+        option.identifier = custom_combo_widget_name(position + 2);
+        option.kind = GraphWidgetKind::Text { multiline: false };
+        // Duplicate labels resolve to their first index. Repeating one in the
+        // selector would prevent keyboard navigation past that label.
+        if let Some(value) = option.value.as_str().filter(|value| !value.is_empty())
+            && seen.insert(value)
+        {
+            values.push(value.to_owned());
+        }
+    }
+    choice.identifier = "choice".to_owned();
+    index.identifier = "index".to_owned();
+    index.visible = false;
+    if edited {
+        if !values.iter().any(|value| choice.value == *value) {
+            choice.value = Value::String(values.first().cloned().unwrap_or_default());
+            choice.prompt_value = choice.value.clone();
+        }
+        index.value = options
+            .iter()
+            .position(|option| option.value == choice.value)
+            .map_or_else(|| Value::from(-1), Value::from);
+        index.prompt_value = index.value.clone();
+    }
+    choice.kind = GraphWidgetKind::Combo {
+        values,
+        dynamic: false,
+    };
 }
 
 fn parse_widgets(

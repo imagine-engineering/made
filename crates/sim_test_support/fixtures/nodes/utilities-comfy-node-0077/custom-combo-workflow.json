@@ -1,0 +1,89 @@
+{
+  "version": 0.4,
+  "last_node_id": 8,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": "7",
+      "type": "CustomCombo",
+      "pos": [
+        40,
+        55
+      ],
+      "size": [
+        255,
+        240
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "STRING",
+          "name": "STRING",
+          "links": [
+            1
+          ]
+        },
+        {
+          "type": "INT",
+          "name": "INDEX",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "blue",
+        1,
+        "red",
+        "blue",
+        ""
+      ]
+    },
+    {
+      "id": "8",
+      "type": "PreviewAny",
+      "pos": [
+        400,
+        55
+      ],
+      "size": [
+        340,
+        155
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [
+      1,
+      "7",
+      0,
+      "8",
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {}
+}

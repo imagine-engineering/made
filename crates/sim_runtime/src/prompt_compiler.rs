@@ -558,7 +558,17 @@ fn compile_inputs(
     validate_required_inputs(node_id, descriptor, &prompt_node.inputs)?;
     validate_required_structured_inputs(node_id, prompt_node, descriptor)?;
     let mut compiled = BTreeMap::new();
+    let custom_combo = descriptor.class_type == "CustomCombo"
+        && descriptor.source_schema.as_ref().is_some_and(|schema| {
+            schema.node.accept_all_inputs
+                && schema.node.feature_id.as_deref() == Some("COMFY-NODE-0128")
+        });
     for (name, value) in &prompt_node.inputs {
+        // CustomCombo ignores the frontend option strings. Only the selected
+        // choice and its hidden index affect evaluation and the cache key.
+        if custom_combo && !matches!(name.as_str(), "choice" | "index") {
+            continue;
+        }
         let (input, source_schema) = if is_structured_input(descriptor, name) {
             resolve_active_structured_input(node_id, descriptor, prompt_node, name)?.ok_or_else(
                 || PromptCompileError::UnknownInput {
@@ -576,7 +586,7 @@ fn compile_inputs(
             let source_schema = resolve_input_schema(descriptor, name);
             (input, source_schema)
         };
-        if input.hidden {
+        if input.hidden && !(custom_combo && name == "index") {
             continue;
         }
         let binding = if let Some((source, output_index)) = decode_link(value) {
