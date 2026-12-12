@@ -9996,12 +9996,35 @@ fn task679_boxes_match_source_and_revoke_partial_results() -> Result<(), Box<dyn
 
 #[test]
 fn task679_boxes_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
-    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
-        "../fixtures/nodes/utilities-comfy-node-0077/bounding-boxes-workflow.json"
-    ))?;
+    verify_box_workflow(
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/bounding-boxes-workflow.json"),
+        "task679-boxes",
+        None,
+    )
+}
+
+#[test]
+fn task605_draw_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
+    let expected = detection_cases()?
+        .into_iter()
+        .nth(1)
+        .ok_or("missing drawing case")?;
+    verify_box_workflow(
+        include_bytes!("../fixtures/nodes/image-detection-comfy-node-0136/draw-workflow.json"),
+        "task605-draw",
+        Some(expected),
+    )
+}
+
+fn verify_box_workflow(
+    bytes: &[u8],
+    name: &str,
+    drawn: Option<DetectionCase>,
+) -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(bytes)?;
     assert!(workflow.validation_issues().is_empty());
     let frontend = generated_native_frontend_descriptors(None)?;
-    let submission = graph_to_prompt(&workflow, &frontend, "task679-boxes")?;
+    let submission = graph_to_prompt(&workflow, &frontend, name)?;
     let plan = compile_generated_native_prompt(submission, None)?;
     let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
     persisted.validate_integrity()?;
@@ -10047,8 +10070,17 @@ fn task679_boxes_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Err
             return Err("missing preview PNG".into());
         };
         let png = sim_media::decode_png(proposal.output().content(), PngLimits::default())?;
-        assert_eq!((png.width, png.height), (320, 192));
-        assert_eq!(preview_digest(&png.pixels_bhwc), reference.rgb_sha256);
+        if let Some(expected) = &drawn {
+            let [_, height, width, _] = expected.shape;
+            assert_eq!(
+                (u64::from(png.width), u64::from(png.height)),
+                (width, height)
+            );
+            assert_eq!(preview_digest(&png.pixels_bhwc), expected.digest);
+        } else {
+            assert_eq!((png.width, png.height), (320, 192));
+            assert_eq!(preview_digest(&png.pixels_bhwc), reference.rgb_sha256);
+        }
     }
     assert!(cached.report.cache_hits > first.report.cache_hits);
     Ok(())
@@ -10374,29 +10406,8 @@ fn task597_creation_and_task614_scaling_match_pinned_sources() -> Result<(), Box
     let generation = NativeHandleStoreGeneration::with_capacities(96, memory_limit as usize)?;
     let store = generation.handle_store_for_attempt(attempt);
     let cancellation = CancellationToken::default();
-    let context = |name: &str, token| -> Result<_, Box<dyn Error>> {
-        let scratch = authority.authorize_workspace(memory_limit)?;
-        let node_id = NodeId::from(name);
-        let identity = sim_nodes::NativeNodeServiceIdentity::checked(
-            Uuid::from_u128(0x59702),
-            attempt,
-            node_id.clone(),
-        )?;
-        let compute = sim_nodes::NativeNodeComputeSession::checked(
-            identity,
-            backend.clone(),
-            StreamId::DEFAULT,
-            &scratch,
-        )?;
-        Ok(sim_nodes::NativeNodeContext::new_with_services(
-            PromptId(Uuid::from_u128(0x59703)),
-            attempt,
-            node_id,
-            token,
-            scratch,
-            store.clone(),
-            sim_nodes::NativeNodeServices::checked(None, None, Some(compute))?,
-        )?)
+    let context = |name: &str, token| {
+        image_test_context(name, token, attempt, &backend, &authority, &generation)
     };
     let execute = |name: &str,
                    inputs: BTreeMap<String, NativeValue>|
@@ -10687,6 +10698,194 @@ fn task597_size_and_task614_scales_survive_replay_and_restart() -> Result<(), Bo
                 .iter()
                 .find_map(|event| event.data.as_ref()?.get("image_size")),
             Some(&json!([256, 256, 1]))
+        );
+    }
+    Ok(())
+}
+
+fn image_test_context(
+    name: &str,
+    token: CancellationToken,
+    attempt: AttemptId,
+    backend: &Arc<CpuBackend>,
+    authority: &CpuWorkspaceAuthority,
+    generation: &NativeHandleStoreGeneration,
+) -> Result<sim_nodes::NativeNodeContext, Box<dyn Error>> {
+    let memory_limit = 64 * 1024 * 1024;
+    let scratch = authority.authorize_workspace(memory_limit)?;
+    let node_id = NodeId::from(name);
+    let identity = sim_nodes::NativeNodeServiceIdentity::checked(
+        Uuid::from_u128(0x59702),
+        attempt,
+        node_id.clone(),
+    )?;
+    let compute = sim_nodes::NativeNodeComputeSession::checked(
+        identity,
+        backend.clone(),
+        StreamId::DEFAULT,
+        &scratch,
+    )?;
+    Ok(sim_nodes::NativeNodeContext::new_with_services(
+        PromptId(Uuid::from_u128(0x59703)),
+        attempt,
+        node_id,
+        token,
+        scratch,
+        generation.handle_store_for_attempt(attempt),
+        sim_nodes::NativeNodeServices::checked(None, None, Some(compute))?,
+    )?)
+}
+
+#[derive(Deserialize)]
+struct DetectionBox {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    label: Option<String>,
+    score: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct DetectionCase {
+    source: Option<[u64; 4]>,
+    frames: Vec<Vec<DetectionBox>>,
+    shape: [u64; 4],
+    digest: String,
+}
+
+fn detection_cases() -> Result<Vec<DetectionCase>, Box<dyn Error>> {
+    let data = include_bytes!("../fixtures/nodes/image-detection-comfy-node-0136/detections.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(data)),
+        "73147201c31cb232d475980a14a2e35641e58f469923a911413c27da641edecc"
+    );
+    Ok(serde_json::from_slice(data)?)
+}
+
+#[test]
+fn task605_draw_boxes_matches_pillow_batches_and_clipping() -> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "DrawBBoxes";
+    let descriptor = registry
+        .descriptor(name)
+        .ok_or("missing detection descriptor")?;
+    descriptor.validate_exact_schema_v2()?;
+    assert_eq!(
+        descriptor.cache,
+        sim_nodes::NativeCachePolicy::InputIdentity
+    );
+    assert_eq!(descriptor.effect, sim_nodes::NativeEffectClass::Pure);
+    for port in &descriptor.inputs {
+        assert!(!port.lazy && !port.allows_literal);
+        assert_eq!(port.required, port.name == "bboxes");
+        assert_eq!(port.cardinality, NativePortCardinality::Mapped);
+    }
+    let implementation = registry.node(name).ok_or("missing drawing node")?;
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let attempt = AttemptId(Uuid::from_u128(0x60501));
+    let token = CancellationToken::default();
+    for (index, case) in detection_cases()?.into_iter().enumerate() {
+        let generation = NativeHandleStoreGeneration::with_capacities(3, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let context =
+            |token| image_test_context(name, token, attempt, &backend, &authority, &generation);
+        let frames = case
+            .frames
+            .into_iter()
+            .map(|frame| {
+                frame
+                    .into_iter()
+                    .map(|item| {
+                        sim_media::NativeBoundingBox::checked(
+                            item.x,
+                            item.y,
+                            item.width,
+                            item.height,
+                            item.label,
+                            item.score,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let boxes = sim_media::NativeBoundingBoxPayload::checked(frames)?;
+        let handle = store.publish(NativeStoredPayload::BoundingBox(Arc::new(boxes)), &token)?;
+        let mut inputs =
+            BTreeMap::from([("bboxes".to_owned(), NativeValue::Handle { value: handle })]);
+        if let Some(shape @ [batch, height, width, channels]) = case.source {
+            let execution = backend.execution_context(
+                StreamId::DEFAULT,
+                authority.authorize_workspace(memory_limit)?,
+                &token,
+            );
+            let pixels = (0..shape.iter().product::<u64>())
+                .map(|element| ((element * 37 + 13) % 256) as f32 / 255.)
+                .collect::<Vec<_>>();
+            let image = ImageTensor::from_f32(
+                &backend, &execution, batch, height, width, channels, &pixels,
+            )?;
+            let value = store.publish(
+                NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                    NativeTensorRole::Image,
+                    image,
+                )?)),
+                &token,
+            )?;
+            inputs.insert("image".into(), NativeValue::Handle { value });
+        }
+        if index == 0 {
+            let cancelled = CancellationToken::default();
+            assert!(cancelled.cancel());
+            assert!(matches!(
+                smol::block_on(implementation.execute(context(cancelled)?, inputs.clone())),
+                Err(NativeNodeFailure {
+                    kind: NativeNodeFailureKind::Interrupted,
+                    ..
+                })
+            ));
+            assert!(
+                smol::block_on(implementation.execute(context(token.clone())?, BTreeMap::new()))
+                    .is_err()
+            );
+            let mut wrong = inputs.clone();
+            wrong.insert(
+                "image".into(),
+                inputs.get("bboxes").ok_or("box handle")?.clone(),
+            );
+            assert!(
+                smol::block_on(implementation.execute(context(token.clone())?, wrong)).is_err()
+            );
+        }
+        let outcome = smol::block_on(implementation.execute(context(token.clone())?, inputs))?;
+        outcome.validate()?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui: None,
+            effects,
+        } = outcome
+        else {
+            return Err("unexpected drawing results".into());
+        };
+        assert!(effects.is_empty());
+        let [NativeValue::Handle { value }] = outputs.as_slice() else {
+            return Err("missing drawn image".into());
+        };
+        let result = store.resolve(
+            value,
+            &NativeHandleType::new(NativeHandleKind::Image, "IMAGE")?,
+            &token,
+        )?;
+        let NativeStoredPayload::Tensor(tensor) = result.as_ref() else {
+            return Err("missing drawing tensor".into());
+        };
+        assert_eq!(tensor.tensor().descriptor().shape(), case.shape);
+        assert_eq!(
+            preview_digest(tensor.image().ok_or("image")?.as_f32_slice()?),
+            case.digest,
+            "case {index}"
         );
     }
     Ok(())

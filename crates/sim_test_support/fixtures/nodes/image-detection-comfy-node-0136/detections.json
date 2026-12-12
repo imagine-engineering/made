@@ -1,0 +1,271 @@
+[
+  {
+    "digest": "3630e065eb7b4540fbab11dbfd2619e8500f211b9c404380a1867fdc44b77c0c",
+    "frames": [],
+    "shape": [
+      1,
+      640,
+      640,
+      3
+    ],
+    "source": null
+  },
+  {
+    "digest": "61ab13be407394d0a7bc168240f1df30bd4de06d7876bff627c99a6ff972355c",
+    "frames": [
+      [
+        {
+          "height": 160,
+          "width": 124,
+          "x": 12,
+          "y": 10
+        },
+        {
+          "height": 100,
+          "width": 140,
+          "x": 156,
+          "y": 46
+        }
+      ]
+    ],
+    "shape": [
+      1,
+      170,
+      296,
+      3
+    ],
+    "source": null
+  },
+  {
+    "digest": "105636ac32c47c60e82461feae90973203fb1c835bb9753dfc6a681ba9afa095",
+    "frames": [
+      [
+        {
+          "height": 32,
+          "label": "bicycle",
+          "score": 0.77,
+          "width": 89,
+          "x": 3,
+          "y": 6
+        }
+      ],
+      [
+        {
+          "height": 42,
+          "label": "cat",
+          "score": 0.125,
+          "width": 63,
+          "x": 18,
+          "y": 16
+        }
+      ]
+    ],
+    "shape": [
+      1,
+      38,
+      92,
+      3
+    ],
+    "source": null
+  },
+  {
+    "digest": "c374a884cdd3863c96b0ab8c32f302d87ca3cc2d00a889d1ed4aa5a98de464bc",
+    "frames": [
+      [
+        {
+          "height": 32,
+          "label": "bicycle",
+          "score": 0.77,
+          "width": 89,
+          "x": 3,
+          "y": 6
+        },
+        {
+          "height": 42,
+          "label": "cat",
+          "score": 0.125,
+          "width": 63,
+          "x": 18,
+          "y": 16
+        },
+        {
+          "height": 28,
+          "label": "unsupported",
+          "width": 100,
+          "x": -12,
+          "y": -18
+        }
+      ]
+    ],
+    "shape": [
+      2,
+      48,
+      96,
+      3
+    ],
+    "source": [
+      2,
+      48,
+      96,
+      3
+    ]
+  },
+  {
+    "digest": "55ae42132f352e3c217cb1ed229fe6af55d80edf0cb19a6065693cac1fa0f635",
+    "frames": [
+      [
+        {
+          "height": 32,
+          "label": "bicycle",
+          "score": 0.77,
+          "width": 89,
+          "x": 3,
+          "y": 6
+        }
+      ],
+      [
+        {
+          "height": 42,
+          "label": "cat",
+          "score": 0.125,
+          "width": 63,
+          "x": 18,
+          "y": 16
+        }
+      ]
+    ],
+    "shape": [
+      3,
+      56,
+      112,
+      3
+    ],
+    "source": [
+      3,
+      56,
+      112,
+      3
+    ]
+  },
+  {
+    "digest": "567e41e10a1670e82314959645ba984b3ce3100dc8abefd953fd94c473037105",
+    "frames": [
+      [
+        {
+          "height": 32,
+          "label": "bicycle",
+          "score": 0.77,
+          "width": 89,
+          "x": 3,
+          "y": 6
+        },
+        {
+          "height": 42,
+          "label": "cat",
+          "score": 0.125,
+          "width": 63,
+          "x": 18,
+          "y": 16
+        },
+        {
+          "height": 28,
+          "label": "unsupported",
+          "width": 100,
+          "x": -12,
+          "y": -18
+        }
+      ]
+    ],
+    "shape": [
+      1,
+      48,
+      96,
+      4
+    ],
+    "source": [
+      1,
+      48,
+      96,
+      4
+    ]
+  },
+  {
+    "digest": "2fd7729527630595061ea5b4eed62529a4dd562b6335ea69f4c9e24d96aa4e49",
+    "frames": [
+      [
+        {
+          "height": 36.5,
+          "label": "person",
+          "width": 47.5,
+          "x": 3.75,
+          "y": 1.5
+        },
+        {
+          "height": 0,
+          "width": 1,
+          "x": 90,
+          "y": 24
+        }
+      ]
+    ],
+    "shape": [
+      1,
+      48,
+      96,
+      3
+    ],
+    "source": [
+      1,
+      48,
+      96,
+      3
+    ]
+  },
+  {
+    "digest": "68c7663fb2cd125cd543b58c99cb5c41a082d7a852fa14138908f2379a5d4d90",
+    "frames": [],
+    "shape": [
+      2,
+      24,
+      36,
+      4
+    ],
+    "source": [
+      2,
+      24,
+      36,
+      4
+    ]
+  },
+  {
+    "digest": "72ad2346343cc07f7602b79204feb1c9be4a842c3a621363381a1144b2b0e4e3",
+    "frames": [
+      [
+        {
+          "height": 160,
+          "width": 124,
+          "x": 12,
+          "y": 10
+        },
+        {
+          "height": 100,
+          "width": 140,
+          "x": 156,
+          "y": 46
+        }
+      ]
+    ],
+    "shape": [
+      1,
+      192,
+      320,
+      3
+    ],
+    "source": [
+      1,
+      192,
+      320,
+      3
+    ]
+  }
+]

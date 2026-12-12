@@ -54,17 +54,18 @@ pub(crate) fn image_binding(
     let inputs = schema
         .inputs
         .iter()
-        .map(|input| {
+        .zip(&catalog.inputs)
+        .map(|(input, source)| {
             Ok(NativeInputDescriptor {
                 name: input.name.clone(),
                 accepted_types: native_value_types_for_input_schema(input).map_err(|error| {
                     NativeNodeContractError::InvalidSourceSchema(error.to_string())
                 })?,
-                required: true,
+                required: source.requirement == crate::NativeInputRequirement::Required,
                 hidden: false,
                 lazy: false,
                 cardinality: NativePortCardinality::Mapped,
-                allows_literal: input.name != "image",
+                allows_literal: !input.force_input && input.name != "image",
             })
         })
         .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
