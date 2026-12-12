@@ -1303,6 +1303,155 @@ const PYTHON_UNICODE_15_NONPRINTABLE_RANGES: &[(u32, u32)] = &[
     (0xe01f0, 0x10ffff),
 ];
 
+pub(crate) fn preview_float_tensor(
+    tensor: &sim_tensor::Tensor,
+    cancellation: &CancellationToken,
+) -> Result<String, NativeTextFormatError> {
+    let descriptor = tensor.descriptor();
+    let shape = descriptor.shape();
+    if descriptor.dtype() != sim_tensor::DType::F32 || !(1..=4).contains(&shape.len()) {
+        return Err(NativeTextFormatError::UnsupportedValue(
+            "tensor preview shape or dtype".into(),
+        ));
+    }
+    let count = descriptor
+        .element_count()
+        .map_err(|error| NativeTextFormatError::UnsupportedValue(error.to_string()))?;
+    if count == 0 {
+        return Ok(if shape.len() == 1 {
+            "tensor([])".to_owned()
+        } else {
+            let dimensions = shape
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("tensor([], size=({dimensions}))")
+        });
+    }
+    // The source determines alignment and notation from the visible edges only.
+    let axes = shape
+        .iter()
+        .map(|&length| {
+            if count > 1000 && length > 12 {
+                (0..6)
+                    .map(Some)
+                    .chain([None])
+                    .chain((length - 6..length).map(Some))
+                    .collect::<Vec<_>>()
+            } else {
+                (0..length).map(Some).collect()
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    collect_tensor_edges(tensor, &axes, &mut Vec::new(), &mut values, cancellation)?;
+    let mut minimum = f64::INFINITY;
+    let mut maximum = 0.0_f64;
+    let mut integral = true;
+    for &number in &values {
+        if number.is_finite() && number != 0.0 {
+            integral &= number.fract() == 0.0;
+            minimum = minimum.min(number.abs());
+            maximum = maximum.max(number.abs());
+        }
+    }
+    let scientific = maximum / minimum > 1000.0 || maximum > 1e8 || minimum < 1e-4;
+    let mut width = 1;
+    let formatted = values
+        .into_iter()
+        .map(|number| {
+            let text = if !number.is_finite() {
+                python_float(number)
+            } else if scientific {
+                format_exponent(number, 4, false, false)
+            } else if integral {
+                format!("{number:.0}.")
+            } else {
+                format!("{number:.4}")
+            };
+            if number.is_finite() && number != 0.0 {
+                width = width.max(text.len());
+            }
+            text
+        })
+        .collect::<Vec<_>>();
+    let mut output = String::from("tensor(");
+    write_tensor_axes(
+        &axes,
+        &mut formatted.into_iter(),
+        width,
+        output.len(),
+        &mut output,
+        cancellation,
+    )?;
+    output.push(')');
+    Ok(output)
+}
+
+fn collect_tensor_edges(
+    tensor: &sim_tensor::Tensor,
+    axes: &[Vec<Option<u64>>],
+    indices: &mut Vec<u64>,
+    values: &mut Vec<f64>,
+    cancellation: &CancellationToken,
+) -> Result<(), NativeTextFormatError> {
+    if let Some((axis, remaining)) = axes.split_first() {
+        check_cancellation(cancellation)?;
+        for &index in axis.iter().flatten() {
+            indices.push(index);
+            collect_tensor_edges(tensor, remaining, indices, values, cancellation)?;
+            indices.pop();
+        }
+    } else {
+        let bytes = tensor
+            .element_bytes(indices)
+            .map_err(|error| NativeTextFormatError::UnsupportedValue(error.to_string()))?;
+        let bytes = bytes.try_into().map_err(|_| {
+            NativeTextFormatError::UnsupportedValue("invalid F32 tensor element".into())
+        })?;
+        values.push(f64::from(f32::from_ne_bytes(bytes)));
+    }
+    Ok(())
+}
+
+fn write_tensor_axes(
+    axes: &[Vec<Option<u64>>],
+    values: &mut impl Iterator<Item = String>,
+    width: usize,
+    indent: usize,
+    output: &mut String,
+    cancellation: &CancellationToken,
+) -> Result<(), NativeTextFormatError> {
+    check_cancellation(cancellation)?;
+    let Some((axis, remaining)) = axes.split_first() else {
+        let text = values.next().ok_or_else(|| {
+            NativeTextFormatError::UnsupportedValue("missing tensor element".into())
+        })?;
+        return append_bounded(output, &format!("{text:>width$}"));
+    };
+    let per_line = (80_usize.saturating_sub(indent) / (width + 2)).max(1);
+    output.push('[');
+    for (index, position) in axis.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+            if remaining.is_empty() && !index.is_multiple_of(per_line) {
+                output.push(' ');
+            } else {
+                output.extend(std::iter::repeat_n('\n', remaining.len().max(1)));
+                output.extend(std::iter::repeat_n(' ', indent + 1));
+            }
+        }
+        if position.is_some() {
+            write_tensor_axes(remaining, values, width, indent + 1, output, cancellation)?;
+        } else {
+            output.push_str(if remaining.is_empty() { " ..." } else { "..." });
+        }
+    }
+    output.push(']');
+    Ok(())
+}
+
 pub(crate) fn python_float(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();

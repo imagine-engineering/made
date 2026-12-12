@@ -8850,6 +8850,116 @@ fn task679_preview_matches_pinned_source_and_cancellation() -> Result<(), Box<dy
 }
 
 #[test]
+fn task679_tensor_previews_match_source_and_reject_foreign_handles() -> Result<(), Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct PreviewCase {
+        shape: Vec<u64>,
+        pattern: Vec<f32>,
+        text: String,
+    }
+    #[derive(Deserialize)]
+    struct Fixture {
+        cases: Vec<PreviewCase>,
+    }
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/preview-any-tensors.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "e616bad4f9703e3ce36abb54adec41a785d7875c59e8d997ba13594b81ec23b3"
+    );
+    let reference: Fixture = serde_json::from_slice(bytes)?;
+    assert_eq!(reference.cases.len(), 8);
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry.node("PreviewAny").ok_or("missing PreviewAny")?;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(1024 * 1024)?;
+    let generation = NativeHandleStoreGeneration::with_capacities(16, 1024 * 1024)?;
+    let foreign = NativeHandleStoreGeneration::with_capacities(16, 1024 * 1024)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67960));
+    let store = generation.handle_store_for_attempt(attempt);
+    let context = |store, cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67961)),
+            attempt,
+            NodeId::from("preview"),
+            cancellation,
+            authority.authorize_workspace(0)?,
+            store,
+        )?)
+    };
+    for case in reference.cases {
+        let cancellation = CancellationToken::default();
+        let execution = backend.execution_context(
+            StreamId::DEFAULT,
+            authority.authorize_workspace(1024 * 1024)?,
+            &cancellation,
+        );
+        let count = usize::try_from(case.shape.iter().product::<u64>())?;
+        let pixels = case
+            .pattern
+            .into_iter()
+            .cycle()
+            .take(count)
+            .collect::<Vec<_>>();
+        let tensor = if let &[batch, height, width, channels] = case.shape.as_slice() {
+            NativeTensorPayload::from_image(
+                NativeTensorRole::Image,
+                ImageTensor::from_f32(
+                    &backend, &execution, batch, height, width, channels, &pixels,
+                )?,
+            )?
+        } else {
+            let role = if case.shape.len() == 1 {
+                NativeTensorRole::Sigmas
+            } else {
+                NativeTensorRole::Mask
+            };
+            NativeTensorPayload::from_tensor(
+                role,
+                tensor_from_f32_with_context_exact_native(
+                    &backend,
+                    &case.shape,
+                    &pixels,
+                    DType::F32,
+                    DeviceId::CPU,
+                    &execution,
+                )?,
+            )?
+        };
+        let handle = store.publish(NativeStoredPayload::Tensor(Arc::new(tensor)), &cancellation)?;
+        let inputs = BTreeMap::from([("source".to_owned(), NativeValue::Handle { value: handle })]);
+        let failure = smol::block_on(node.execute(
+            context(
+                foreign.handle_store_for_attempt(attempt),
+                cancellation.clone(),
+            )?,
+            inputs.clone(),
+        ))
+        .expect_err("foreign tensor handle");
+        assert_eq!(failure.code, "invalid_node_inputs");
+        let outcome =
+            smol::block_on(node.execute(context(store.clone(), cancellation.clone())?, inputs))?;
+        outcome.validate()?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = outcome
+        else {
+            return Err("unexpected tensor preview outcome".into());
+        };
+        assert_eq!(ui, Some(json!({"text": [&case.text]})), "{:?}", case.shape);
+        assert_eq!(
+            outputs,
+            [NativeValue::Primitive {
+                value: NativePrimitive::String(case.text)
+            }]
+        );
+        assert!(effects.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn task679_preview_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
     let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
         "../fixtures/nodes/utilities-comfy-node-0077/preview-any-workflow.json"

@@ -208,7 +208,7 @@ impl NativeNode for Utility {
             Self::ColorPicker => "source-61e37fc0-v1",
             Self::NumberConvert => "source-3249f74c-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
-            Self::PreviewAny => "source-06539abd-v1",
+            Self::PreviewAny => "source-06539abd-v2",
             Self::ResolutionSelector => "source-2c6ca2d3-v1",
         }
     }
@@ -289,14 +289,14 @@ fn preview_any(
     source
         .validate()
         .map_err(|error| invalid(error.to_string()))?;
+    let format_error = |error: NativeTextFormatError| match error {
+        NativeTextFormatError::Cancelled => interrupted("PreviewAny"),
+        error => invalid(error.to_string()),
+    };
     let text = match source {
         NativeValue::Primitive { .. } => {
-            NativeTextFormatter::format("{source!s}", &inputs, &context.cancellation).map_err(
-                |error| match error {
-                    NativeTextFormatError::Cancelled => interrupted("PreviewAny"),
-                    error => invalid(error.to_string()),
-                },
-            )?
+            NativeTextFormatter::format("{source!s}", &inputs, &context.cancellation)
+                .map_err(format_error)?
         }
         NativeValue::PreservedUnknown {
             value: Value::String(text),
@@ -317,8 +317,21 @@ fn preview_any(
             text
         }
         NativeValue::List { .. } => return Err(invalid("PreviewAny expects a mapped scalar")),
-        NativeValue::Handle { .. } => {
-            return Err(invalid("PreviewAny cannot render an opaque handle as text"));
+        NativeValue::Handle { value: handle } => {
+            let resolved = context
+                .handle_store()
+                .resolve(handle, handle.handle_type(), &context.cancellation)
+                .map_err(|error| match error {
+                    NativeHandleStoreError::Cancelled => interrupted("PreviewAny"),
+                    _ => invalid(error.to_string()),
+                })?;
+            let NativeStoredPayload::Tensor(tensor) = resolved.as_ref() else {
+                return Err(invalid(
+                    "PreviewAny requires a tensor or a serializable value",
+                ));
+            };
+            crate::text_format::preview_float_tensor(tensor.tensor(), &context.cancellation)
+                .map_err(format_error)?
         }
     };
     let ui = json!({"text": [&text]});

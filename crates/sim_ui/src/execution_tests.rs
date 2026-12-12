@@ -2457,6 +2457,24 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
     assert!(text.size.height > gpui::px(0.0));
     assert!(text.bottom() <= node.bottom());
     assert!(cx.debug_bounds("SIM-TEXT-PREVIEW-error-node").is_none());
+    let content = "SIM-TEXT-CONTENT-preview";
+    let initial = cx.debug_bounds(content).expect("visible content");
+    for distance in [-30.0, -5000.0, -30.0, 5000.0, 30.0] {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: text.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(distance))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("SIM-NODE-preview"), Some(node));
+        let scrolled = cx.debug_bounds(content).expect("scrollable content");
+        if distance < 0.0 {
+            assert!(scrolled.origin.y < initial.origin.y);
+        } else {
+            assert_eq!(scrolled, initial);
+        }
+    }
     item.update(cx, |item, cx| {
         item.associate_execution_attempt(attempt(680), cx)
     });

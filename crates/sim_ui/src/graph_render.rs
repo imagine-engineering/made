@@ -2479,7 +2479,15 @@ fn render_node(
                         .p(px(6.0 * node_scale))
                         .min_h_0()
                         .overflow_y_scroll()
-                        .child(text.clone()),
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let identifier = node.identifier.text();
+                                    move || format!("SIM-TEXT-CONTENT-{identifier}")
+                                })
+                                .child(text.clone()),
+                        ),
                 )
             })
             .into_any_element()
