@@ -5327,14 +5327,13 @@ fn linked_value(
                 node: source.clone(),
                 output_index,
             })?;
-    // A Number output may carry an exact integer. Only a declared INT to FLOAT
-    // connection requests a change of representation.
-    if let Some(output) = plan
-        .nodes
-        .get(source)
-        .and_then(|node| node.descriptor.outputs.get(output_index))
-        && output.produced_type
+    // MatchType elements retain their primitive representation through the
+    // wildcard list. Promote integers only when the consumer needs a float.
+    if let Some(node) = plan.nodes.get(source)
+        && let Some(output) = node.descriptor.outputs.get(output_index)
+        && (output.produced_type
             == sim_nodes::NativeValueType::Primitive(sim_nodes::NativePrimitiveType::Integer)
+            || crate::prompt_compiler::is_match_list(&node.descriptor))
         && let Some((input, _)) = target.resolved_input(name)
     {
         crate::prompt_compiler::promote_integer_input(&mut value, &input.accepted_types);

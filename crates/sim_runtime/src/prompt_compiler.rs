@@ -154,7 +154,19 @@ impl CompiledPlan {
 
     pub fn validate_integrity(&self) -> Result<(), PromptCompileError> {
         self.validate_provider_execution_identity()?;
-        for (node_id, node) in &self.nodes {
+        if topological_order(&self.nodes)? != self.topological_order {
+            return Err(PromptCompileError::InvalidCompiledPlan);
+        }
+        // A MatchType list carries the common type of its links. Recompute it
+        // after deserialization without changing the registry's wildcard schema.
+        let mut list_types = BTreeMap::new();
+        for node_id in &self.topological_order {
+            let node = self
+                .nodes
+                .get(node_id)
+                .ok_or(PromptCompileError::InvalidCompiledPlan)?;
+            let match_list = is_match_list(&node.descriptor);
+            let mut common_type = None;
             if node.id != *node_id
                 || node.class_type != node.descriptor.class_type
                 || node.descriptor.validate().is_err()
@@ -222,17 +234,37 @@ impl CompiledPlan {
                             .ok_or(PromptCompileError::InvalidCompiledPlan)?;
                         if *lazy != input.lazy
                             || *mode != input.cardinality
-                            || !type_union_accepts_output(
-                                &input.accepted_types,
-                                &output.produced_type,
-                            )
                             || (output.is_list
                                 && input.cardinality == NativePortCardinality::Scalar)
                         {
                             return Err(PromptCompileError::InvalidCompiledPlan);
                         }
+                        let produced = list_types
+                            .get(source)
+                            .copied()
+                            .unwrap_or(&output.produced_type);
+                        if !type_union_accepts_output(&input.accepted_types, produced)
+                            || (match_list
+                                && common_type.is_some_and(|previous| previous != produced))
+                        {
+                            if !match_list && !list_types.contains_key(source) {
+                                return Err(PromptCompileError::InvalidCompiledPlan);
+                            }
+                            return Err(PromptCompileError::IncompatibleLink {
+                                node: node_id.clone(),
+                                input: name.clone(),
+                                source_node: source.clone(),
+                                output_index: *output_index,
+                            });
+                        }
+                        if match_list {
+                            common_type = Some(produced);
+                        }
                     }
                 }
+            }
+            if let Some(produced) = common_type {
+                list_types.insert(node_id, produced);
             }
         }
         if (self.output_nodes.is_empty()
@@ -244,7 +276,6 @@ impl CompiledPlan {
                     .get(node_id)
                     .is_some_and(|node| node.descriptor.output_node)
             })
-            || topological_order(&self.nodes)? != self.topological_order
             || static_required_nodes(&self.nodes, &self.output_nodes) != self.static_required_nodes
         {
             return Err(PromptCompileError::InvalidCompiledPlan);
@@ -614,7 +645,8 @@ fn compile_inputs(
             })?;
             let list_compatible =
                 !output.is_list || input.cardinality != NativePortCardinality::Scalar;
-            if !type_union_accepts_output(&input.accepted_types, &output.produced_type)
+            if (!is_match_list(source_descriptor)
+                && !type_union_accepts_output(&input.accepted_types, &output.produced_type))
                 || !list_compatible
             {
                 return Err(PromptCompileError::IncompatibleLink {
@@ -1205,6 +1237,16 @@ fn resolve_structured_input_field_any(
         selected_field = Some(first);
     }
     selected_field
+}
+
+pub(crate) fn is_match_list(descriptor: &NativeNodeDescriptor) -> bool {
+    descriptor.class_type == "CreateList"
+        && descriptor
+            .source_schema
+            .as_ref()
+            .and_then(|schema| schema.node.feature_id.as_deref())
+            == Some("COMFY-NODE-0123")
+        && matches!(descriptor.outputs.as_slice(), [output] if output.is_list && output.produced_type == NativeValueType::Any)
 }
 
 fn type_union_accepts_output(union: &NativeTypeUnion, output: &NativeValueType) -> bool {

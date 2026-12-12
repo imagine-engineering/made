@@ -162,13 +162,12 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 required: source.requirement == NativeInputRequirement::Required,
                 hidden: false,
                 lazy: false,
-                cardinality: if matches!(
-                    node,
-                    Utility::PreviewAny | Utility::MathExpression | Utility::CustomCombo
-                ) {
-                    NativePortCardinality::Mapped
-                } else {
+                // These widgets store one structured value as a JSON array. The
+                // array is not a sequence of independent node invocations.
+                cardinality: if matches!(input.name.as_str(), "curve" | "editor_state") {
                     NativePortCardinality::Scalar
+                } else {
+                    NativePortCardinality::Mapped
                 },
                 allows_literal: !matches!(node, Utility::ImageHistogram)
                     && !matches!(input.name.as_str(), "histogram" | "background"),

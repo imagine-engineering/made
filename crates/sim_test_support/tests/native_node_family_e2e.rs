@@ -9426,6 +9426,131 @@ fn task679_create_list_maps_saved_links_through_cache_and_restart() -> Result<()
 }
 
 #[test]
+fn task679_list_types_reach_mapped_inputs_and_revalidate_after_restore()
+-> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/list-math-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let mut submission = graph_to_prompt(&workflow, &frontend, "task679-list-math")?;
+    let plan = compile_generated_native_prompt(submission.clone(), None)?;
+    let mut mismatched = plan.clone();
+    let Some(InputBinding::Link { output_index, .. }) = mismatched
+        .nodes
+        .get_mut(&NodeId::from("10"))
+        .and_then(|node| node.inputs.get_mut("inputs.input1"))
+    else {
+        return Err("missing list link".into());
+    };
+    *output_index = 1;
+    assert!(mismatched.validate_integrity().is_err());
+    let check = |plan, expected: [&str; 2]| {
+        verify_preview_plan(
+            plan,
+            json!([{"text":[expected[0]]},{"text":[expected[1]]}]),
+            NativeValue::List {
+                values: expected
+                    .into_iter()
+                    .map(|text| numeric_fixture_value(&json!(text)))
+                    .collect::<Result<_, _>>()?,
+            },
+        )
+    };
+    check(plan, ["628.25", "-85.0"])?;
+    let mut converted = submission.clone();
+    let convert = converted
+        .prompt
+        .0
+        .get_mut(&NodeId::from("11"))
+        .ok_or("missing conversion target")?;
+    convert.class_type = "ComfyNumberConvert".into();
+    convert.inputs = BTreeMap::from([("value".to_owned(), json!(["10", 0]))]);
+    check(
+        compile_generated_native_prompt(converted, None)?,
+        ["314.125", "-42.5"],
+    )?;
+    let mut resolutions = submission.clone();
+    for (node, value) in [("7", 1), ("9", 4)] {
+        resolutions
+            .prompt
+            .0
+            .get_mut(&NodeId::from(node))
+            .ok_or("missing list source")?
+            .inputs
+            .insert("value".into(), json!(value));
+    }
+    let list_inputs = &mut resolutions
+        .prompt
+        .0
+        .get_mut(&NodeId::from("10"))
+        .ok_or("missing integer list")?
+        .inputs;
+    list_inputs.insert("inputs.input0".into(), json!(["7", 1]));
+    list_inputs.insert("inputs.input1".into(), json!(["9", 1]));
+    let resolution = resolutions
+        .prompt
+        .0
+        .get_mut(&NodeId::from("11"))
+        .ok_or("missing resolution target")?;
+    resolution.class_type = "ResolutionSelector".into();
+    resolution.inputs = BTreeMap::from([
+        ("megapixels".into(), json!(["10", 0])),
+        ("aspect_ratio".into(), json!("1:1 (Square)")),
+        ("multiple".into(), json!(16)),
+    ]);
+    check(
+        compile_generated_native_prompt(resolutions, None)?,
+        ["1024", "2048"],
+    )?;
+    let list = NodeId::from("10");
+    submission
+        .prompt
+        .0
+        .get_mut(&list)
+        .ok_or("missing list")?
+        .inputs
+        .insert("inputs.input1".into(), json!(["9", 1]));
+    assert!(compile_generated_native_prompt(submission.clone(), None).is_err());
+    submission
+        .prompt
+        .0
+        .get_mut(&list)
+        .ok_or("missing list")?
+        .inputs
+        .insert("inputs.input0".into(), json!(["7", 1]));
+    let mut nested = submission
+        .prompt
+        .0
+        .get(&list)
+        .ok_or("missing list")?
+        .clone();
+    nested.inputs = BTreeMap::from([("inputs.input0".to_owned(), json!(["10", 0]))]);
+    submission.prompt.0.insert(NodeId::from("12"), nested);
+    submission
+        .prompt
+        .0
+        .get_mut(&NodeId::from("11"))
+        .ok_or("missing math")?
+        .inputs
+        .insert("values.a".into(), json!(["12", 0]));
+    check(
+        compile_generated_native_prompt(submission.clone(), None)?,
+        ["628.0", "-84.0"],
+    )?;
+    let incompatible = submission
+        .prompt
+        .0
+        .get_mut(&NodeId::from("11"))
+        .ok_or("missing math")?;
+    incompatible
+        .inputs
+        .insert("expression".into(), json!(["12", 0]));
+    assert!(compile_generated_native_prompt(submission, None).is_err());
+    Ok(())
+}
+
+#[test]
 fn task679_preview_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
     let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
         "../fixtures/nodes/utilities-comfy-node-0077/preview-any-workflow.json"
