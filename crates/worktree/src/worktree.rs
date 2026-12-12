@@ -153,6 +153,7 @@ pub struct PathPrefixScanRequest {
 
 struct ScanRequest {
     relative_paths: Vec<Arc<RelPath>>,
+    metadata_only_paths: Vec<Arc<RelPath>>,
     done: SmallVec<[barrier::Sender; 1]>,
 }
 
@@ -2504,10 +2505,23 @@ impl LocalWorktree {
         self.scan_requests_tx
             .try_send(ScanRequest {
                 relative_paths: paths,
+                metadata_only_paths: Vec::new(),
                 done: smallvec![tx],
             })
             .ok();
         rx
+    }
+
+    pub fn refresh_directory_metadata(&self, path: Arc<RelPath>) -> Result<barrier::Receiver> {
+        let (tx, rx) = barrier::channel();
+        self.scan_requests_tx
+            .try_send(ScanRequest {
+                relative_paths: Vec::new(),
+                metadata_only_paths: vec![path],
+                done: smallvec![tx],
+            })
+            .map_err(|_| anyhow!("Worktree scanner is unavailable"))?;
+        Ok(rx)
     }
 
     #[cfg(feature = "test-support")]
@@ -5469,6 +5483,15 @@ impl BackgroundScanner {
         request.relative_paths.sort_unstable();
         request.relative_paths.dedup();
         self.forcibly_load_paths(&request.relative_paths).await;
+        // A metadata refresh must not expand an ignored build tree, even when the
+        // watcher indexed the directory while this request was queued.
+        if !request.metadata_only_paths.is_empty() {
+            request
+                .relative_paths
+                .append(&mut request.metadata_only_paths);
+            request.relative_paths.sort_unstable();
+            request.relative_paths.dedup();
+        }
 
         let root_path = self.state.lock().await.snapshot.abs_path.clone();
         let root_canonical_path = self.fs.canonicalize(root_path.as_path()).await;
@@ -6576,7 +6599,16 @@ impl BackgroundScanner {
                         self.settings.is_path_always_included(path, is_dir);
                     fs_entry.is_hidden = self.settings.is_path_hidden(path);
 
-                    if let (Some(scan_queue_tx), true) = (&scan_queue_tx, is_dir) {
+                    if is_dir
+                        && scan_queue_tx.is_none()
+                        && fs_entry.is_ignored
+                        && state.snapshot.entry_for_path(path).is_none()
+                        && !self.should_scan_directory(&state, &fs_entry)
+                    {
+                        // A metadata-only refresh queues no scan. Match the watcher's
+                        // unloaded state so its later notification isn't a second change.
+                        fs_entry.kind = EntryKind::UnloadedDir;
+                    } else if let (Some(scan_queue_tx), true) = (&scan_queue_tx, is_dir) {
                         if self.should_scan_directory(&state, &fs_entry)
                             || (self.track_git_repositories
                                 && fs_entry.path.is_empty()
@@ -7080,6 +7112,9 @@ impl BackgroundScanner {
         let mut request = self.scan_requests_rx.recv().await?;
         while let Ok(next_request) = self.scan_requests_rx.try_recv() {
             request.relative_paths.extend(next_request.relative_paths);
+            request
+                .metadata_only_paths
+                .extend(next_request.metadata_only_paths);
             request.done.extend(next_request.done);
         }
         Ok(request)

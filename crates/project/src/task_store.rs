@@ -1476,6 +1476,39 @@ fn admit_coverage_task_sources(
 ))]
 impl TaskStore {
     #[cfg(feature = "cargo-workspace")]
+    async fn refresh_coverage_output_directory(
+        worktrees: &Entity<WorktreeStore>,
+        directory: &Path,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<()> {
+        use futures::StreamExt as _;
+
+        let report = directory.join(crate::rust_coverage_provider::CARGO_COVERAGE_ARTIFACT_PATH);
+        let parent = report.parent().context("Coverage report has no parent")?;
+        let refresh = worktrees.read_with(cx, |worktrees, cx| {
+            let (tree, path) = worktrees
+                .find_worktree(parent, cx)
+                .context("Coverage output is outside the host project")?;
+            let local = tree
+                .read(cx)
+                .as_local()
+                .context("Expected a local coverage worktree")?;
+            // Seal sources only after the scanner sees the prerequisite's directory
+            // creation and final metadata. The watcher may report either one late.
+            (!local.settings().is_path_excluded(&path))
+                .then(|| local.refresh_directory_metadata(path))
+                .transpose()
+        })?;
+        if let Some(mut refresh) = refresh {
+            refresh
+                .next()
+                .await
+                .context("Coverage directory refresh was cancelled")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cargo-workspace")]
     pub fn run_host_coverage_prerequisite(
         &self,
         prerequisite: &crate::cargo_workspace_store::HostCoveragePrerequisite,
@@ -1501,6 +1534,11 @@ impl TaskStore {
             !TrustedWorktrees::has_restricted_worktrees(worktree_store, cx),
             "Coverage before-launch Task requires a trusted project"
         );
+        let coverage_directory = prerequisite
+            .context
+            .cwd
+            .clone()
+            .context("Coverage Task has no working directory")?;
         let worktree_id = prerequisite.package.worktree_id;
         let package_scope = prerequisite
             .package
@@ -1648,6 +1686,16 @@ impl TaskStore {
                         anyhow::ensure!(
                             status.success(),
                             "Coverage before-launch Task exited with {status}"
+                        );
+                        Self::refresh_coverage_output_directory(
+                            &worktree_store,
+                            &coverage_directory,
+                            cx,
+                        )
+                        .await?;
+                        anyhow::ensure!(
+                            !invalidation.is_closed() && !observer_released.is_closed(),
+                            "Coverage before-launch Task authority changed"
                         );
                         Ok(())
                     }
@@ -2367,6 +2415,107 @@ impl crate::Project {
 
 #[cfg(test)]
 mod experimental_tests {
+    #[cfg(all(
+        feature = "cargo-workspace",
+        feature = "rust-coverage",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[gpui::test]
+    async fn coverage_prerequisite_directory_event_does_not_expire_source_admission(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fs::Fs as _;
+        use std::path::Path;
+
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            super::set_experimental_feature_for_test("rust-coverage-experimental", true, cx);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+        let filesystem = crate::FakeFs::new(cx.executor());
+        filesystem
+            .insert_tree(
+                "/workspace",
+                serde_json::json!({
+                    ".gitignore": "/target/\n",
+                    "src": { "main.rs": "fn main() {}" }
+                }),
+            )
+            .await;
+        let project = crate::Project::test(filesystem.clone(), ["/workspace".as_ref()], cx).await;
+        let (worktrees, coverage) = project.read_with(cx, |project, _| {
+            (
+                project.worktree_store(),
+                project.source_coverage_store().clone(),
+            )
+        });
+        let revision = |cx: &mut gpui::TestAppContext| {
+            coverage.read_with(cx, |coverage, _| {
+                coverage.request_version().expect("live session")
+            })
+        };
+        cx.run_until_parked();
+        filesystem.pause_events();
+        filesystem
+            .create_dir(Path::new("/workspace/target"))
+            .await
+            .expect("prerequisite output");
+        filesystem
+            .insert_file("/workspace/target/prepared", b"ready".to_vec())
+            .await;
+        super::TaskStore::refresh_coverage_output_directory(
+            &worktrees,
+            Path::new("/workspace"),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("index the prerequisite output");
+        let admitted = revision(cx);
+        filesystem.unpause_events_and_flush();
+        cx.run_until_parked();
+        assert_eq!(revision(cx), admitted, "late build directory notification");
+        filesystem.pause_events();
+        filesystem.touch_path("/workspace/target").await;
+        super::TaskStore::refresh_coverage_output_directory(
+            &worktrees,
+            Path::new("/workspace"),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("refresh an already indexed build directory");
+        let admitted = revision(cx);
+        filesystem.unpause_events_and_flush();
+        cx.run_until_parked();
+        assert_eq!(revision(cx), admitted, "late directory metadata change");
+        project.read_with(cx, |project, cx| {
+            let directory = project
+                .find_project_path("/workspace/target", cx)
+                .expect("build directory");
+            let tree = worktrees
+                .read(cx)
+                .worktree_for_id(directory.worktree_id, cx)
+                .expect("local worktree");
+            let entry = tree
+                .read(cx)
+                .entry_for_path(&directory.path)
+                .expect("indexed directory");
+            assert!(entry.kind.is_unloaded(), "ignored contents stay unloaded");
+        });
+        filesystem
+            .insert_file(
+                "/workspace/src/main.rs",
+                b"fn main() { changed(); }".to_vec(),
+            )
+            .await;
+        cx.run_until_parked();
+        assert_ne!(
+            revision(cx),
+            admitted,
+            "source edits still expire admission"
+        );
+    }
+
     #[gpui::test]
     fn experimental_fixture_bootstraps_settings_notifications_after_client_flags(
         cx: &mut gpui::TestAppContext,
