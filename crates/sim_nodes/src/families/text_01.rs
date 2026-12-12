@@ -687,7 +687,7 @@ fn json_extract(
     })
 }
 
-fn dump_json(
+pub(crate) fn dump_json(
     value: &Value,
     indent: usize,
     cancellation: &CancellationToken,
@@ -746,6 +746,10 @@ fn write_json_value(
                 output.push_str(&" ".repeat(depth * indent));
             }
             output.push('}');
+        }
+        Value::Number(number) if number.is_f64() => {
+            let number = number.as_f64().ok_or_else(|| invalid_inputs("Invalid JSON number"))?;
+            output.push_str(&crate::text_format::python_float(number));
         }
         _ => output.push_str(
             &serde_json::to_string(value).map_err(|error| invalid_inputs(error.to_string()))?,

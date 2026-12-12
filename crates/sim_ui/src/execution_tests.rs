@@ -2375,6 +2375,95 @@ fn graph_fixture(profile_id: ProfileId) -> Result<GraphWorkspaceModel, Box<dyn E
     Ok(model)
 }
 
+#[gpui::test]
+fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
+    let profile_id = profile(679);
+    let prompt_id = prompt(679);
+    let attempt_id = attempt(679);
+    let mut service = ExecutionPresentationService::new_with_first_attempt_id(8, attempt_id)
+        .expect("preview history");
+    service
+        .initialize_profile(
+            profile_id,
+            ExecutionDataSource::Live,
+            ExecutionSnapshotStatus::Ready,
+        )
+        .expect("preview profile");
+    acknowledge_queue(
+        &mut service,
+        profile_id,
+        prompt_id,
+        attempt_id,
+        request(679),
+    )
+    .expect("queue preview");
+    service
+        .apply_event(event(
+            profile_id,
+            prompt_id,
+            attempt_id,
+            0,
+            None,
+            AttemptEventKind::Started,
+        ))
+        .expect("start preview");
+    let mut completed = event(
+        profile_id,
+        prompt_id,
+        attempt_id,
+        1,
+        None,
+        AttemptEventKind::Succeeded,
+    );
+    completed.data = Some(json!({"ui_outputs": {
+        "preview": {"text": ["a long preview\n".repeat(80)]},
+        "error-node": {"text": ["different node type"]}
+    }}));
+    service.apply_event(completed).expect("finish preview");
+    cx.update(|cx| {
+        let model =
+            cx.new(|_| ExecutionUiModel::new(service, Arc::new(NativeUiControllerProbe::new())));
+        model.update(cx, |model, cx| {
+            model
+                .set_active_profile(profile_id, cx)
+                .expect("active profile")
+        });
+        cx.set_global(GlobalExecutionUiModel(model));
+    });
+    let mut graph = graph_fixture(profile_id).expect("graph");
+    graph
+        .apply(GraphCommand::AddNode {
+            node: GraphNode::new(
+                GraphIdentifier::from("preview"),
+                "PreviewAny",
+                "Preview as Text",
+                GraphPoint { x: 100.0, y: 100.0 },
+            ),
+            source: sim_runtime::NodeCreationSource::Library,
+        })
+        .expect("add preview");
+    let (item, cx) =
+        cx.add_window_view(|_, cx| GraphWorkspaceItem::new(graph, WeakEntity::new_invalid(), cx));
+    let selector = "SIM-TEXT-PREVIEW-preview";
+    assert!(cx.debug_bounds(selector).is_none());
+    item.update(cx, |item, cx| {
+        item.associate_execution_attempt(attempt_id, cx)
+    });
+    cx.run_until_parked();
+    let node = cx
+        .debug_bounds("SIM-NODE-preview")
+        .expect("preview node bounds");
+    let text = cx.debug_bounds(selector).expect("visible preview text");
+    assert!(text.size.height > gpui::px(0.0));
+    assert!(text.bottom() <= node.bottom());
+    assert!(cx.debug_bounds("SIM-TEXT-PREVIEW-error-node").is_none());
+    item.update(cx, |item, cx| {
+        item.associate_execution_attempt(attempt(680), cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector).is_none());
+}
+
 fn native_image_graph_fixture(
     profile_id: ProfileId,
 ) -> Result<GraphWorkspaceModel, Box<dyn Error>> {

@@ -1,0 +1,172 @@
+{
+  "source_sha256": "06539abd0ccfd7d85503b87cf416948ee2eca80dec6dac35dfc8710f3b493a8a",
+  "cases": [
+    {
+      "input": null,
+      "ui": {
+        "text": [
+          "None"
+        ]
+      },
+      "result": [
+        "None"
+      ]
+    },
+    {
+      "input": true,
+      "ui": {
+        "text": [
+          "True"
+        ]
+      },
+      "result": [
+        "True"
+      ]
+    },
+    {
+      "input": false,
+      "ui": {
+        "text": [
+          "False"
+        ]
+      },
+      "result": [
+        "False"
+      ]
+    },
+    {
+      "input": -9,
+      "ui": {
+        "text": [
+          "-9"
+        ]
+      },
+      "result": [
+        "-9"
+      ]
+    },
+    {
+      "input": 18446744073709551615,
+      "ui": {
+        "text": [
+          "18446744073709551615"
+        ]
+      },
+      "result": [
+        "18446744073709551615"
+      ]
+    },
+    {
+      "input": 0.0,
+      "ui": {
+        "text": [
+          "0.0"
+        ]
+      },
+      "result": [
+        "0.0"
+      ]
+    },
+    {
+      "input": -0.0,
+      "ui": {
+        "text": [
+          "-0.0"
+        ]
+      },
+      "result": [
+        "-0.0"
+      ]
+    },
+    {
+      "input": 1e-06,
+      "ui": {
+        "text": [
+          "1e-06"
+        ]
+      },
+      "result": [
+        "1e-06"
+      ]
+    },
+    {
+      "input": 1e+17,
+      "ui": {
+        "text": [
+          "1e+17"
+        ]
+      },
+      "result": [
+        "1e+17"
+      ]
+    },
+    {
+      "input": "",
+      "ui": {
+        "text": [
+          ""
+        ]
+      },
+      "result": [
+        ""
+      ]
+    },
+    {
+      "input": "Hello\n\ud83c\udf0d",
+      "ui": {
+        "text": [
+          "Hello\n\ud83c\udf0d"
+        ]
+      },
+      "result": [
+        "Hello\n\ud83c\udf0d"
+      ]
+    },
+    {
+      "input": [
+        "a",
+        0
+      ],
+      "ui": {
+        "text": [
+          "[\n    \"a\",\n    0\n]"
+        ]
+      },
+      "result": [
+        "[\n    \"a\",\n    0\n]"
+      ]
+    },
+    {
+      "input": {},
+      "ui": {
+        "text": [
+          "{}"
+        ]
+      },
+      "result": [
+        "{}"
+      ]
+    },
+    {
+      "input": {
+        "caf\u00e9": [
+          "\ud83c\udf0d",
+          1e-06,
+          true,
+          null
+        ],
+        "a": {
+          "b": "a\nb"
+        }
+      },
+      "ui": {
+        "text": [
+          "{\n    \"caf\\u00e9\": [\n        \"\\ud83c\\udf0d\",\n        1e-06,\n        true,\n        null\n    ],\n    \"a\": {\n        \"b\": \"a\\nb\"\n    }\n}"
+        ]
+      },
+      "result": [
+        "{\n    \"caf\\u00e9\": [\n        \"\\ud83c\\udf0d\",\n        1e-06,\n        true,\n        null\n    ],\n    \"a\": {\n        \"b\": \"a\\nb\"\n    }\n}"
+      ]
+    }
+  ]
+}

@@ -4,20 +4,22 @@ use crate::{
     NativeNode, NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext,
     NativeNodeContractError, NativeNodeDescriptor, NativeNodeFailure, NativeNodeFailureKind,
     NativeNodeOutcome, NativeNodePresentation, NativeOutputDescriptor, NativePortCardinality,
-    NativePrimitive, NativeStoredPayload, NativeValue, built_in_source_schema,
-    native_value_type_for_output_schema, native_value_types_for_input_schema,
+    NativePrimitive, NativeStoredPayload, NativeTextFormatError, NativeTextFormatter, NativeValue,
+    built_in_source_schema, native_value_type_for_output_schema,
+    native_value_types_for_input_schema,
     text_format::{python_unicode_15_decimal_digit, quoted},
 };
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sim_tensor::NativeTensorRole;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "ColorToRGBInt",
     "ComfyNumberConvert",
     "CurveEditor",
     "ImageHistogram",
+    "PreviewAny",
     "ResolutionSelector",
 ];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
@@ -40,6 +42,7 @@ enum Utility {
     NumberConvert,
     CurveEditor,
     ImageHistogram,
+    PreviewAny,
     ResolutionSelector,
 }
 
@@ -49,6 +52,7 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
         Utility::NumberConvert,
         Utility::CurveEditor,
         Utility::ImageHistogram,
+        Utility::PreviewAny,
         Utility::ResolutionSelector,
     ]
     .into_iter()
@@ -82,6 +86,17 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             &["rgb", "luminance", "red", "green", "blue"],
             &[],
         ),
+        Utility::PreviewAny => (
+            &["source"],
+            &["STRING"],
+            &[
+                "show output",
+                "inspect",
+                "debug",
+                "print value",
+                "show text",
+            ],
+        ),
         Utility::ResolutionSelector => (
             &["aspect_ratio", "megapixels", "multiple"],
             &["width", "height"],
@@ -112,7 +127,11 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 required: source.requirement == NativeInputRequirement::Required,
                 hidden: false,
                 lazy: false,
-                cardinality: NativePortCardinality::Scalar,
+                cardinality: if matches!(node, Utility::PreviewAny) {
+                    NativePortCardinality::Mapped
+                } else {
+                    NativePortCardinality::Scalar
+                },
                 allows_literal: !matches!(node, Utility::ImageHistogram)
                     && input.name != "histogram",
             })
@@ -144,15 +163,18 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             inputs,
             dynamic_inputs: Vec::new(),
             outputs,
-            output_node: false,
+            output_node: matches!(node, Utility::PreviewAny),
             effect: NativeEffectClass::Pure,
             cache: NativeCachePolicy::InputIdentity,
         },
         presentation: NativeNodePresentation {
-            display_name: catalog
-                .presentation
-                .display_name
-                .unwrap_or_else(|| node.class_type().to_owned()),
+            display_name: match node {
+                Utility::PreviewAny => "Preview as Text".to_owned(),
+                _ => catalog
+                    .presentation
+                    .display_name
+                    .unwrap_or_else(|| node.class_type().to_owned()),
+            },
             category: "utilities".to_owned(),
             description: match node {
                 Utility::ColorPicker => {
@@ -176,6 +198,7 @@ impl NativeNode for Utility {
             Self::NumberConvert => "ComfyNumberConvert",
             Self::CurveEditor => "CurveEditor",
             Self::ImageHistogram => "ImageHistogram",
+            Self::PreviewAny => "PreviewAny",
             Self::ResolutionSelector => "ResolutionSelector",
         }
     }
@@ -185,6 +208,7 @@ impl NativeNode for Utility {
             Self::ColorPicker => "source-61e37fc0-v1",
             Self::NumberConvert => "source-3249f74c-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
+            Self::PreviewAny => "source-06539abd-v1",
             Self::ResolutionSelector => "source-2c6ca2d3-v1",
         }
     }
@@ -221,6 +245,7 @@ impl Utility {
         };
         let outputs = match self {
             Self::ImageHistogram => return image_histogram(context, inputs),
+            Self::PreviewAny => return preview_any(context, inputs),
             Self::CurveEditor => return curve_editor(inputs),
             Self::ColorPicker => {
                 let NativePrimitive::String(color) = take("color")? else {
@@ -251,6 +276,63 @@ impl Utility {
             effects: Vec::new(),
         })
     }
+}
+
+fn preview_any(
+    context: &NativeNodeContext,
+    inputs: BTreeMap<String, NativeValue>,
+) -> Result<NativeNodeOutcome, NativeNodeFailure> {
+    let source = inputs
+        .get("source")
+        .filter(|_| inputs.len() == 1)
+        .ok_or_else(|| invalid("PreviewAny expects one source"))?;
+    source
+        .validate()
+        .map_err(|error| invalid(error.to_string()))?;
+    let text = match source {
+        NativeValue::Primitive { .. } => {
+            NativeTextFormatter::format("{source!s}", &inputs, &context.cancellation).map_err(
+                |error| match error {
+                    NativeTextFormatError::Cancelled => interrupted("PreviewAny"),
+                    error => invalid(error.to_string()),
+                },
+            )?
+        }
+        NativeValue::PreservedUnknown {
+            value: Value::String(text),
+            ..
+        } => text.clone(),
+        NativeValue::PreservedUnknown { value, .. } => {
+            let json =
+                crate::generated_text_01::dump_json(value, 4, &context.cancellation, "PreviewAny")?;
+            // Python's json.dumps escapes non-ASCII code points as UTF-16 units.
+            let mut text = String::with_capacity(json.len());
+            for unit in json.encode_utf16() {
+                if unit < 0x7f {
+                    text.push(unit as u8 as char);
+                } else {
+                    write!(text, "\\u{unit:04x}").map_err(|error| invalid(error.to_string()))?;
+                }
+            }
+            text
+        }
+        NativeValue::List { .. } => return Err(invalid("PreviewAny expects a mapped scalar")),
+        NativeValue::Handle { .. } => {
+            return Err(invalid("PreviewAny cannot render an opaque handle as text"));
+        }
+    };
+    let ui = json!({"text": [&text]});
+    let output = NativeValue::Primitive {
+        value: NativePrimitive::String(text),
+    };
+    output
+        .validate()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(NativeNodeOutcome::Values {
+        outputs: vec![output],
+        ui: Some(ui),
+        effects: Vec::new(),
+    })
 }
 
 fn curve_editor(

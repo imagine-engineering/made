@@ -309,6 +309,7 @@ impl GraphWorkspaceItem {
                     if current_navigation != self.execution_projection_navigation.as_deref() {
                         attempt.progress = None;
                         attempt.node_progress.clear();
+                        attempt.text_outputs.clear();
                         attempt.preview = None;
                         attempt.previews.clear();
                     }

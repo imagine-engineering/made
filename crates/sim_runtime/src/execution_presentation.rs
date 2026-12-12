@@ -88,6 +88,8 @@ pub struct AttemptPresentation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previews: Vec<ExecutionPreview>,
     pub outputs: Vec<ExecutionOutput>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub text_outputs: BTreeMap<NodeId, String>,
     pub failure: Option<ExecutionFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_reason: Option<String>,
@@ -117,6 +119,7 @@ impl AttemptPresentation {
             preview: None,
             previews: Vec::new(),
             outputs: Vec::new(),
+            text_outputs: BTreeMap::new(),
             failure: None,
             interrupted_reason: None,
             recovery_interruption_reason: None,
@@ -202,10 +205,33 @@ impl AttemptPresentation {
                     self.effective_backend = Some(effective_backend);
                 }
             }
+            AttemptEventKind::Succeeded => {
+                if let Some(outputs) = event
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("ui_outputs"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (node, output) in outputs {
+                        let entries = output
+                            .as_array()
+                            .map_or_else(|| std::slice::from_ref(output), Vec::as_slice);
+                        let lines = entries
+                            .iter()
+                            .filter_map(|entry| entry.get("text")?.as_array())
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>();
+                        if !lines.is_empty() {
+                            self.text_outputs
+                                .insert(NodeId(node.clone()), lines.join("\n"));
+                        }
+                    }
+                }
+            }
             AttemptEventKind::CacheHit
             | AttemptEventKind::OutputPrepared { .. }
             | AttemptEventKind::CancelRequested { .. }
-            | AttemptEventKind::Succeeded
             | AttemptEventKind::Cancelled => {}
         }
         self.apply_output_availability_overrides(record);
@@ -3434,6 +3460,47 @@ mod tests {
             kind,
             data: None,
         }
+    }
+
+    #[test]
+    fn successful_text_previews_survive_history_replay() -> Result<(), Box<dyn std::error::Error>> {
+        let profile_id = profile(1);
+        let prompt_id = PromptId(Uuid::from_u128(21));
+        let attempt_id = AttemptId(Uuid::from_u128(22));
+        let mut record = AttemptRecord::queued(profile_id, prompt_id, attempt_id);
+        record.apply(event(
+            profile_id,
+            prompt_id,
+            attempt_id,
+            0,
+            None,
+            AttemptEventKind::Started,
+        ))?;
+        let mut terminal = event(
+            profile_id,
+            prompt_id,
+            attempt_id,
+            1,
+            None,
+            AttemptEventKind::Succeeded,
+        );
+        terminal.data = Some(serde_json::json!({"ui_outputs": {
+            "single": {"text": ["line 1\nline 2"]},
+            "mapped": [{"text": ["a"]}, {"text": ["b", "c"]}],
+            "image": {"images": []},
+            "malformed": {"text": [null, 7]}
+        }}));
+        assert!(reduce_record(&record).text_outputs.is_empty());
+        record.apply(terminal)?;
+        let restored: AttemptRecord = serde_json::from_slice(&serde_json::to_vec(&record)?)?;
+        assert_eq!(
+            reduce_record(&restored).text_outputs,
+            BTreeMap::from([
+                (NodeId::from("single"), "line 1\nline 2".to_owned()),
+                (NodeId::from("mapped"), "a\nb\nc".to_owned()),
+            ])
+        );
+        Ok(())
     }
 
     #[test]

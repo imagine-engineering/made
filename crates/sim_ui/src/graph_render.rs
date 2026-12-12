@@ -2413,6 +2413,13 @@ fn render_node(
                 )
         })
         .collect::<Vec<_>>();
+    let text_output = execution
+        .filter(|_| node.type_identifier == "PreviewAny")
+        .and_then(|attempt| {
+            attempt
+                .text_outputs
+                .get(&sim_types::NodeId(node.identifier.text()))
+        });
     let body = if node.collapsed {
         div().into_any_element()
     } else {
@@ -2421,6 +2428,9 @@ fn render_node(
             .px(px(8.0 * node_scale))
             .py(px(4.0 * node_scale))
             .text_size(px((12.0 * node_scale).max(4.0)))
+            .when(text_output.is_some(), |body| {
+                body.flex_1().min_h_0().overflow_hidden()
+            })
             .child(
                 h_flex()
                     .items_start()
@@ -2454,6 +2464,24 @@ fn render_node(
                         render_widget(node.identifier.clone(), widget, node_scale, item, cx)
                     }),
             )
+            .when_some(text_output, |body, text| {
+                body.child(
+                    div()
+                        .id(format!("sim-text-preview-{}", node.identifier.text()))
+                        .debug_selector({
+                            let identifier = node.identifier.text();
+                            move || format!("SIM-TEXT-PREVIEW-{identifier}")
+                        })
+                        .role(Role::Status)
+                        .aria_label(format!("Preview as Text: {text}"))
+                        .bg(rgb(0x20242c))
+                        .rounded_sm()
+                        .p(px(6.0 * node_scale))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(text.clone()),
+                )
+            })
             .into_any_element()
     };
     div()
@@ -2470,6 +2498,7 @@ fn render_node(
         .role(Role::Group)
         .aria_label(aria_label)
         .aria_selected(selected)
+        .when(text_output.is_some(), |element| element.flex().flex_col())
         .absolute()
         .left(px(screen.x))
         .top(px(screen.y))

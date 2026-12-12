@@ -1303,7 +1303,7 @@ const PYTHON_UNICODE_15_NONPRINTABLE_RANGES: &[(u32, u32)] = &[
     (0xe01f0, 0x10ffff),
 ];
 
-fn python_float(value: f64) -> String {
+pub(crate) fn python_float(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();
     }

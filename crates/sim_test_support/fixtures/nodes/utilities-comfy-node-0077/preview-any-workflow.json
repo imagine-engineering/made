@@ -1,0 +1,89 @@
+{
+  "version": 0.4,
+  "last_node_id": 8,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": "7",
+      "type": "ComfyNumberConvert",
+      "pos": [
+        40,
+        55
+      ],
+      "size": [
+        230,
+        130
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "FLOAT",
+          "type": "FLOAT",
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "INT",
+          "type": "INT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "value"
+        ]
+      },
+      "widgets_values": [
+        "314.125"
+      ]
+    },
+    {
+      "id": "8",
+      "type": "PreviewAny",
+      "pos": [
+        400,
+        55
+      ],
+      "size": [
+        340,
+        155
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [
+      1,
+      "7",
+      0,
+      "8",
+      0,
+      "FLOAT"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {}
+}

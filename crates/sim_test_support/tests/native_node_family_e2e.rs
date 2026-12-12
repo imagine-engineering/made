@@ -8769,6 +8769,147 @@ fn verify_numeric_source(
 }
 
 #[test]
+fn task679_preview_matches_pinned_source_and_cancellation() -> Result<(), Box<dyn Error>> {
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/preview-any-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "eb44edc6748257374cbb87823fffc086ba36e4f9633e7e364cfce3bc82dbed5a"
+    );
+    let fixture: Value = serde_json::from_slice(bytes)?;
+    let cases = fixture["cases"].as_array().ok_or("missing preview cases")?;
+    assert_eq!(cases.len(), 14);
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry.node("PreviewAny").ok_or("missing PreviewAny")?;
+    let descriptor = registry
+        .descriptor("PreviewAny")
+        .ok_or("missing preview descriptor")?;
+    assert!(descriptor.output_node);
+    assert_eq!(descriptor.effect, sim_nodes::NativeEffectClass::Pure);
+    assert_eq!(
+        descriptor.cache,
+        sim_nodes::NativeCachePolicy::InputIdentity
+    );
+    let input = descriptor.inputs.first().ok_or("missing source")?;
+    assert_eq!(input.cardinality, NativePortCardinality::Mapped);
+    assert_eq!(input.accepted_types.members(), &[NativeValueType::Any]);
+    let (_, authority) = CpuWorkspaceAuthority::create_backend(1)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67948));
+    let generation = NativeHandleStoreGeneration::with_capacities(1, 1)?;
+    let store = generation.handle_store_for_attempt(attempt);
+    let context = |cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67949)),
+            attempt,
+            NodeId::from("preview"),
+            cancellation,
+            authority.authorize_workspace(0)?,
+            store.clone(),
+        )?)
+    };
+    let cancelled = CancellationToken::default();
+    assert!(cancelled.cancel());
+    let error = smol::block_on(node.execute(context(cancelled)?, BTreeMap::new()))
+        .expect_err("cancelled preview");
+    assert_eq!(error.kind, NativeNodeFailureKind::Interrupted);
+    let invalid =
+        smol::block_on(node.execute(context(CancellationToken::default())?, BTreeMap::new()))
+            .expect_err("missing source");
+    assert_eq!(invalid.code, "invalid_node_inputs");
+    for case in cases {
+        let source = match &case["input"] {
+            Value::Null => NativeValue::Primitive {
+                value: NativePrimitive::Null,
+            },
+            value @ (Value::Object(_) | Value::Array(_)) => NativeValue::PreservedUnknown {
+                type_name: "zed.json@1".to_owned(),
+                value: value.clone(),
+            },
+            value => numeric_fixture_value(value)?,
+        };
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = smol::block_on(node.execute(
+            context(CancellationToken::default())?,
+            BTreeMap::from([("source".to_owned(), source)]),
+        ))?
+        else {
+            return Err("unexpected preview outcome".into());
+        };
+        assert_eq!(
+            outputs,
+            vec![numeric_fixture_value(&case["result"][0])?],
+            "{case}"
+        );
+        assert_eq!(ui.as_ref(), Some(&case["ui"]));
+        assert!(effects.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn task679_preview_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/preview-any-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-preview")?;
+    let plan = compile_generated_native_prompt(submission, None)?;
+    let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    persisted.validate_integrity()?;
+    let preview = NodeId::from("8");
+    assert_eq!(
+        persisted.output_nodes.as_slice(),
+        std::slice::from_ref(&preview)
+    );
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(1024)?;
+    let backend = Arc::new(backend);
+    let executor = || {
+        NativeImageExecutor::new_with_generated_registry(
+            PROFILE_ID,
+            BTreeMap::new(),
+            true,
+            backend.clone(),
+        )
+    };
+    let run = |executor: &NativeImageExecutor, plan: &CompiledPlan, attempt| {
+        Ok::<_, Box<dyn Error>>(executor.execute_blocking(
+            plan,
+            AttemptId(Uuid::from_u128(attempt)),
+            CancellationToken::default(),
+            0,
+            authority.authorize_workspace(0)?,
+        )?)
+    };
+    let original = executor()?;
+    let first = run(&original, &plan, 0x67950)?;
+    let cached = run(&original, &persisted, 0x67951)?;
+    let recovered = run(&executor()?, &persisted, 0x67952)?;
+    for execution in [&first, &cached, &recovered] {
+        assert_eq!(
+            execution.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            execution.report.error
+        );
+        assert_eq!(
+            execution.report.ui_outputs.get(&preview),
+            Some(&json!({"text": ["314.125"]}))
+        );
+        assert_eq!(
+            execution.report.outputs.get(&preview),
+            Some(&vec![numeric_fixture_value(&json!("314.125"))?])
+        );
+        assert!(execution.output_proposals.is_empty());
+    }
+    assert!(cached.report.cache_hits > first.report.cache_hits);
+    Ok(())
+}
+
+#[test]
 fn task679_numeric_workflow_preserves_links_cache_and_png_output() -> Result<(), Box<dyn Error>> {
     let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
         "../fixtures/nodes/utilities-comfy-node-0077/numeric-utilities-workflow.json"
