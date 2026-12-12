@@ -770,6 +770,14 @@ pub struct DependenciesPanel {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(PartialEq, Eq)]
+struct ModuleBuildFile {
+    server_id: lsp::LanguageServerId,
+    generation: u64,
+    path: ProjectPath,
+    entry_id: project::ProjectEntryId,
+}
+
 struct DependencyNavigation {
     path: ProjectPath,
     server_id: lsp::LanguageServerId,
@@ -4487,6 +4495,61 @@ impl DependenciesPanel {
         );
     }
 
+    fn selected_module_build_file(&self, cx: &App) -> Option<ModuleBuildFile> {
+        let row = self.host.visible_rows().get(self.host.selected_index()?)?;
+        let project = self.project.read(cx);
+        let (snapshot, module_id) = if let Some(receipt) = self.operation_selections.get(&row.id) {
+            let snapshot = admitted_dependency_snapshot(project, receipt.worktree_id, cx)?;
+            if receipt.server_id != snapshot.server_id || receipt.generation != snapshot.generation
+            {
+                return None;
+            }
+            (
+                snapshot,
+                jdtls_module_node_id(snapshot, &receipt.module_root, self.view),
+            )
+        } else {
+            // Combined-view tasks and nonresolvable configurations have no execution receipt.
+            self.provider_servers
+                .iter()
+                .find_map(|(server, worktree, provider)| {
+                    if *provider != DependencyProvider::Jdtls || self.view == BuildToolView::Maven {
+                        return None;
+                    }
+                    let snapshot = admitted_dependency_snapshot(project, *worktree, cx)?;
+                    if snapshot.server_id != *server {
+                        return None;
+                    }
+                    snapshot.projects.iter().find_map(|module| {
+                        let gradle = module.gradle.as_ref()?;
+                        let id = jdtls_module_node_id(snapshot, &module.module_root, self.view);
+                        (row.id == gradle_configuration_node_id(&id, &row.label)
+                            || row.id == gradle_task_node_id(&id, gradle, &row.label))
+                        .then_some((snapshot, id))
+                    })
+                })?
+        };
+        let navigation = self.navigation.get(&module_id)?;
+        if navigation.provider != DependencyProvider::Jdtls
+            || navigation.kind != DependencyNavigationKind::File
+            || !navigation.matches(
+                snapshot.server_id,
+                snapshot.worktree_id,
+                snapshot.generation,
+                true,
+            )
+        {
+            return None;
+        }
+        let worktree = project.worktree_for_id(snapshot.worktree_id, cx)?;
+        Some(ModuleBuildFile {
+            server_id: snapshot.server_id,
+            generation: snapshot.generation,
+            entry_id: visible_build_file(worktree.read(cx), &navigation.path)?,
+            path: navigation.path.clone(),
+        })
+    }
+
     fn show_graph_context_menu(
         &mut self,
         id: LanguageToolNodeId,
@@ -4502,6 +4565,7 @@ impl DependenciesPanel {
         let cancel_ordered = self.can_cancel_ordered_operations();
         let cancel_operation = self.operation_cancel_targets().get(&id).copied();
         let operation = self.operation_selections.get(&id);
+        let build_file = self.selected_module_build_file(cx);
         let is_operation_row = operation.is_some() || cancel_operation.is_some();
         let can_run_operation =
             operation.is_some_and(|receipt| self.operation_host_is_available(receipt, cx));
@@ -4616,6 +4680,7 @@ impl DependenciesPanel {
             });
         let has_inspection = self.graph_inspection.is_some();
         if !can_run_operation
+            && build_file.is_none()
             && cancel_operation.is_none()
             && !queue.add_to_queue
             && !is_queue_row
@@ -4639,6 +4704,7 @@ impl DependenciesPanel {
         let panel = cx.weak_entity();
         let menu_panel = panel.clone();
         let menu_view = self.view;
+        let file_panel = panel.clone();
         let context_menu = ui::ContextMenu::build(window, cx, move |menu, _, _| {
             let menu = menu.context(focus_handle).activate_entries_when(move |cx| {
                 menu_panel
@@ -4834,6 +4900,22 @@ impl DependenciesPanel {
                         .action("Cancel selected import", Box::new(CancelSelectedImport));
                 }
                 menu
+            }).when_some(build_file, |menu, target| {
+                let label = if menu_view == BuildToolView::Maven {
+                    "Open module POM"
+                } else {
+                    "Open module build script"
+                };
+                menu.entry(label, None, move |window, cx| {
+                    file_panel.update(cx, |panel, cx| {
+                        if panel.selected_module_build_file(cx).as_ref() != Some(&target) {
+                            panel.operation_notice = Some("The module build file changed. Refresh the project and try again.".into());
+                            cx.notify();
+                            return;
+                        }
+                        panel.open_workspace_file(target.path.clone(), window, cx);
+                    }).log_err();
+                })
             })
         });
         let menu_focus = context_menu.focus_handle(cx);
@@ -7259,6 +7341,10 @@ impl DependenciesPanel {
             });
             return;
         }
+        self.open_workspace_file(path, window, cx);
+    }
+
+    fn open_workspace_file(&self, path: ProjectPath, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self
             .with_workspace_window(window, cx, |workspace, window, cx| {
                 workspace.open_path(path, None, true, window, cx)
@@ -10182,15 +10268,17 @@ fn visible_module_manifest(
         }
     };
     let maven = manifest("pom.xml");
-    let gradle = manifest("build.gradle.kts").or_else(|| manifest("build.gradle"));
-    match build_system {
-        Some(KotlinBuildSystem::Maven) => maven,
-        Some(KotlinBuildSystem::Gradle) => gradle,
-        Some(KotlinBuildSystem::Unknown) | None => match (maven, gradle) {
-            (Some(_), Some(_)) => None,
-            (maven, gradle) => maven.or(gradle),
-        },
+    if build_system == Some(KotlinBuildSystem::Maven) {
+        return maven;
     }
+    let gradle = match (manifest("build.gradle.kts"), manifest("build.gradle")) {
+        (Some(_), Some(_)) => return None,
+        (kotlin, groovy) => kotlin.or(groovy),
+    };
+    if build_system == Some(KotlinBuildSystem::Gradle) {
+        return gradle;
+    }
+    maven.xor(gradle)
 }
 
 fn mark_manifest_navigation(
@@ -16202,6 +16290,11 @@ mod tests {
                 .as_unix_str(),
             "application/pom.xml"
         );
+        assert!(
+            visible_module_manifest(&root, Some(KotlinBuildSystem::Gradle), |_| true).is_none()
+        );
+        assert!(visible_module_manifest(&root, None, |_| true).is_none());
+        assert!(visible_module_manifest(&root, Some(KotlinBuildSystem::Maven), |_| true).is_some());
         assert!(visible_module_manifest(&root, None, both_visible).is_none());
         assert!(
             visible_module_manifest(&root, Some(KotlinBuildSystem::Unknown), both_visible)
@@ -18032,6 +18125,57 @@ mod tests {
         assert!(pending.send(handle()).is_err());
         assert!(events.lock().expect("events").is_empty());
 
+        let (command, manifest) = match provider {
+            GraphFixtureProvider::Maven => ("Open module POM", "application/pom.xml"),
+            GraphFixtureProvider::Gradle => {
+                ("Open module build script", "application/build.gradle")
+            }
+        };
+        open_selected_row_menu(&panel, cx);
+        panel.update(cx, |panel, _| {
+            panel
+                .operation_selections
+                .get_mut(&first)
+                .expect("selected operation")
+                .generation += 1;
+        });
+        confirm_open_menu_item(cx, command);
+        assert!(workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).is_none()));
+        panel.update(cx, |panel, cx| {
+            assert!(panel.selected_module_build_file(cx).is_none());
+            assert!(
+                panel
+                    .operation_notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("build file changed"))
+            );
+            panel.rebuild(cx);
+        });
+        if provider == GraphFixtureProvider::Gradle {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.set_view(BuildToolView::Dependencies, window, cx);
+                panel.host.expand_all();
+                let task = panel
+                    .host
+                    .visible_rows()
+                    .iter()
+                    .find(|row| row.label == ":application:verify")
+                    .expect("Gradle task in the combined view")
+                    .id
+                    .clone();
+                panel.host.select(task);
+                assert!(panel.operation_selections.is_empty());
+            });
+            invoke_selected_row_command(&panel, cx, command);
+            assert_eq!(
+                workspace.read_with(cx, |workspace, cx| workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))),
+                Some(path(worktree_id, manifest))
+            );
+            assert!(events.lock().expect("events").is_empty());
+            panel.update_in(cx, |panel, window, cx| panel.set_view(view, window, cx));
+        }
         for (id, receipt) in &selections {
             panel.update(cx, |panel, cx| {
                 panel.host.expand_all();
@@ -18039,6 +18183,15 @@ mod tests {
                 assert_eq!(panel.host.selected(), Some(id));
                 cx.notify();
             });
+            let before = events.lock().expect("events").len();
+            invoke_selected_row_command(&panel, cx, command);
+            assert_eq!(
+                workspace.read_with(cx, |workspace, cx| workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))),
+                Some(path(worktree_id, manifest))
+            );
+            assert_eq!(events.lock().expect("events").len(), before);
             invoke_selected_row_command(&panel, cx, "Run offline through Tasks");
             let plan = lsp_store.read_with(cx, |store, _| {
                 let (snapshot, current) =
@@ -18158,6 +18311,17 @@ mod tests {
                 )));
             });
         }
+        panel.update(cx, |panel, cx| {
+            let id = panel
+                .operation_selections
+                .keys()
+                .next()
+                .expect("current operation")
+                .clone();
+            panel.host.expand_all();
+            panel.host.select(id);
+            assert!(panel.selected_module_build_file(cx).is_some());
+        });
         let store = project.read_with(cx, |project, _| project.worktree_store());
         let trust = cx.read(|cx| TrustedWorktrees::try_get_global(cx).expect("trust"));
         trust.update(cx, |trust, cx| {
@@ -18169,6 +18333,7 @@ mod tests {
         });
         cx.run_until_parked();
         panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.selected_module_build_file(cx).is_none());
             panel.rebuild(cx);
             assert!(panel.operation_selections.is_empty());
             panel.run_selected_offline_operation(window, cx);
@@ -18737,6 +18902,18 @@ mod tests {
                 });
             };
             select(cx);
+            if provider == GraphFixtureProvider::Gradle
+                && matches!(outcome, MavenGraphOutcome::PanelControls)
+            {
+                invoke_selected_row_command(&panel, cx, "Open module build script");
+                assert_eq!(
+                    workspace.read_with(cx, |workspace, cx| workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx))),
+                    Some(path(worktree_id, "application/build.gradle"))
+                );
+                select(cx);
+            }
             if provider == GraphFixtureProvider::Gradle {
                 panel.update(cx, |panel, cx| {
                     let invalid = panel
@@ -18757,6 +18934,10 @@ mod tests {
                     0,
                     "nonresolvable selection cannot dispatch"
                 );
+                if matches!(outcome, MavenGraphOutcome::PanelControls) {
+                    invoke_selected_row_command(&panel, cx, "Open module build script");
+                    assert!(panel.read_with(cx, |panel, cx| !panel.can_collect_selected_graph(cx)));
+                }
                 select(cx);
             }
             workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));

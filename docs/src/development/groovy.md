@@ -424,6 +424,14 @@ The Gradle tree shows collected coordinates and transitive paths under the
 reported configuration. Maven nests modules from the reported reactor and
 shows admitted dependency occurrences, with scopes in their row details.
 
+To inspect a module's build file, press Shift-F10 or secondary-click the row.
+On a Gradle task or configuration, choose **Open module build script**. On a
+Maven phase or plugin goal, choose **Open module POM**. These commands open
+the file in the editor without running a Task or collecting a graph. They
+require current metadata and a visible file in a trusted project. If both
+`build.gradle` and `build.gradle.kts` are present in a module, open the
+intended file from the Project panel.
+
 Graph search and fact filters read admitted data without resolving it again.
 **Tree groups** switches the fact list between grouped and flat rows. Maven's
 scope filter uses the reported edge scopes. Gradle diagram scopes come from
