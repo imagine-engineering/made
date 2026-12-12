@@ -421,7 +421,7 @@ pub enum GddArchiveError {
     #[error("Fill requires editable vector artwork or a supported color layer.")]
     UnsupportedCanvasFill,
     #[error("The Graphite Canvas cannot select artwork in this region.")]
-    UnsupportedCanvasArtworkBoxSelection,
+    UnsupportedCanvasArtworkRegion,
     #[error("The Gradient tool requires supported editable vector artwork.")]
     UnsupportedCanvasGradient,
     #[error("The Gradient target layer is locked.")]
@@ -11962,11 +11962,12 @@ impl InspectedGddV1 {
         self.canvas_artwork_hit_for_layer(document, layer)
     }
 
-    pub fn select_canvas_artwork_box(
+    pub fn select_canvas_artwork_region(
         &self,
         document: &DocumentMessageHandler,
         (viewport_size, viewport_scale): (DVec2, f64),
         [start, end]: [GddCanvasPathPointer; 2],
+        lasso: Option<&[DVec2]>,
         selection: &[GddGraphNode],
     ) -> Result<Vec<StorageNodeId>, GddArchiveError> {
         use graphite_editor::messages::{
@@ -11977,7 +11978,10 @@ impl InspectedGddV1 {
 
         if !start.position.is_finite()
             || !end.position.is_finite()
-            || start.control
+            || lasso.is_some_and(|points| {
+                !(2..=GDD_CANVAS_PATH_LASSO_LIMIT).contains(&points.len())
+                    || points.iter().any(|point| !point.is_finite())
+            })
             || !viewport_size.is_finite()
             || viewport_size.min_element() <= 0.
             || !viewport_scale.is_finite()
@@ -11986,7 +11990,7 @@ impl InspectedGddV1 {
                 .hit_test_canvas_artwork(document, start.position)
                 .is_some()
         {
-            return Err(GddArchiveError::UnsupportedCanvasArtworkBoxSelection);
+            return Err(GddArchiveError::UnsupportedCanvasArtworkRegion);
         }
         if selection.iter().any(|node| {
             !Arc::ptr_eq(&self.snapshot, &node.snapshot) || !node.network_path.is_empty()
@@ -12006,10 +12010,20 @@ impl InspectedGddV1 {
             &mut VecDeque::new(),
             (),
         );
-        let region = Quad::from_box([start.position, end.position]);
-        let touched: HashSet<_> = document
-            .intersect_quad_no_artboards(region, &viewport)
-            .collect();
+        let touched: HashSet<_> = if let Some(lasso) = lasso {
+            let polygon = graphite_std::vector::algorithms::shapes::polyline_bezpath(
+                lasso.iter().copied(),
+                true,
+            );
+            document
+                .intersect_polygon_no_artboards(polygon, &viewport)
+                .collect()
+        } else {
+            let region = Quad::from_box([start.position, end.position]);
+            document
+                .intersect_quad_no_artboards(region, &viewport)
+                .collect()
+        };
         let metadata = document.metadata();
         let interface = &document.network_interface;
         let storage = StorageMetadataView::new(interface);
@@ -12025,7 +12039,7 @@ impl InspectedGddV1 {
                 .collect(),
         );
 
-        // The native canvas picks the deepest layer. Use the source box intersection and
+        // The native canvas picks the deepest layer. Use the source region intersection and
         // nesting rule directly so a detached tool cannot start a transform on a hidden gizmo.
         let layers = if end.alt {
             prior

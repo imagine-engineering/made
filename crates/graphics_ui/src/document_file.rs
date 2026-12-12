@@ -21,8 +21,8 @@ use graphics_core::evaluate::{
     UnaryNumericOperation,
 };
 use graphics_core::formats::gdd::{
-    GRAPHITE_FONT_CATALOG_BYTES, GRAPHITE_FONT_CATALOG_URL, GddCatalogArtworkFont,
-    read_graphite_font_catalog,
+    GDD_CANVAS_PATH_LASSO_LIMIT, GRAPHITE_FONT_CATALOG_BYTES, GRAPHITE_FONT_CATALOG_URL,
+    GddCatalogArtworkFont, read_graphite_font_catalog,
 };
 use graphics_core::formats::{
     gdd::{
@@ -179,8 +179,8 @@ actions!(
         CancelTransferCurveDrag,
         /// Cancels an active Path anchor drag on the Canvas.
         CancelCanvasPathAnchorDrag,
-        /// Cancels the active Graphite artwork selection box.
-        CancelCanvasArtworkBox,
+        /// Cancels the active Graphite box or lasso selection.
+        CancelCanvasArtworkRegion,
         /// Swaps the active Path handle selection to its opposing handle.
         SwapCanvasPathHandle,
         /// Breaks the saved Path at the selected anchor.
@@ -324,8 +324,8 @@ pub(crate) fn init(cx: &mut App) {
         ),
         gpui::KeyBinding::new(
             "escape",
-            CancelCanvasArtworkBox,
-            Some("GraphiteCanvasArtworkBox"),
+            CancelCanvasArtworkRegion,
+            Some("GraphiteCanvasArtworkRegion"),
         ),
         gpui::KeyBinding::new(
             "escape",
@@ -1350,7 +1350,7 @@ struct SavedSceneCanvas {
     draw_armed: bool,
     selected_artboard: Option<StorageNodeId>,
     artwork_hit: Option<GddCanvasArtworkHit>,
-    artwork_box: Option<SavedSceneArtworkBox>,
+    artwork_region: Option<SavedSceneArtworkRegion>,
     path_tool: Option<crate::tools::CanvasPathTool>,
     path_nudges: Option<SavedScenePathNudges>,
     path_editing_mode: CanvasPathEditingMode,
@@ -1395,11 +1395,12 @@ struct SavedSceneCanvas {
     frame: SavedSceneFrame,
 }
 
-struct SavedSceneArtworkBox {
+struct SavedSceneArtworkRegion {
     pane: gpui::Bounds<gpui::Pixels>,
     frame: Arc<RenderImage>,
     start: GddCanvasPathPointer,
     end: GddCanvasPathPointer,
+    lasso: Option<Vec<DVec2>>,
     moved: bool,
     cancelled: bool,
 }
@@ -1464,6 +1465,11 @@ struct SavedCanvasTextDraft {
     edit: GddCanvasTextDraft,
     editor: Entity<Editor>,
     font_preview: NodeOutputPreview,
+}
+
+fn canvas_lasso_modifier(modifiers: gpui::Modifiers) -> bool {
+    // macOS GPUI delivers Control-click as a right click, so also accept Command-drag.
+    modifiers.control || modifiers.secondary()
 }
 
 fn canvas_path_pointer(
@@ -2148,8 +2154,8 @@ impl SavedSceneCanvas {
     }
 
     fn clear_canvas_vector_tools(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
-        if let Some(artwork_box) = &mut self.artwork_box {
-            artwork_box.cancelled = true;
+        if let Some(artwork_region) = &mut self.artwork_region {
+            artwork_region.cancelled = true;
         }
         drop(self.take_path_anchor_drag(window.as_deref_mut(), cx));
         self.clear_fill_hover(window, cx);
@@ -3550,7 +3556,7 @@ impl GraphiteDocumentItem {
             draw_armed: false,
             selected_artboard: None,
             artwork_hit: None,
-            artwork_box: None,
+            artwork_region: None,
             path_tool: None,
             path_nudges: None,
             path_editing_mode: CanvasPathEditingMode::default(),
@@ -3963,13 +3969,18 @@ impl GraphiteDocumentItem {
                 Some("The Canvas changed before the render mode was ready. Try again.".into());
         }
         if retry || revision_changed || target_changed {
-            if let Some(artwork_box) = &mut canvas.artwork_box
-                && !artwork_box.cancelled
+            if let Some(artwork_region) = &mut canvas.artwork_region
+                && !artwork_region.cancelled
             {
-                artwork_box.cancelled = true;
-                if artwork_box.moved {
+                artwork_region.cancelled = true;
+                if artwork_region.moved {
                     self.copy_feedback = Some((
-                        "The Canvas changed during box selection. Try again.".into(),
+                        if artwork_region.lasso.is_some() {
+                            "The Canvas changed during lasso selection. Try again."
+                        } else {
+                            "The Canvas changed during box selection. Try again."
+                        }
+                        .into(),
                         Color::Error,
                     ));
                 }
@@ -8873,7 +8884,7 @@ impl GraphiteDocumentItem {
                     && mold.is_none()
                     && translate_segment.is_none())
                 .then(|| {
-                    if event.modifiers.control {
+                    if canvas_lasso_modifier(event.modifiers) {
                         CanvasPathSelectionGesture::Lasso(Vec::new())
                     } else {
                         CanvasPathSelectionGesture::Box(start)
@@ -11595,7 +11606,7 @@ impl GraphiteDocumentItem {
         cancelled
     }
 
-    fn start_scene_artwork_box(
+    fn start_scene_artwork_region(
         &mut self,
         instance: &Arc<()>,
         pane: gpui::Bounds<gpui::Pixels>,
@@ -11615,7 +11626,6 @@ impl GraphiteDocumentItem {
                 && canvas.target == SavedSceneTarget::measure(pane.size, window.scale_factor())
                 && pane.contains(&event.position)
                 && event.click_count == 1
-                && !start.control
         }) else {
             return false;
         };
@@ -11628,24 +11638,25 @@ impl GraphiteDocumentItem {
         {
             return false;
         }
-        let artwork_box = SavedSceneArtworkBox {
+        let artwork_region = SavedSceneArtworkRegion {
             pane,
             frame: frame.clone(),
             start,
             end: start,
+            lasso: canvas_lasso_modifier(event.modifiers).then(Vec::new),
             moved: false,
             cancelled: false,
         };
         let Some(canvas) = &mut self.scene_canvas else {
             return false;
         };
-        canvas.artwork_box = Some(artwork_box);
+        canvas.artwork_region = Some(artwork_region);
         self.focus_handle.focus(window, cx);
         cx.notify();
         true
     }
 
-    fn move_scene_artwork_box(
+    fn move_scene_artwork_region(
         &mut self,
         instance: &Arc<()>,
         event: &gpui::MouseMoveEvent,
@@ -11654,30 +11665,50 @@ impl GraphiteDocumentItem {
         if event.pressed_button != Some(gpui::MouseButton::Left) {
             return false;
         }
-        let Some(artwork_box) = self
+        let Some(artwork_region) = self
             .scene_canvas
             .as_mut()
             .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))
-            .and_then(|canvas| canvas.artwork_box.as_mut())
+            .and_then(|canvas| canvas.artwork_region.as_mut())
         else {
             return false;
         };
-        if !artwork_box.cancelled {
-            artwork_box.end =
-                canvas_path_pointer(event.position - artwork_box.pane.origin, event.modifiers);
-            artwork_box.moved |= artwork_box
+        if !artwork_region.cancelled {
+            artwork_region.end =
+                canvas_path_pointer(event.position - artwork_region.pane.origin, event.modifiers);
+            if !artwork_region.end.position.is_finite() {
+                artwork_region.cancelled = true;
+                cx.notify();
+                return true;
+            }
+            if let Some(points) = &mut artwork_region.lasso {
+                graphite_editor::messages::tool::tool_messages::select_tool::extend_lasso(
+                    points,
+                    artwork_region.end.position,
+                );
+                if points.len() > GDD_CANVAS_PATH_LASSO_LIMIT {
+                    artwork_region.cancelled = true;
+                    self.copy_feedback = Some((
+                        "Lasso too long. Try a shorter outline.".into(),
+                        Color::Error,
+                    ));
+                    cx.notify();
+                    return true;
+                }
+            }
+            artwork_region.moved |= artwork_region
                 .start
                 .position
-                .distance(artwork_box.end.position)
+                .distance(artwork_region.end.position)
                 > graphite_editor::consts::DRAG_THRESHOLD;
-            if artwork_box.moved {
+            if artwork_region.moved {
                 cx.notify();
             }
         }
         true
     }
 
-    fn finish_scene_artwork_box(
+    fn finish_scene_artwork_region(
         &mut self,
         instance: &Arc<()>,
         pane: gpui::Bounds<gpui::Pixels>,
@@ -11685,18 +11716,18 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(artwork_box) = self
+        let Some(artwork_region) = self
             .scene_canvas
             .as_mut()
             .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))
-            .and_then(|canvas| canvas.artwork_box.take())
+            .and_then(|canvas| canvas.artwork_region.take())
         else {
             return false;
         };
-        let end = canvas_path_pointer(event.position - artwork_box.pane.origin, event.modifiers);
-        if !artwork_box.cancelled
-            && !artwork_box.moved
-            && artwork_box.start.position.distance(end.position)
+        let end = canvas_path_pointer(event.position - artwork_region.pane.origin, event.modifiers);
+        if !artwork_region.cancelled
+            && !artwork_region.moved
+            && artwork_region.start.position.distance(end.position)
                 <= graphite_editor::consts::DRAG_THRESHOLD
         {
             return false;
@@ -11704,10 +11735,15 @@ impl GraphiteDocumentItem {
 
         cx.stop_propagation();
         cx.notify();
-        if artwork_box.cancelled
-            || artwork_box.start.position.distance(end.position)
-                <= graphite_editor::consts::DRAG_THRESHOLD
-            || artwork_box.pane != pane
+        if artwork_region.cancelled
+            || artwork_region
+                .lasso
+                .as_ref()
+                .is_some_and(|points| points.len() < 2)
+            || (artwork_region.lasso.is_none()
+                && artwork_region.start.position.distance(end.position)
+                    <= graphite_editor::consts::DRAG_THRESHOLD)
+            || artwork_region.pane != pane
             || !pane.contains(&event.position)
         {
             return true;
@@ -11717,7 +11753,7 @@ impl GraphiteDocumentItem {
         };
         let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
             canvas.select_tool_active()
-                && matches!(&canvas.frame, SavedSceneFrame::Ready(frame) if Arc::ptr_eq(frame, &artwork_box.frame))
+                && matches!(&canvas.frame, SavedSceneFrame::Ready(frame) if Arc::ptr_eq(frame, &artwork_region.frame))
         }) else {
             return true;
         };
@@ -11727,10 +11763,11 @@ impl GraphiteDocumentItem {
             return true;
         };
         let current_selection = self.scene_selected_artwork(canvas, document);
-        match archive.select_canvas_artwork_box(
+        match archive.select_canvas_artwork_region(
             document,
             (target.logical_size(), target.scale),
-            [artwork_box.start, end],
+            [artwork_region.start, end],
+            artwork_region.lasso.as_deref(),
             &current_selection,
         ) {
             Ok(ids) => {
@@ -11760,17 +11797,22 @@ impl GraphiteDocumentItem {
         true
     }
 
-    fn cancel_scene_artwork_box(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(artwork_box) = self
+    fn cancel_scene_artwork_region(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(artwork_region) = self
             .scene_canvas
             .as_mut()
-            .and_then(|canvas| canvas.artwork_box.as_mut())
+            .and_then(|canvas| canvas.artwork_region.as_mut())
         else {
             return false;
         };
-        artwork_box.cancelled = true;
-        if artwork_box.moved {
-            self.copy_feedback = Some(("Box selection cancelled.".into(), Color::Muted));
+        artwork_region.cancelled = true;
+        if artwork_region.moved {
+            let message = if artwork_region.lasso.is_some() {
+                "Lasso selection cancelled."
+            } else {
+                "Box selection cancelled."
+            };
+            self.copy_feedback = Some((message.into(), Color::Muted));
         }
         cx.notify();
         true
@@ -13816,13 +13858,12 @@ impl GraphiteDocumentItem {
                 };
                 (points, tool.selected.clone(), offset)
             });
-        let path_segments = (|| {
+        let selection_overlay = (|| {
             use graphite_editor::{
                 consts::COLOR_OVERLAY_BLUE_05,
                 messages::tool::common_functionality::shape_editor::SelectionShape,
             };
 
-            let tool = canvas.path_tool.as_ref()?;
             if path_drag.is_some_and(|drag| {
                 matches!(
                     drag.target,
@@ -13831,23 +13872,35 @@ impl GraphiteDocumentItem {
             }) {
                 return path_preview?.segments.clone();
             }
-            let region = tool
-                .selection_press
-                .as_ref()
-                .and_then(|press| press.region());
-            if tool.selected_segments.is_empty() && region.is_none() {
+            let tool = canvas.path_tool.as_ref();
+            let region = if let Some(tool) = tool {
+                tool.selection_press
+                    .as_ref()
+                    .and_then(|press| press.region())
+            } else {
+                canvas
+                    .artwork_region
+                    .as_ref()
+                    .filter(|region| show_overlays && !region.cancelled && region.moved)
+                    .and_then(|region| region.lasso.as_ref())
+                    .filter(|points| points.len() >= 2)
+                    .map(SelectionShape::Lasso)
+            };
+            if tool.is_none_or(|tool| tool.selected_segments.is_empty()) && region.is_none() {
                 return None;
             }
-            let (archive, document, artwork) = path_context.as_ref()?;
             let target = canvas.target?;
             let mut context =
                 source_overlay_context(target.logical_size(), target.scale, visibility?).ok()?;
-            archive.overlay_canvas_path_segments(
-                document,
-                artwork,
-                &tool.selected_segments,
-                &mut context,
-            )?;
+            if let Some(tool) = tool {
+                let (archive, document, artwork) = path_context.as_ref()?;
+                archive.overlay_canvas_path_segments(
+                    document,
+                    artwork,
+                    &tool.selected_segments,
+                    &mut context,
+                )?;
+            }
             match region {
                 Some(SelectionShape::Box(rect)) => {
                     let polygon = [
@@ -14195,7 +14248,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                     || item.start_scene_gradient(&move_instance, pane, event, window, cx)
                                     || item.start_scene_path_anchor(&move_instance, pane, event, window, cx)
                                     || item.start_scene_brush(&move_instance, pane, event, window, cx)
-                                    || item.start_scene_artwork_box(&move_instance, pane, event, window, cx)
+                                    || item.start_scene_artwork_region(&move_instance, pane, event, window, cx)
                                 {
                                     return;
                                 }
@@ -14377,7 +14430,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                         handles.paint(bounds.origin, window);
                                     });
                                 }
-                                if let Some(segments) = path_segments {
+                                if let Some(segments) = selection_overlay {
                                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                                         segments.paint(bounds.origin, window);
                                     });
@@ -14430,7 +14483,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             .maybe_menu(move |window, cx| Self::scene_artwork_menu(&artwork_menu_item, window, cx))
                             .trigger(|_, _, _| div().absolute()),
                     )
-                    .when_some(canvas.artwork_box.as_ref().filter(|region| current && show_overlays && !region.cancelled && region.moved), |pane, region| {
+                    .when_some(canvas.artwork_region.as_ref().filter(|region| current && show_overlays && region.lasso.is_none() && !region.cancelled && region.moved), |pane, region| {
                         let start = region.start.position.min(region.end.position);
                         let size = (region.end.position - region.start.position).abs();
                         use graphite_editor::consts::{COLOR_OVERLAY_BLUE, COLOR_OVERLAY_BLUE_05};
@@ -14929,7 +14982,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         || item.move_scene_eyedropper(&move_instance, pane, event, cx)
                         || item.move_scene_gradient(&move_instance, pane, event, cx)
                         || item.move_scene_path_anchor(&move_instance, pane, event, window, cx)
-                        || item.move_scene_artwork_box(&move_instance, event, cx)
+                        || item.move_scene_artwork_region(&move_instance, event, cx)
                     {
                         return;
                     }
@@ -15047,7 +15100,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             window,
                             cx,
                         ) || item.finish_scene_fill(&release_instance, pane, event, window, cx)
-                            || item.finish_scene_artwork_box(
+                            || item.finish_scene_artwork_region(
                                 &release_instance,
                                 pane,
                                 event,
@@ -15092,7 +15145,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             || item.cancel_scene_pen_segment(window, cx)
                             || item.end_scene_pen_path_between_anchors(window, cx)
                             || item.cancel_scene_path_anchor(window, cx)
-                            || item.cancel_scene_artwork_box(cx)
+                            || item.cancel_scene_artwork_region(cx)
                             || item.cancel_scene_brush(window, cx)
                             || item.cancel_scene_artboard_edit(window, cx))
                     {
@@ -24547,11 +24600,11 @@ impl Render for GraphiteDocumentItem {
                 }
                 Some(canvas)
                     if canvas
-                        .artwork_box
+                        .artwork_region
                         .as_ref()
                         .is_some_and(|region| !region.cancelled) =>
                 {
-                    "GraphiteGdd GraphiteCanvas GraphiteCanvasArtworkBox"
+                    "GraphiteGdd GraphiteCanvas GraphiteCanvasArtworkRegion"
                 }
                 Some(canvas)
                     if canvas.artboard_drag.is_some() || canvas.artboard_draw.is_some() =>
@@ -25031,8 +25084,8 @@ impl Render for GraphiteDocumentItem {
                     }
                 }),
             )
-            .on_action(cx.listener(|item, _: &CancelCanvasArtworkBox, _, cx| {
-                if item.cancel_scene_artwork_box(cx) {
+            .on_action(cx.listener(|item, _: &CancelCanvasArtworkRegion, _, cx| {
+                if item.cancel_scene_artwork_region(cx) {
                     cx.stop_propagation();
                 } else {
                     cx.propagate();
@@ -45286,8 +45339,9 @@ pub(crate) mod tests {
                      change: gpui::Modifiers,
                      cancel| {
             let modifiers = gpui::Modifiers {
-                control: true,
-                ..change
+                shift: change.shift,
+                alt: change.alt,
+                ..gpui::Modifiers::secondary_key()
             };
             let [first, second, third, fourth, end] = [
                 (-14., -14.),
@@ -59826,7 +59880,7 @@ pub(crate) mod tests {
     async fn check_f_vector_canvas_selection(
         cx: &mut TestAppContext,
         activate_tool: bool,
-        select_box: bool,
+        select_region: bool,
     ) {
         let SavedVectorFixture {
             original,
@@ -59941,15 +59995,42 @@ pub(crate) mod tests {
             window.run_until_parked();
             paint(window);
         };
-        if select_box && !activate_tool {
+        let control = gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let draw_lasso = |window: &mut gpui::VisualTestContext,
+                          start: gpui::Point<gpui::Pixels>,
+                          corner: gpui::Point<gpui::Pixels>,
+                          modifiers: gpui::Modifiers| {
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, modifiers);
+            for point in [
+                gpui::point(corner.x, start.y),
+                corner,
+                gpui::point(start.x, corner.y),
+                start,
+            ] {
+                window.simulate_mouse_move(point, gpui::MouseButton::Left, modifiers);
+            }
+            paint(window);
+        };
+        let release_lasso = |window: &mut gpui::VisualTestContext, start, modifiers| {
+            window.simulate_mouse_up(start, gpui::MouseButton::Left, modifiers);
+            window.run_until_parked();
+            paint(window);
+        };
+        if select_region && !activate_tool {
             let (pane, _) = pane_point(window, curve_point);
             let start = pane.origin + gpui::point(px(8.), px(8.));
             let end =
                 pane.origin + gpui::point(pane.size.width - px(8.), pane.size.height - px(8.));
             drag_artwork_box(window, start, end, Default::default());
             assert_selected(window, curve.storage_id);
+            draw_lasso(window, start, end, gpui::Modifiers::secondary_key());
+            release_lasso(window, start, gpui::Modifiers::secondary_key());
+            assert_selected(window, curve.storage_id);
         }
-        if select_box && activate_tool {
+        if select_region && activate_tool {
             let (pane, _) = pane_point(window, curve_point);
             let start = pane.origin + gpui::point(px(8.), px(8.));
             let end =
@@ -59962,9 +60043,9 @@ pub(crate) mod tests {
                         .is_none()
                 );
             });
-            let assert_box_selection = |window: &mut gpui::VisualTestContext,
-                                        expected: &[StorageNodeId],
-                                        action: &str| {
+            let assert_region_selection = |window: &mut gpui::VisualTestContext,
+                                           expected: &[StorageNodeId],
+                                           action: &str| {
                 item.read_with(window, |item, cx| {
                     let (_, document) = item.scene_vector_document(cx).expect("editable Canvas");
                     let canvas = item.scene_canvas.as_ref().expect("Canvas view");
@@ -59991,12 +60072,12 @@ pub(crate) mod tests {
                 });
             };
             drag_artwork_box(window, start, end, Default::default());
-            assert_box_selection(window, &[group.storage_id], "covering the group");
+            assert_region_selection(window, &[group.storage_id], "covering the group");
 
             let (_, rectangle_center) = pane_point(window, rectangle_point);
             let rectangle_corner = rectangle_center + gpui::point(px(36.), px(36.));
             drag_artwork_box(window, start, rectangle_corner, Default::default());
-            assert_box_selection(window, &[rectangle.storage_id], "touching the rectangle");
+            assert_region_selection(window, &[rectangle.storage_id], "touching the rectangle");
             click_point(window, curve_point);
             drag_artwork_box(
                 window,
@@ -60007,7 +60088,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
             );
-            assert_box_selection(
+            assert_region_selection(
                 window,
                 &[curve.storage_id, rectangle.storage_id],
                 "Shift-add",
@@ -60021,7 +60102,82 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
             );
-            assert_box_selection(window, &[], "Alt-subtracting the touched group descendants");
+            assert_region_selection(window, &[], "Alt-subtracting the touched group descendants");
+            draw_lasso(window, start, rectangle_corner, control);
+            assert!(
+                window
+                    .debug_bounds("GRAPHITE-GDD-CANVAS-ARTWORK-BOX")
+                    .is_none()
+            );
+            release_lasso(window, start, Default::default());
+            assert_region_selection(
+                window,
+                &[rectangle.storage_id],
+                "closing a lasso after releasing Control",
+            );
+            click_point(window, curve_point);
+            let extend = gpui::Modifiers {
+                shift: true,
+                ..control
+            };
+            draw_lasso(window, start, rectangle_corner, extend);
+            release_lasso(window, start, extend);
+            assert_region_selection(
+                window,
+                &[curve.storage_id, rectangle.storage_id],
+                "Shift-lasso",
+            );
+            let subtract = gpui::Modifiers {
+                alt: true,
+                ..control
+            };
+            draw_lasso(window, start, rectangle_corner, subtract);
+            release_lasso(window, start, subtract);
+            assert_region_selection(window, &[], "Alt-lasso");
+            draw_lasso(window, start, end, gpui::Modifiers::secondary_key());
+            release_lasso(window, start, gpui::Modifiers::secondary_key());
+            assert_region_selection(
+                window,
+                &[group.storage_id],
+                "lasso around a transformed group",
+            );
+            draw_lasso(window, start, rectangle_corner, control);
+            window.simulate_keystrokes("escape");
+            release_lasso(window, start, control);
+            assert_region_selection(window, &[group.storage_id], "cancelling a lasso");
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, control);
+            for index in 0..=GDD_CANVAS_PATH_LASSO_LIMIT {
+                let point = if index % 2 == 0 {
+                    rectangle_corner
+                } else {
+                    start
+                };
+                window.simulate_mouse_move(point, gpui::MouseButton::Left, control);
+            }
+            release_lasso(window, start, control);
+            assert_region_selection(window, &[group.storage_id], "rejecting an oversized lasso");
+            item.read_with(window, |item, _| {
+                assert!(matches!(&item.copy_feedback, Some((message, Color::Error)) if message.contains("Lasso too long")));
+            });
+            window.simulate_mouse_down(start, gpui::MouseButton::Left, control);
+            for point in [
+                gpui::point(end.x, start.y),
+                gpui::point(end.x, start.y + px(12.)),
+                gpui::point(rectangle_corner.x, start.y + px(12.)),
+                rectangle_corner,
+                gpui::point(start.x + px(12.), rectangle_corner.y),
+                gpui::point(start.x + px(12.), end.y),
+                gpui::point(start.x, end.y),
+                start,
+            ] {
+                window.simulate_mouse_move(point, gpui::MouseButton::Left, control);
+            }
+            release_lasso(window, start, control);
+            assert_region_selection(
+                window,
+                &[rectangle.storage_id],
+                "excluding the curve inside the lasso's bounding box",
+            );
             click_point(window, curve_point);
             assert_selected(window, curve.storage_id);
             for keyboard in [true, false] {
@@ -60042,7 +60198,7 @@ pub(crate) mod tests {
                 window.run_until_parked();
                 paint(window);
                 let cancellation = if keyboard { "Escape" } else { "right-click" };
-                assert_box_selection(window, &[curve.storage_id], cancellation);
+                assert_region_selection(window, &[curve.storage_id], cancellation);
                 item.read_with(window, |item, _| {
                     assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Muted)) if message.as_ref() == "Box selection cancelled."), "Missing box cancellation feedback for {cancellation}");
                 });
@@ -60060,7 +60216,7 @@ pub(crate) mod tests {
             window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
             window.run_until_parked();
             paint(window);
-            assert_box_selection(window, &[curve.storage_id], "releasing on a resized Canvas");
+            assert_region_selection(window, &[curve.storage_id], "releasing on a resized Canvas");
             item.read_with(window, |item, _| {
                 assert!(matches!(item.copy_feedback.as_ref(), Some((message, Color::Error)) if message.as_ref() == "The Canvas changed during box selection. Try again."));
             });
