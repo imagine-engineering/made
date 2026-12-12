@@ -768,7 +768,7 @@ impl SourceCoverageStore {
     }
 
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", windows),
         feature = "rust-coverage"
     ))]
     pub fn export_host_rust_coverage(
@@ -801,7 +801,7 @@ impl SourceCoverageStore {
     }
 
     #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
+        any(target_os = "linux", target_os = "macos", windows),
         feature = "rust-coverage"
     ))]
     pub fn disconnect_host_rust_coverage(&mut self, cx: &mut Context<Self>) -> Result<()> {

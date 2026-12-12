@@ -4,6 +4,17 @@ use std::{io, path::Path, process::Command};
 const ZED_MANIFEST: &str = include_str!("../zed/Cargo.toml");
 
 fn main() -> io::Result<()> {
+    println!("cargo:rustc-check-cfg=cfg(rust_coverage_transport)");
+    let coverage_transport = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux" | "macos") => true,
+        // Windows transport stays in process tests until native qualification.
+        Ok("windows") => std::env::var_os("CARGO_FEATURE_RUST_TOOLS_PROCESS_TEST").is_some(),
+        _ => false,
+    };
+    if coverage_transport && std::env::var_os("CARGO_FEATURE_RUST_TOOLS").is_some() {
+        println!("cargo:rustc-cfg=rust_coverage_transport");
+    }
+
     println!("cargo:rustc-check-cfg=cfg(embedded_linux_runtime_observer)");
     println!("cargo:rerun-if-env-changed=ZED_LINUX_RUNTIME_OBSERVER");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")

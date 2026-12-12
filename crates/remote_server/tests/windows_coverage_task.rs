@@ -16,7 +16,7 @@ mod windows {
     use project::source_coverage::{SourceCoverageSourceChanged, SourceCoverageStatus};
     use project::worktree_store::{WorktreeIdCounter, WorktreeStore};
     use remote::RemoteClient;
-    use remote_server::{HeadlessAppState, HeadlessProject};
+    use remote_server::{HeadlessAppState, HeadlessProject, WindowsCoverageTestConnection};
     use std::{env, fs, os::windows::process::ExitStatusExt as _, path::Path, sync::Arc};
 
     const SOURCE: &str = "src/bin/fixture.rs";
@@ -48,18 +48,24 @@ mod windows {
     }
 
     pub fn run() -> Result<()> {
-        if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("observe-coverage-task")) {
-            return remote_server::run(Server::try_parse()?.command);
-        }
-        if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("fixture")) {
-            return collect();
-        }
+        let (selected, registered) = match env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+        {
+            Some("observe-coverage-task") => {
+                return remote_server::run(Server::try_parse()?.command);
+            }
+            Some("fixture") => return collect(),
+            Some("--coverage-client") => return smol::block_on(coverage_client()),
+            Some("--registered-cargo") => (true, true),
+            Some("--selected-cargo") => (true, false),
+            _ => (false, false),
+        };
         let directory = tempfile::tempdir()?;
         fs::create_dir_all(directory.path().join("src/bin"))?;
         fs::create_dir(directory.path().join("target"))?;
-        // Only the explicit toolchain run needs a real Cargo installation and cargo-llvm-cov.
-        let selected =
-            env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--selected-cargo"));
+        // Only the explicit toolchain modes need real Cargo and cargo-llvm-cov.
         if selected {
             fs::write(
                 directory.path().join("Cargo.toml"),
@@ -104,7 +110,11 @@ mod windows {
             })
         })?;
         // The producing host asks the client to allocate each visible worktree ID.
-        let (session, _client_worktrees) = cx.update(|cx| {
+        let (session, _client_worktrees, connection) = cx.update(|cx| {
+            if registered {
+                let (connection, session) = WindowsCoverageTestConnection::new(cx);
+                return (session, None, Some(connection));
+            }
             let (requests, incoming) = futures::channel::mpsc::unbounded();
             let (responses, outgoing) = futures::channel::mpsc::unbounded();
             let session =
@@ -122,10 +132,10 @@ mod windows {
                 )
             });
             client.subscribe_to_entity(proto::REMOTE_SERVER_PROJECT_ID, &worktrees);
-            (session, worktrees)
+            (session, Some(worktrees), None)
         });
         let state = HeadlessAppState {
-            session,
+            session: session.clone(),
             fs: Arc::new(::fs::RealFs::new(None, cx.executor())),
             languages: Arc::new(language::LanguageRegistry::new(cx.executor())),
             http_client: Arc::new(http_client::BlockedHttpClient),
@@ -134,22 +144,61 @@ mod windows {
             startup_time: std::time::Instant::now(),
         };
         let host = cx.update(|cx| cx.new(|cx| HeadlessProject::new(state, true, cx)));
-        let result = cx.foreground_executor().block_test(check_host(
-            &host,
-            directory.path(),
-            selected,
-            &mut cx.to_async(),
-        ));
+        let result = cx.foreground_executor().block_test(async {
+            let mut cx = cx.to_async();
+            if let Some(connection) = connection {
+                let mut client = util::command::new_command(env::current_exe()?)
+                    .arg("--coverage-client")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let input = client.stdout.take().context("Missing client requests")?;
+                let output = client.stdin.take().context("Missing client replies")?;
+                let deadline = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(120));
+                let mut transport_context = cx.clone();
+                let serve = connection.serve(&host, input, output, &mut transport_context);
+                let ready = async {
+                    open_worktree(&host, directory.path(), &mut cx).await?;
+                    session.send(proto::Ping {})
+                };
+                let connected = futures::future::try_join(serve, ready);
+                match futures::future::select(Box::pin(connected), deadline).await {
+                    futures::future::Either::Left((outcome, _)) => {
+                        outcome?;
+                    }
+                    futures::future::Either::Right(_) => {
+                        anyhow::bail!("Timed out waiting for the coverage client")
+                    }
+                }
+                ensure!(client.status().await?.success(), "Coverage client failed");
+                ensure!(
+                    host.read_with(&cx, |host, cx| {
+                        host.source_coverage_store
+                            .read(cx)
+                            .cached_snapshots()
+                            .any(|snapshot| {
+                                snapshot.status == SourceCoverageStatus::Disconnected
+                                    && snapshot.files.is_empty()
+                            })
+                    }),
+                    "Disconnected host retained source coverage"
+                );
+                return Ok(());
+            }
+            check_host(&host, directory.path(), selected, &mut cx).await
+        });
         cx.quit();
         result
     }
 
-    async fn check_host(
+    async fn open_worktree(
         host: &gpui::Entity<HeadlessProject>,
         root: &Path,
-        selected: bool,
         cx: &mut gpui::AsyncApp,
-    ) -> Result<()> {
+    ) -> Result<gpui::Entity<project::Worktree>> {
         let worktrees = host.read_with(cx, |host, _| host.worktree_store.clone());
         let (worktree, _) = worktrees
             .update(cx, |store, cx| {
@@ -163,6 +212,16 @@ mod windows {
                     .map(|tree| tree.scan_complete())
             })?
             .await;
+        Ok(worktree)
+    }
+
+    async fn check_host(
+        host: &gpui::Entity<HeadlessProject>,
+        root: &Path,
+        selected: bool,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<()> {
+        let worktree = open_worktree(host, root, cx).await?;
         if selected {
             let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
             return check_selected_cargo(host, worktree_id, cx).await;
@@ -355,5 +414,150 @@ mod windows {
                 .any(|cached| cached == &snapshot)
         }));
         Ok(())
+    }
+
+    async fn coverage_client() -> Result<()> {
+        use futures::AsyncWriteExt as _;
+        use proto::{
+            EnvelopedMessage as _, RustCoverageTaskFailure as Failure,
+            rust_coverage_task_response::Outcome,
+        };
+        use remote::protocol::{read_message, write_message};
+
+        let mut input = smol::Unblock::new(std::io::stdin());
+        let mut output = smol::Unblock::new(std::io::stdout());
+        let mut buffer = Vec::new();
+        let project_id = proto::REMOTE_SERVER_PROJECT_ID;
+        let worktree_id = 1;
+        loop {
+            let message = read_message(&mut input, &mut buffer).await?;
+            match message.payload {
+                Some(proto::envelope::Payload::AllocateWorktreeId(_)) => {
+                    let allocation = proto::AllocateWorktreeIdResponse { worktree_id };
+                    write_message(
+                        &mut output,
+                        &mut buffer,
+                        allocation.into_envelope(1, Some(message.id), None),
+                    )
+                    .await?;
+                    output.flush().await?;
+                }
+                Some(proto::envelope::Payload::Ping(_)) => break,
+                _ => {}
+            }
+        }
+        let session = proto::GetRustCoverageTaskSession {
+            project_id,
+            authorization: None,
+        };
+        let mut client = CoverageClient {
+            input,
+            output,
+            next_id: 2,
+        };
+        let response = client.request(session).await?;
+        ensure!(
+            !response.supports_named_presets
+                && response.operation_id == 0
+                && response.authorization.is_none()
+        );
+        let Some(Outcome::SessionToken(token)) = response.outcome else {
+            anyhow::bail!("Expected a coverage session")
+        };
+        ensure!(token.len() == 16);
+        let mut run = proto::RunRustCoverageTask {
+            project_id,
+            operation_id: 1,
+            authorization: None,
+            session_token: vec![0; 16],
+            workspace_root: Some(proto::ProjectPath {
+                worktree_id,
+                path: String::new(),
+            }),
+            package_manifest: Some(proto::ProjectPath {
+                worktree_id,
+                path: "Cargo.toml".into(),
+            }),
+            target_name: "fixture-bin".into(),
+            target_kind: proto::RustCoverageTargetKind::Binary as i32,
+            preset_id: None,
+        };
+        let invalid = client.request(run.clone()).await?;
+        ensure!(invalid.outcome == Some(Outcome::Failure(Failure::Stale as i32)));
+        run.session_token = token.clone();
+        // A native peer cannot supply the relay's authorization on its own.
+        let unverified = proto::RunRustCoverageTask {
+            authorization: Some(proto::RustCoverageTaskAuthorization {
+                project_id: 7,
+                participant_id: 1,
+                generation: 1,
+            }),
+            ..run.clone()
+        };
+        let denied = client.request(unverified).await?;
+        ensure!(denied.outcome == Some(Outcome::Failure(Failure::Restricted as i32)));
+        let cancel = proto::CancelRustCoverageTask {
+            project_id,
+            operation_id: 1,
+            authorization: None,
+            session_token: token,
+        };
+        let cancelled = client.request(cancel).await?;
+        ensure!(cancelled.outcome == Some(Outcome::Cancelled(true)));
+        let queued = client.request(run.clone()).await?;
+        ensure!(queued.outcome == Some(Outcome::Failure(Failure::Stale as i32)));
+        run.operation_id = 2;
+        run.preset_id = Some("unavailable".into());
+        let preset = client.request(run.clone()).await?;
+        ensure!(preset.outcome == Some(Outcome::Failure(Failure::PresetUnavailable as i32)));
+        run.preset_id = None;
+        run.operation_id = 3;
+        let result = client.request(run.clone()).await?;
+        ensure!(result.operation_id == 3 && result.authorization.is_none());
+        let Some(Outcome::Coverage(coverage)) = result.outcome else {
+            anyhow::bail!("Expected selected coverage, got {:?}", result.outcome)
+        };
+        ensure!(coverage.status() == proto::SourceCoverageStatus::Current);
+        let [file] = coverage.files.as_slice() else {
+            anyhow::bail!("Expected only the selected binary")
+        };
+        let source = file.path.as_ref().context("Missing host-relative path")?;
+        ensure!(source.worktree_id == worktree_id && source.path == SOURCE);
+        ensure!(file.covered_lines == 3 && file.uncovered_lines == 0);
+        let replay = client.request(run).await?;
+        ensure!(replay.outcome == Some(Outcome::Failure(Failure::Stale as i32)));
+        Ok(())
+    }
+
+    struct CoverageClient {
+        input: smol::Unblock<std::io::Stdin>,
+        output: smol::Unblock<std::io::Stdout>,
+        next_id: u32,
+    }
+
+    impl CoverageClient {
+        async fn request(
+            &mut self,
+            request: impl proto::RequestMessage<Response = proto::RustCoverageTaskResponse>,
+        ) -> Result<proto::RustCoverageTaskResponse> {
+            use futures::AsyncWriteExt as _;
+            use proto::EnvelopedMessage as _;
+            use remote::protocol::{read_message, write_message};
+            let id = self.next_id;
+            self.next_id += 1;
+            let request = request.into_envelope(id, None, None);
+            let mut buffer = Vec::new();
+            write_message(&mut self.output, &mut buffer, request).await?;
+            self.output.flush().await?;
+            loop {
+                let envelope = read_message(&mut self.input, &mut buffer).await?;
+                if envelope.responding_to == Some(id) {
+                    let result = proto::RustCoverageTaskResponse::from_envelope(envelope)
+                        .context("Expected a typed coverage reply")?;
+                    ensure!(result.native_receiver == 0);
+                    return Ok(result);
+                }
+            }
+        }
     }
 }

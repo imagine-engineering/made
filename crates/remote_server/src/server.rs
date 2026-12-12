@@ -719,6 +719,66 @@ fn scope_native_profile_reply(message: &mut Envelope, connection: proto::PeerId)
     true
 }
 
+#[cfg(all(windows, feature = "rust-tools-process-test"))]
+pub struct WindowsCoverageTestConnection {
+    transport: Entity<NativeProjectTransport>,
+    incoming: mpsc::UnboundedSender<(proto::PeerId, Envelope)>,
+    outgoing: mpsc::UnboundedReceiver<Envelope>,
+}
+
+#[cfg(all(windows, feature = "rust-tools-process-test"))]
+impl WindowsCoverageTestConnection {
+    pub fn new(cx: &mut App) -> (Self, AnyProtoClient) {
+        let (incoming, requests) = mpsc::unbounded();
+        let (responses, outgoing) = mpsc::unbounded();
+        let (session, _) = RemoteClient::proto_client_from_scoped_channels_with_activity(
+            requests, responses, cx, false,
+        );
+        let transport = cx.new(|_| NativeProjectTransport::default());
+        (
+            Self {
+                transport,
+                incoming,
+                outgoing,
+            },
+            session,
+        )
+    }
+
+    pub async fn serve(
+        mut self,
+        project: &Entity<HeadlessProject>,
+        input: impl AsyncRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<()> {
+        project.update(cx, |project, cx| {
+            project.observe_coverage_transport(&self.transport, cx);
+        });
+        let peer = self
+            .transport
+            .update(cx, |transport, cx| transport.accept(cx))?;
+        let (_quit, mut quit) = mpsc::unbounded();
+        let (_logs, logs) = smol::channel::unbounded();
+        let result = handle_native_connection(
+            peer,
+            input,
+            output,
+            smol::io::sink(),
+            &self.incoming,
+            &mut self.outgoing,
+            &mut quit,
+            &logs,
+            cx,
+        )
+        .await;
+        self.transport
+            .update(cx, |transport, cx| transport.disconnect(cx));
+        anyhow::ensure!(result? == NativeConnectionEnd::Disconnected);
+        Ok(())
+    }
+}
+
 fn start_server(
     listeners: ServerListeners,
     log_rx: Receiver<Vec<u8>>,
@@ -1062,7 +1122,7 @@ fn execute_run_with_ownership(
 
         log::info!("gpui app started, initializing server");
         let project_transport = cx.new(|_| NativeProjectTransport::default());
-        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
+        #[cfg(rust_coverage_transport)]
         let coverage_transport = project_transport.clone();
         #[cfg(feature = "rust-tools")]
         let profile_import_transport = project_transport.clone();
@@ -1156,7 +1216,7 @@ fn execute_run_with_ownership(
                 store.observe_transport(&profile_import_transport, false, cx);
             });
         });
-        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
+        #[cfg(rust_coverage_transport)]
         if !isolated_recipe_test {
             project.update(cx, |project, cx| {
                 project.observe_coverage_transport(&coverage_transport, cx);
