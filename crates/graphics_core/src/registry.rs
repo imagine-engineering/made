@@ -2344,6 +2344,65 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_182_190_1_checks_string_list_boundaries() {
+        use graphite_std::text_nodes::{string_join, string_split};
+        let text =
+            |value: &str, exposed| NodeInput::value(TaggedValue::String(value.into()), exposed);
+        let escape = NodeInput::value(TaggedValue::Bool(true), false);
+        for (identifier, name) in [
+            (string_split::IDENTIFIER, "text_nodes::StringSplitNode"),
+            (string_join::IDENTIFIER, "text_nodes::StringJoinNode"),
+        ] {
+            assert_eq!(identifier.as_str(), name);
+            let meta = registered_node(name)
+                .expect("string list metadata")
+                .metadata;
+            assert!(
+                meta.context_features.is_empty()
+                    && !meta.inject_scope
+                    && !meta.memoize
+                    && meta.properties.is_none()
+            );
+            assert!(meta.fields.iter().all(|field| !field.hidden
+                && !field.exposed
+                && !field.multiline
+                && matches!(field.widget_override, RegistryWidgetOverride::None)));
+        }
+        check_registered_proto_node(
+            string_split::IDENTIFIER,
+            "String Split",
+            "Text",
+            &["String", "Delimiter", "Delimiter Escaping"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(String), item!(bool)],
+                    concrete!(List<String>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(String), list!(bool)],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[text("", true), text(r"\n", false), escape.clone()],
+        );
+        check_registered_proto_node(
+            string_join::IDENTIFIER,
+            "String Join",
+            "Text",
+            &["Strings", "Separator", "Separator Escaping"],
+            &[ranked_signature(
+                [list!(String), item!(String), item!(bool)],
+                concrete!(Item<String>),
+            )],
+            &[
+                NodeInput::type_default(list!(String), true),
+                text(", ", false),
+                escape,
+            ],
+        );
+    }
+
+    #[test]
     fn at_gra_node_181_184_185_186_187_189_192_193_1_checks_string_operations() {
         use graphite_std::text_nodes::{
             string_find_index, string_occurrences, string_pad, string_repeat, string_replace,

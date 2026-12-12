@@ -339,6 +339,77 @@ fn mix_color_gamma_srgb_boundary_matches_original_channels_and_mode_opacity() {
 }
 
 #[test]
+fn at_gra_node_182_190_nc23_split_and_join_list_boundaries() {
+    use crate::evaluate::StringOperation;
+    use graphite_graph_craft::document::{
+        DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+    };
+    use graphite_std::text_nodes::{string_join, string_split};
+    futures::executor::block_on(async {
+        let string = |text: &str| NodeInput::value(TaggedValue::String(text.into()), false);
+        let flag = |v| NodeInput::value(TaggedValue::Bool(v), false);
+        let split = |text: &str, delimiter: &str, escaping| DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(string_split::IDENTIFIER),
+            inputs: vec![string(text), string(delimiter), flag(escaping)],
+            ..Default::default()
+        };
+        let join = |separator: &str, escaping| DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(string_join::IDENTIFIER),
+            inputs: vec![
+                NodeInput::node(NodeId(1), 0),
+                string(separator),
+                flag(escaping),
+            ],
+            ..Default::default()
+        };
+        for (text, delimiter, escaping, rows) in [
+            ("", "/", false, vec![""]),
+            ("a\nβ\n", r"\n", true, vec!["a", "β", ""]),
+            ("a\nβ\n", r"\n", false, vec!["a\nβ\n"]),
+            ("πxππ", "π", false, vec!["", "x", "", ""]),
+            ("界π", "", false, vec!["", "界", "π", ""]),
+        ] {
+            let source = split(text, delimiter, escaping);
+            let list = StringOperation::split(&source, 64)
+                .await
+                .expect("String Split");
+            assert!(
+                list.iter_element_values()
+                    .map(String::as_str)
+                    .eq(rows.iter().copied())
+            );
+            for (escape, separator) in [(true, "\t"), (false, r"\t")] {
+                assert_eq!(
+                    StringOperation::join(&join(r"\t", escape), &source, 64).await,
+                    Ok(rows.join(separator))
+                );
+            }
+        }
+        let source = split("a,b", ",", false);
+        let mut target = join(",", false);
+        assert!(StringOperation::join(&target, &source, 4).await.is_err());
+        target.inputs = vec![NodeInput::node(NodeId(1), 1), string(","), flag(false)];
+        assert!(StringOperation::join(&target, &source, 64).await.is_err());
+        assert!(
+            StringOperation::split(&split("1234", "", false), 4)
+                .await
+                .is_err()
+        );
+        let mut hidden = source.clone();
+        hidden.visible = false;
+        assert!(
+            StringOperation::join(&join(",", false), &hidden, 64)
+                .await
+                .is_err()
+        );
+        assert!(StringOperation::split(&target, 64).await.is_err());
+        let mut connected = source;
+        connected.inputs = vec![NodeInput::node(NodeId(2), 0), string(","), flag(false)];
+        assert!(StringOperation::split(&connected, 64).await.is_err());
+    });
+}
+
+#[test]
 fn at_gra_node_181_184_185_186_187_189_192_193_nc23_string_operations() {
     use crate::evaluate::StringOperation;
     use graphite_graph_craft::document::{

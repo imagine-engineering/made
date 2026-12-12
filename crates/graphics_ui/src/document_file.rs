@@ -47,12 +47,13 @@ use graphics_core::formats::{
         GddNoisePatternChoice, GddNumericGraphEvaluator, GddNumericImportKind, GddNumericValue,
         GddPinnedNodeMove, GddRasterAdjustmentInput, GddRasterAdjustmentValue, GddRecoverySource,
         GddRectangleCornerChange, GddRectangleCorners, GddRootLayer, GddRootLayerChange,
-        GddSavedView, GddShapeParameter, GddSplitVec2Input, GddStringInput, GddStringValue,
-        ImportOrExport, InspectedGddV1, StorageNodeId, adjacent_drawing_shape_side_count,
-        adjacent_drawing_spiral_turns, canvas_artboard_nudge_from_keys,
-        canvas_eyedropper_sampling_status, canvas_shape_ready_status, canvas_tool_ready_status,
-        change_canvas_working_colors, create_gdd_folder, create_gdd_folder_from_image,
-        inspect_gdd_folder_files, open_gdd_archive,
+        GddSavedView, GddShapeParameter, GddSplitVec2Input, GddStringInput, GddStringOutput,
+        GddStringValue, ImportOrExport, InspectedGddV1, StorageNodeId,
+        adjacent_drawing_shape_side_count, adjacent_drawing_spiral_turns,
+        canvas_artboard_nudge_from_keys, canvas_eyedropper_sampling_status,
+        canvas_shape_ready_status, canvas_tool_ready_status, change_canvas_working_colors,
+        create_gdd_folder, create_gdd_folder_from_image, inspect_gdd_folder_files,
+        open_gdd_archive,
     },
     legacy::{LegacyDocumentSchema, PreservedLegacyDocument, inspect_legacy_document},
 };
@@ -2574,7 +2575,7 @@ impl StringDraft {
                 GddStringValue::Integer(value) => value.to_string(),
                 GddStringValue::Number(value) => value.to_string(),
                 GddStringValue::DefaultText => String::new(),
-                GddStringValue::Flag(_) => continue,
+                GddStringValue::StringList(_) | GddStringValue::Flag(_) => continue,
             };
             let editor = cx.new(|cx| {
                 let mut editor = if input.multiline || value.contains(['\r', '\n']) {
@@ -2619,6 +2620,9 @@ impl StringDraft {
                     ),
                     GddStringValue::DefaultText | GddStringValue::Text(_) => {
                         GddStringValue::Text(text)
+                    }
+                    GddStringValue::StringList(_) => {
+                        return Err("Choose a String Split output.".to_owned());
                     }
                     GddStringValue::Flag(_) => {
                         return Err(format!("{} must be a checkbox.", input.name));
@@ -18668,12 +18672,17 @@ canvas.resize_armed = !canvas.resize_armed;
                     futures::executor::block_on(contents.preview_graph_string_output(&node))
                         .map_err(|error| error.to_string())
                         .and_then(|value| match value {
-                            TaggedValue::String(text) => {
-                                serde_json::to_string(&text).map_err(|error| error.to_string())
+                            GddStringOutput::Strings(rows) => {
+                                serde_json::to_string(&rows).map_err(|error| error.to_string())
                             }
-                            TaggedValue::Number(number) => Ok(number.to_string()),
-                            TaggedValue::Bool(flag) => Ok(flag.to_string()),
-                            _ => Err("Unexpected Graphite string output type.".to_owned()),
+                            GddStringOutput::Value(value) => match *value {
+                                TaggedValue::String(text) => {
+                                    serde_json::to_string(&text).map_err(|error| error.to_string())
+                                }
+                                TaggedValue::Number(number) => Ok(number.to_string()),
+                                TaggedValue::Bool(flag) => Ok(flag.to_string()),
+                                _ => Err("Unexpected Graphite string output type.".to_owned()),
+                            },
                         })
                         .map(NodeOutputPreview::ReadyText)
                 }
@@ -21523,15 +21532,103 @@ canvas.resize_armed = !canvas.resize_armed;
             )
     }
 
+    fn render_string_source(
+        &self,
+        form: &NodeCopyForm,
+        node: &GddGraphNode,
+        draft: &StringDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let source = draft
+            .inputs
+            .first()
+            .and_then(|input| node.string_list_source(&input.value, &form.nodes));
+        let panel = v_flex().gap_1().when_some(source, |panel, source| {
+            panel.child(Label::new(format!("Strings from {}", source.label())))
+        });
+        if self.copy_task.is_some()
+            || !matches!(
+                node.string_inputs().first().map(|input| &input.value),
+                Some(GddStringValue::StringList(None))
+            )
+        {
+            return panel;
+        }
+        let mut choices = form
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                node.split_source_value(source)
+                    .map(|value| (index, source.label().to_owned(), value))
+            })
+            .peekable();
+        if choices.peek().is_none() {
+            return panel.child(Label::new(
+                "Add a String Split in this network to supply Strings.",
+            ));
+        }
+        let item = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for (index, label, value) in choices {
+                let item = item.clone();
+                let identity = draft.identity.clone();
+                menu = menu.custom_entry(
+                    move |_, _| {
+                        div()
+                            .debug_selector(move || format!("GRAPHITE-GDD-STRING-SOURCE-{index}"))
+                            .p_2()
+                            .child(Label::new(label.clone()))
+                            .into_any_element()
+                    },
+                    move |_, cx| {
+                        if let Some(item) = item.upgrade() {
+                            item.update(cx, |item, cx| {
+                                if item.copy_task.is_none()
+                                    && let NodeCopyPanel::Ready(form) = &mut item.node_copy
+                                    && let Some(draft) = form.string_draft.as_mut()
+                                    && Arc::ptr_eq(&draft.identity, &identity)
+                                    && let Some(input) = draft.inputs.first_mut()
+                                {
+                                    input.value = value.clone();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        let label = if source.is_some() {
+            "Change Split Source"
+        } else {
+            "Choose String Split"
+        };
+        panel.child(
+            div()
+                .debug_selector(|| "GRAPHITE-GDD-STRING-SOURCES".into())
+                .child(DropdownMenu::new("graphite-string-sources", label, menu)),
+        )
+    }
+
     fn render_string_inputs(
         &self,
+        form: &NodeCopyForm,
+        node: &GddGraphNode,
         draft: &StringDraft,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let disabled = self.copy_task.is_some();
         let identity = draft.identity.clone();
         let mut panel = v_flex().gap_2();
         for (index, input) in draft.inputs.iter().enumerate() {
+            if matches!(input.value, GddStringValue::StringList(_)) {
+                panel = panel.child(self.render_string_source(form, node, draft, window, cx));
+                continue;
+            }
             let toggle =
                 |exposure: bool, value: bool, label: SharedString, cx: &mut Context<Self>| {
                     let identity = identity.clone();
@@ -21586,6 +21683,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         );
                     }
                 }
+                GddStringValue::StringList(_) => continue,
                 GddStringValue::Flag(value) => {
                     panel = panel.child(toggle(false, *value, input.name.into(), cx))
                 }
@@ -24240,7 +24338,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 panel.child(self.render_empty_image_transform(form, cx))
                             })
                             .when_some(form.string_draft.as_ref().filter(|_| working && !selected.string_inputs().is_empty()), |panel, draft| {
-                                panel.child(self.render_string_inputs(draft, cx))
+                                panel.child(self.render_string_inputs(form,selected,draft,window,cx))
                             })
                             .when(working && !selected.raster_adjustment_inputs().is_empty(), |panel| {
                                 panel.child(self.render_raster_adjustment_inputs(form, selected, window, cx))
@@ -26695,10 +26793,21 @@ pub(crate) mod tests {
     }
 
     async fn string_graph_archive(node: graphite_graph_craft::document::DocumentNode) -> Vec<u8> {
-        use graphite_graph_craft::document::{NodeId, NodeNetwork};
+        string_nodes_archive([(graphite_graph_craft::document::NodeId(7), node)]).await
+    }
+
+    async fn string_nodes_archive(
+        nodes: impl IntoIterator<
+            Item = (
+                graphite_graph_craft::document::NodeId,
+                graphite_graph_craft::document::DocumentNode,
+            ),
+        >,
+    ) -> Vec<u8> {
+        use graphite_graph_craft::document::NodeNetwork;
         use graphite_resource::ResourceRegistry;
         let graph = NodeNetwork {
-            nodes: [(NodeId(7), node)].into_iter().collect(),
+            nodes: nodes.into_iter().collect(),
             ..Default::default()
         };
         let mut owner = GddV1::create_in(
@@ -26854,7 +26963,7 @@ pub(crate) mod tests {
                 .preview_graph_string_output(node)
                 .await
                 .expect("edited result"),
-            TaggedValue::String("👩‍💻π".into())
+            GddStringOutput::from(TaggedValue::String("👩‍💻π".into()))
         );
         assert_eq!(
             filesystem
@@ -26983,7 +27092,7 @@ pub(crate) mod tests {
                     .preview_graph_string_output(&node)
                     .await
                     .expect("match"),
-                TaggedValue::Bool(expected)
+                GddStringOutput::from(TaggedValue::Bool(expected))
             );
         }
         assert_eq!(
@@ -27082,6 +27191,163 @@ pub(crate) mod tests {
             assert_eq!(text, r#""π\nπ\nπ""#);
             assert!(item.is_dirty(cx));
         });
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_182_190_workspace_connects_split_to_join(cx: &mut TestAppContext) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::text_nodes::{string_join, string_split};
+        let node = |identifier, inputs| DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(identifier),
+            inputs,
+            ..Default::default()
+        };
+        let text =
+            |string: &str, exposed| NodeInput::value(TaggedValue::String(string.into()), exposed);
+        let escape = NodeInput::value(TaggedValue::Bool(true), false);
+        let split = node(
+            string_split::IDENTIFIER,
+            vec![text("a\n\nβ", true), text(r"\n", false), escape.clone()],
+        );
+        let join = node(
+            string_join::IDENTIFIER,
+            vec![
+                NodeInput::type_default(graphite_core_types::list!(String), true),
+                text(", ", false),
+                escape,
+            ],
+        );
+        let original = string_nodes_archive([(NodeId(7), split), (NodeId(8), join)]).await;
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/f-text-list.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("save source");
+        window.run_until_parked();
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite Inspector");
+
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-NODE-COPY");
+        window.run_until_parked();
+        paint(window);
+        let first_is_split = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            matches!(
+                form.nodes
+                    .first()
+                    .and_then(|node| node.string_inputs().first())
+                    .map(|input| &input.value),
+                Some(GddStringValue::Text(_))
+            )
+        });
+        let (split_selector, join_selector, source_selector) = if first_is_split {
+            (
+                "GRAPHITE-GDD-NODE-COPY-ITEM-0",
+                "GRAPHITE-GDD-NODE-COPY-ITEM-1",
+                "GRAPHITE-GDD-STRING-SOURCE-0",
+            )
+        } else {
+            (
+                "GRAPHITE-GDD-NODE-COPY-ITEM-1",
+                "GRAPHITE-GDD-NODE-COPY-ITEM-0",
+                "GRAPHITE-GDD-STRING-SOURCE-1",
+            )
+        };
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, split_selector);
+        paint(window);
+        let preview = |window: &mut gpui::VisualTestContext, expected: &str| {
+            click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("Inspector")
+                };
+                let NodeOutputPreview::ReadyText(value) = &form.output_preview else {
+                    panic!("string output")
+                };
+                assert_eq!(value, expected);
+            });
+        };
+        preview(window, r#"["a","","β"]"#);
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(window, join_selector);
+        paint(window);
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-STRING-SOURCES");
+        paint(window);
+        click(window, source_selector);
+        paint(window);
+        item.update_in(window, |item, window, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let draft = form.string_draft.as_ref().expect("Join");
+            assert!(matches!(
+                draft.inputs.first().map(|input| &input.value),
+                Some(GddStringValue::StringList(Some(_)))
+            ));
+            draft
+                .editors
+                .get(&1)
+                .expect("separator")
+                .0
+                .update(cx, |editor, cx| editor.set_text(" / ", window, cx));
+            assert!(!item.is_dirty(cx));
+        });
+        click(window, "GRAPHITE-GDD-APPLY-STRING");
+        window.run_until_parked();
+        paint(window);
+        preview(window, r#""a /  / β""#);
+        let destination = PathBuf::from("/project/split-join.gdd");
+        click(window, "GRAPHITE-GDD-SAVE-WORKING-FOLDER");
+        window.simulate_new_path_selection(|_| Some(destination.clone()));
+        window.run_until_parked();
+        let reopened = read_graphite_folder(filesystem.as_ref(), &destination)
+            .await
+            .expect("saved wire");
+        let nodes = reopened.graph_nodes().await.expect("saved string graph");
+        let target = nodes
+            .iter()
+            .find(|node| {
+                matches!(
+                    node.string_inputs().first().map(|input| &input.value),
+                    Some(GddStringValue::StringList(Some(_)))
+                )
+            })
+            .expect("connection");
+        assert_eq!(
+            reopened
+                .preview_graph_string_output(target)
+                .await
+                .expect("join"),
+            GddStringOutput::from(TaggedValue::String("a /  / β".into()))
+        );
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
             original.as_slice()

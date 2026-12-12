@@ -7058,7 +7058,20 @@ pub struct GddGraphInputPort {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum GddStringOutput {
+    Value(Box<TaggedValue>),
+    Strings(Vec<String>),
+}
+
+impl From<TaggedValue> for GddStringOutput {
+    fn from(value: TaggedValue) -> Self {
+        Self::Value(Box::new(value))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum GddStringValue {
+    StringList(Option<NodeId>),
     Integer(i64),
     Number(f64),
     DefaultText,
@@ -7077,7 +7090,8 @@ pub struct GddStringInput {
 impl GddStringInput {
     fn literal(&self) -> NodeInput {
         let value = match &self.value {
-            GddStringValue::DefaultText => {
+            GddStringValue::StringList(Some(id)) => return NodeInput::node(*id, 0),
+            GddStringValue::StringList(None) | GddStringValue::DefaultText => {
                 return NodeInput::type_default(graphite_core_types::list!(String), self.exposed);
             }
             GddStringValue::Integer(value) => TaggedValue::Integer(*value),
@@ -7118,6 +7132,28 @@ fn string_inputs(document: &DocumentNode) -> Option<Vec<GddStringInput>> {
         .zip(defaults.iter())
         .zip(fields.iter())
         .map(|((input, default), field)| {
+            if operation == StringOperation::Join
+                && matches!(default.as_value(), Some(TaggedValue::TypeDefault(_)))
+            {
+                let upstream = match input {
+                    NodeInput::Node {
+                        node_id,
+                        output_index: 0,
+                    } => Some(*node_id),
+                    NodeInput::Value { exposed: true, .. }
+                        if input.as_value() == default.as_value() =>
+                    {
+                        None
+                    }
+                    _ => return None,
+                };
+                return Some(GddStringInput {
+                    name: field.name,
+                    value: GddStringValue::StringList(upstream),
+                    exposed: true,
+                    multiline: false,
+                });
+            }
             let value = match (default.as_value()?, input.as_value()?) {
                 (TaggedValue::TypeDefault(expected), TaggedValue::TypeDefault(actual))
                     if operation == StringOperation::Concatenate && expected == actual =>
@@ -7640,6 +7676,36 @@ impl GddGraphNode {
 
     pub fn string_inputs(&self) -> &[GddStringInput] {
         &self.string_inputs
+    }
+
+    pub fn string_list_source<'a>(
+        &self,
+        value: &GddStringValue,
+        nodes: &'a [Self],
+    ) -> Option<&'a Self> {
+        let GddStringValue::StringList(Some(id)) = value else {
+            return None;
+        };
+        nodes
+            .iter()
+            .find(|source| self.same_network_as(source) && source.local_id == *id)
+    }
+
+    pub fn split_source_value(&self, source: &Self) -> Option<GddStringValue> {
+        self.can_connect_string_split(source)
+            .then_some(GddStringValue::StringList(Some(source.local_id)))
+    }
+
+    fn can_connect_string_split(&self, source: &Self) -> bool {
+        self.same_network_as(source)
+            && self.local_id != source.local_id
+            && self.string_operation == Some(crate::evaluate::StringOperation::Join)
+            && source.string_operation == Some(crate::evaluate::StringOperation::Split)
+            && !source.string_inputs.is_empty()
+            && matches!(
+                self.string_inputs.first().map(|input| &input.value),
+                Some(GddStringValue::StringList(None))
+            )
     }
 
     pub fn can_preview_string_output(&self) -> bool {
@@ -11125,7 +11191,7 @@ impl InspectedGddV1 {
     pub async fn preview_graph_string_output(
         &self,
         node: &GddGraphNode,
-    ) -> Result<TaggedValue, GddArchiveError> {
+    ) -> Result<GddStringOutput, GddArchiveError> {
         use futures::FutureExt as _;
 
         self.check_node_edit_target(node)?;
@@ -11138,7 +11204,38 @@ impl InspectedGddV1 {
         let document = interface
             .document_node(&node.local_id, &node.network_path)
             .ok_or(GddArchiveError::StaleGraphNode)?;
-        std::panic::AssertUnwindSafe(operation.evaluate(document, MAX_PREVIEW_VALUES))
+        use crate::evaluate::StringOperation;
+        let evaluate = async {
+            match operation {
+                StringOperation::Split => {
+                    let list = StringOperation::split(document, MAX_PREVIEW_VALUES).await?;
+                    Ok(GddStringOutput::Strings(
+                        list.iter_element_values().cloned().collect(),
+                    ))
+                }
+                StringOperation::Join => {
+                    let Some(NodeInput::Node {
+                        node_id,
+                        output_index: 0,
+                    }) = document.inputs.first()
+                    else {
+                        return Err("Connect String Split to the Strings input.");
+                    };
+                    let source = interface
+                        .document_node(node_id, &node.network_path)
+                        .filter(|_| !interface.is_layer(node_id, &node.network_path))
+                        .ok_or("Expected a String Split in the same network.")?;
+                    let output =
+                        StringOperation::join(document, source, MAX_PREVIEW_VALUES).await?;
+                    Ok(GddStringOutput::from(TaggedValue::String(output)))
+                }
+                _ => operation
+                    .evaluate(document, MAX_PREVIEW_VALUES)
+                    .await
+                    .map(GddStringOutput::from),
+            }
+        };
+        std::panic::AssertUnwindSafe(evaluate)
             .catch_unwind()
             .await
             .map_err(|_| {
@@ -20572,6 +20669,10 @@ impl InspectedGddV1 {
                         GddStringValue::DefaultText | GddStringValue::Text(_)
                     ) | (GddStringValue::Text(_), GddStringValue::Text(_))
                         | (GddStringValue::Flag(_), GddStringValue::Flag(_))
+                        | (
+                            GddStringValue::StringList(None),
+                            GddStringValue::StringList(Some(_))
+                        )
                         | (GddStringValue::Integer(_), GddStringValue::Integer(_))
                         | (GddStringValue::Number(_), GddStringValue::Number(_))
                 )
@@ -20580,7 +20681,41 @@ impl InspectedGddV1 {
             }
             let input = new.literal();
             let connector = InputConnector::node_at_index(node.local_id, index);
-            interface.set_input(&connector, input.clone(), path);
+            if let GddStringValue::StringList(Some(upstream)) = &new.value {
+                use crate::evaluate::StringOperation;
+                if !new.exposed
+                    || interface
+                        .document_node(upstream, path)
+                        .is_none_or(|source| {
+                            StringOperation::from_node(source) != Some(StringOperation::Split)
+                                || string_inputs(source).is_none()
+                        })
+                    || interface.is_layer(upstream, path)
+                {
+                    return Err(GddArchiveError::InvalidGraphConnection);
+                }
+                if interface.is_chain(upstream, path) || interface.is_chain(&node.local_id, path) {
+                    return Err(GddArchiveError::UnsupportedGraphConnectionLayout);
+                }
+                let metadata = interface
+                    .node_metadata(upstream, path)
+                    .ok_or(GddArchiveError::InvalidGraphConnection)?
+                    .persistent_metadata
+                    .clone();
+                interface.create_wire(
+                    &OutputConnector::primary_output(*upstream),
+                    &connector,
+                    path,
+                );
+                if interface
+                    .node_metadata(upstream, path)
+                    .is_none_or(|current| current.persistent_metadata != metadata)
+                {
+                    return Err(GddArchiveError::UnsupportedGraphConnectionLayout);
+                }
+            } else {
+                interface.set_input(&connector, input.clone(), path);
+            }
             expected.insert(index);
             edits.push(EditorDelta::Graph(RuntimeDelta::SetInput {
                 network_path: path.clone(),
@@ -45453,6 +45588,128 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_182_190_connects_a_saved_split_and_preserves_empty_rows() {
+        use graphite_std::text_nodes::{string_join, string_split};
+        futures::executor::block_on(async {
+            let template = |identifier, values: Vec<Option<NodeInput>>| {
+                resolve_proto_node_type(identifier)
+                    .expect("pinned template")
+                    .node_template_input_override(values)
+                    .into_parts()
+                    .0
+            };
+            let input = NodeInput::value(TaggedValue::String("\nπ\n\n👩‍💻\n".into()), true);
+            let graph = NodeNetwork {
+                nodes: [
+                    (
+                        NodeId(1),
+                        template(string_split::IDENTIFIER, vec![Some(input)]),
+                    ),
+                    (NodeId(2), template(string_join::IDENTIFIER, vec![])),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let mut owner = document();
+            let resources = HashMapResourceStorage::new();
+            owner
+                .commit_from_runtime(
+                    &graph,
+                    &graphite_document_graph_storage::NoMetadata,
+                    &graphite_resource::ResourceRegistry::new(),
+                    &resources,
+                )
+                .expect("save");
+            let bytes: Arc<[u8]> = owner
+                .export_to_bytes(
+                    ExportFormat::Zip,
+                    ExportOptions::default(),
+                    &resources,
+                    None,
+                )
+                .await
+                .expect("ZIP")
+                .into();
+            let archive = open_gdd_zip(&bytes, budget()).await.expect("archive");
+            let nodes = archive.graph_nodes().await.expect("templates");
+            let find = |nodes: &[GddGraphNode], id| {
+                nodes
+                    .iter()
+                    .find(|node| node.local_id == NodeId(id))
+                    .expect("node")
+                    .clone()
+            };
+            let split = find(&nodes, 1);
+            let join = find(&nodes, 2);
+            let expected = GddStringOutput::Strings(
+                ["", "π", "", "👩‍💻", ""]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            );
+            assert_eq!(
+                archive
+                    .preview_graph_string_output(&split)
+                    .await
+                    .expect("split"),
+                expected
+            );
+            assert!(archive.preview_graph_string_output(&join).await.is_err());
+            assert!(split.split_source_value(&join).is_none());
+            let mut inputs = join.string_inputs().to_vec();
+            for invalid in [join.local_id, NodeId(99)] {
+                inputs.first_mut().expect("Strings").value =
+                    GddStringValue::StringList(Some(invalid));
+                assert!(matches!(
+                    archive
+                        .set_graph_string_inputs_in_copy(&join, inputs.clone(), budget())
+                        .await,
+                    Err(GddArchiveError::InvalidGraphConnection)
+                ));
+            }
+            inputs.first_mut().expect("Strings").value = join
+                .split_source_value(&split)
+                .expect("compatible same network");
+            inputs.get_mut(1).expect("Separator").value = GddStringValue::Text(r"\t".into());
+            let connected = archive
+                .set_graph_string_inputs_in_copy(&join, inputs.clone(), budget())
+                .await
+                .expect("wire and separator");
+            let nodes = connected.graph_nodes().await.expect("reopened");
+            let target = find(&nodes, 2);
+            assert_eq!(target.string_inputs(), inputs);
+            assert_eq!(
+                connected
+                    .preview_graph_string_output(&target)
+                    .await
+                    .expect("joined"),
+                GddStringOutput::from(TaggedValue::String("\tπ\t\t👩‍💻\t".into()))
+            );
+            assert!(join.split_source_value(&find(&nodes, 1)).is_none());
+            assert_eq!(
+                connected
+                    .preview_graph_string_output(&find(&nodes, 1))
+                    .await
+                    .expect("preserved"),
+                expected
+            );
+            let undo = connected
+                .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                .await
+                .expect("undo");
+            let restored = find(&undo.graph_nodes().await.expect("restored"), 2);
+            assert_eq!(restored.string_inputs(), join.string_inputs());
+            let redo = undo
+                .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                .await
+                .expect("redo");
+            let replayed = find(&redo.graph_nodes().await.expect("redo"), 2);
+            assert_eq!(replayed.string_inputs(), inputs);
+        });
+    }
+
+    #[test]
     fn at_gra_node_178_179_180_183_188_191_reopens_atomic_string_edits() {
         use GddStringValue::{DefaultText, Flag, Integer, Number, Text};
         use graphite_std::text_nodes::{
@@ -45660,7 +45917,7 @@ mod tests {
                                 .preview_graph_string_output(actual)
                                 .await
                                 .expect("typed result"),
-                            expected
+                            GddStringOutput::from(expected.clone())
                         );
                     } else {
                         assert_eq!(actual.string_inputs(), old.string_inputs());
@@ -45692,7 +45949,7 @@ mod tests {
                     redo.preview_graph_string_output(actual)
                         .await
                         .expect("replayed output"),
-                    expected
+                    GddStringOutput::from(expected)
                 );
             }
         });

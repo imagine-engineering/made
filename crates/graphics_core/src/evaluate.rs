@@ -300,6 +300,8 @@ fn evaluate_source_node<'node, Output, Evaluation: Future<Output = Output>>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringOperation {
+    Split,
+    Join,
     FindIndex,
     Occurrences,
     Pad,
@@ -328,6 +330,14 @@ impl StringOperation {
             return None;
         };
         [
+            (
+                graphite_std::text_nodes::string_split::IDENTIFIER,
+                Self::Split,
+            ),
+            (
+                graphite_std::text_nodes::string_join::IDENTIFIER,
+                Self::Join,
+            ),
             (string_find_index::IDENTIFIER, Self::FindIndex),
             (string_occurrences::IDENTIFIER, Self::Occurrences),
             (string_pad::IDENTIFIER, Self::Pad),
@@ -345,6 +355,87 @@ impl StringOperation {
         ]
         .into_iter()
         .find_map(|(source, operation)| (&source == identifier).then_some(operation))
+    }
+
+    fn check_context(self, node: &DocumentNode) -> Result<(), &'static str> {
+        if Self::from_node(node) != Some(self)
+            || !node.visible
+            || node.call_argument != graphite_core_types::concrete!(Context<'static>)
+            || node.context_features != Default::default()
+        {
+            return Err("This node needs its original visible Graphite string context.");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn split(
+        node: &DocumentNode,
+        limit: usize,
+    ) -> Result<List<String>, &'static str> {
+        use graphite_std::text_nodes::StringSplitNode;
+        Self::Split.check_context(node)?;
+        let [string, delimiter, escape] = node.inputs.as_slice() else {
+            return Err("Expected three String Split ports.");
+        };
+        let (
+            Some(TaggedValue::String(string)),
+            Some(TaggedValue::String(delimiter)),
+            Some(TaggedValue::Bool(escape)),
+        ) = (string.as_value(), delimiter.as_value(), escape.as_value())
+        else {
+            return Err("String Split requires literal text, a delimiter and a checkbox.");
+        };
+        if string.len().saturating_add(delimiter.len()) > limit {
+            return Err("The text exceeds the preview budget.");
+        }
+        let split = StringSplitNode::new(
+            Input(Item::new_from_element(string.clone())),
+            Input(Item::new_from_element(delimiter.clone())),
+            Input(Item::new_from_element(*escape)),
+        );
+        let list = split.eval(Context::default()).await;
+        if list.len() > limit {
+            return Err("The split produced too many entries.");
+        }
+        Ok(list)
+    }
+
+    pub(crate) async fn join(
+        node: &DocumentNode,
+        source: &DocumentNode,
+        limit: usize,
+    ) -> Result<String, &'static str> {
+        use graphite_std::text_nodes::StringJoinNode;
+        Self::Join.check_context(node)?;
+        let [
+            NodeInput::Node {
+                output_index: 0, ..
+            },
+            separator,
+            escape,
+        ] = node.inputs.as_slice()
+        else {
+            return Err("Connect the output of String Split to Strings.");
+        };
+        let (Some(TaggedValue::String(separator)), Some(TaggedValue::Bool(escape))) =
+            (separator.as_value(), escape.as_value())
+        else {
+            return Err("String Join requires a literal separator and checkbox.");
+        };
+        let remaining = limit
+            .checked_sub(separator.len())
+            .ok_or("The separator exceeds the preview budget.")?;
+        let strings = Self::split(source, remaining).await?;
+        let join = StringJoinNode::new(
+            Input(strings),
+            Input(Item::new_from_element(separator.clone())),
+            Input(Item::new_from_element(*escape)),
+        );
+        let value = join.eval(Context::default()).await.into_element();
+        if value.len() > limit.saturating_mul(4) {
+            return Err("The result exceeds the string preview limit.");
+        }
+        Ok(value)
     }
 
     pub(crate) fn validate_integer(self, value: i64, limit: usize) -> Result<(), &'static str> {
@@ -370,13 +461,7 @@ impl StringOperation {
             StringTrimNode, StringTruncateNode,
         };
 
-        if Self::from_node(node) != Some(self)
-            || !node.visible
-            || node.call_argument != graphite_core_types::concrete!(Context<'static>)
-            || node.context_features != Default::default()
-        {
-            return Err("This node needs its original visible Graphite string context.");
-        }
+        self.check_context(node)?;
         let mut remaining = byte_limit;
         let mut text = |input: &NodeInput| {
             let Some(TaggedValue::String(value)) = input.as_value() else {
