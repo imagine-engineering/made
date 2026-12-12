@@ -25848,6 +25848,56 @@ impl Item for GraphiteDocumentItem {
     }
 }
 
+fn legacy_diagnostics(document: &PreservedLegacyDocument) -> impl IntoElement + use<> {
+    let unregistered = document.unregistered_identifiers();
+    let overflow = document.out_of_range_integers();
+    let mut panel = v_flex().gap_1();
+    if overflow > 0 {
+        let message = format!(
+            "Graphite reads {overflow} out-of-range integer{} as {}. The original file is unchanged.",
+            if overflow == 1 { "" } else { "s" },
+            i64::MAX
+        );
+        panel = panel.child(
+            div()
+                .debug_selector(|| "GRAPHITE-LEGACY-INTEGER-RANGE".into())
+                .child(Label::new(message).color(Color::Warning)),
+        );
+    }
+    if unregistered.is_empty() {
+        return panel;
+    }
+
+    const DISPLAY_LIMIT: usize = 20;
+    panel = panel.child(Label::new(format!(
+        "Unregistered node identifiers ({})",
+        unregistered.len()
+    )));
+    if unregistered.len() > DISPLAY_LIMIT {
+        panel = panel.child(
+            Label::new(format!("Showing the first {DISPLAY_LIMIT} identifiers"))
+                .size(LabelSize::Small),
+        );
+    }
+    for (index, (identifier, replacement)) in unregistered.iter().take(DISPLAY_LIMIT).enumerate() {
+        panel = panel.child(Label::new(identifier.clone()));
+        if let Some(replacement) = replacement {
+            let status = if replacement.registered {
+                ""
+            } else {
+                " (no registered constructor)"
+            };
+            let target = format!("Initial migration target · {}{status}", replacement.target);
+            panel = panel.child(
+                div()
+                    .debug_selector(move || format!("GRAPHITE-LEGACY-REPLACEMENT-{index}"))
+                    .child(Label::new(target).size(LabelSize::Small)),
+            );
+        }
+    }
+    panel
+}
+
 impl Render for GraphiteDocumentItem {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
@@ -26731,24 +26781,12 @@ impl Render for GraphiteDocumentItem {
                         "Graphite older network layout · Read-only"
                     }
                 };
-                let unregistered = document.unregistered_identifiers();
                 view.child(Label::new(layout))
                     .when_some(document.build_hint(), |view, hint| {
                         view.child(Label::new(format!("Recorded Graphite build {hint}")))
                     })
                     .child(Label::new(format!("{} nodes", document.node_count())))
-                    .when(!unregistered.is_empty(), |view| {
-                        view.child(Label::new(format!(
-                            "{} node identifiers are unregistered in this Graphite build",
-                            unregistered.len()
-                        )))
-                        .children(
-                            unregistered
-                                .iter()
-                                .take(20)
-                                .map(|identifier| Label::new(identifier.clone())),
-                        )
-                    })
+                    .child(legacy_diagnostics(document))
             }
         };
         view.into_any_element()
@@ -76018,15 +76056,55 @@ pub(crate) mod tests {
     async fn at_r06_1_workspace_inspects_standalone_original_legacy_document(
         cx: &mut TestAppContext,
     ) {
+        check_legacy_inspector(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn at_r06_1_workspace_reports_unsigned_overflow_and_the_initial_migration_target(
+        cx: &mut TestAppContext,
+    ) {
+        check_legacy_inspector(cx, true).await;
+    }
+
+    async fn check_legacy_inspector(cx: &mut TestAppContext, historical_node: bool) {
         use graphite_editor::messages::portfolio::document::DocumentMessageHandler;
 
+        use graphite_core_types::ProtoNodeIdentifier;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::{
+            NodeTemplate, NodeTemplateImplementation,
+        };
+        use graphite_graph_craft::document::{NodeId, NodeInput, value::TaggedValue};
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()
         });
         let mut owner = DocumentMessageHandler::default();
         owner.commit_hash = "actual-authoring-build".into();
-        let raw = owner.serialize_document().into_bytes();
+        let raw = if historical_node {
+            let template = NodeTemplate {
+                implementation: NodeTemplateImplementation::ProtoNode(ProtoNodeIdentifier::new(
+                    "math_nodes::AsU64Node",
+                )),
+                inputs: vec![NodeInput::value(TaggedValue::Integer(31415926), true)],
+                ..Default::default()
+            };
+            assert!(
+                owner
+                    .network_interface
+                    .insert_node(NodeId(17), template, &[])
+                    .is_none()
+            );
+            owner
+                .serialize_document()
+                .replacen(
+                    r#"{"Integer":31415926}"#,
+                    r#"{"U64":18446744073709551615}"#,
+                    1,
+                )
+                .into_bytes()
+        } else {
+            owner.serialize_document().into_bytes()
+        };
         let path = PathBuf::from("/project/pinned.graphite");
         filesystem
             .write(&path, &raw)
@@ -76042,10 +76120,30 @@ pub(crate) mod tests {
         let item = handle
             .downcast::<GraphiteDocumentItem>()
             .expect("native read-only inspector");
+        window.run_until_parked();
+        paint(window);
+        for selector in [
+            "GRAPHITE-LEGACY-INTEGER-RANGE",
+            "GRAPHITE-LEGACY-REPLACEMENT-0",
+        ] {
+            assert_eq!(window.debug_bounds(selector).is_some(), historical_node);
+        }
         item.read_with(window, |item, cx| {
             let InspectedDocument::Legacy(document) = &item.model.read(cx).document else {
                 panic!("expected legacy document model");
             };
+            if historical_node {
+                let replacement = document
+                    .unregistered_identifiers()
+                    .get("math_nodes::AsU64Node")
+                    .copied()
+                    .flatten()
+                    .expect("migration target");
+                assert_eq!(replacement.target, "math_nodes::AsIntegerNode");
+                assert!(replacement.registered);
+            } else {
+                assert!(document.unregistered_identifiers().is_empty());
+            }
             assert_eq!(document.build_hint(), Some("actual-authoring-build"));
             assert_eq!(document.original_bytes(), raw);
             assert!(!item.is_dirty(cx));
