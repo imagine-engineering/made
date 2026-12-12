@@ -1631,7 +1631,18 @@ pub fn graph_to_prompt(
             }
         }
         if let Some(widget_values) = prompt_widget_values(node, node_index)? {
-            let widget_names = widget_names(node, descriptor);
+            let widget_names = crate::graph::positional_widget_names(node, &class_type)
+                .map_err(|error| WorkflowFormatError::PromptProjection {
+                    path: format!("$.nodes[{node_index}].widgets_values"),
+                    reason: error.to_string(),
+                })?
+                .unwrap_or_else(|| {
+                    descriptor
+                        .into_iter()
+                        .flat_map(|descriptor| &descriptor.inputs)
+                        .map(|input| input.name.clone())
+                        .collect()
+                });
             for (index, widget) in widget_values.iter().enumerate() {
                 if class_type == "CustomCombo" {
                     let name = crate::graph::custom_combo_widget_name(index);
@@ -1932,29 +1943,6 @@ fn data_type_text(value: &Value) -> Option<String> {
         Value::Array(values) if values.iter().all(Value::is_string) => Some(value.to_string()),
         _ => None,
     }
-}
-
-fn widget_names(node: &Map<String, Value>, descriptor: Option<&NodeDescriptor>) -> Vec<String> {
-    if let Some(names) = node
-        .get("properties")
-        .and_then(|properties| properties.get("widget_input_names"))
-        .and_then(Value::as_array)
-    {
-        return names
-            .iter()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect();
-    }
-    descriptor
-        .map(|descriptor| {
-            descriptor
-                .inputs
-                .iter()
-                .map(|input| input.name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub fn wrap_literal(value: Value, type_name: Option<&str>) -> Value {
@@ -3850,6 +3838,72 @@ mod tests {
         assert!(node_types.contains("CLIPSetLastLayer"));
         assert!(node_types.contains("LatentUpscaleBy"));
         assert_eq!(extended.value()["nodes"][1]["widgets_values"][0], "a cat");
+    }
+
+    #[test]
+    fn positional_widgets_skip_socket_only_inputs_before_and_after_save()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = json!([{"x": 20, "y": 22, "width": 110, "height": 52}]);
+        let bytes = serde_json::to_vec(&json!({
+            "version": 0.4, "last_node_id": 3, "last_link_id": 2,
+            "groups": [], "config": {}, "extra": {},
+            "nodes": [
+                {
+                    "id": "1", "type": "CreateBoundingBoxes",
+                    "pos": [300, 0], "size": [220, 180], "order": 0,
+                    "mode": 0, "properties": {}, "flags": {},
+                    "inputs": [{"name": "background", "type": "IMAGE", "link": null}],
+                    "outputs": [{"name": "preview", "type": "IMAGE", "links": [1]}],
+                    "widgets_values": [320, 192, state]
+                },
+                {
+                    "id": "2", "type": "ImageScale",
+                    "pos": [600, 0], "size": [220, 180], "order": 1,
+                    "mode": 0, "properties": {}, "flags": {},
+                    "inputs": [{"name": "image", "type": "IMAGE", "link": 1}],
+                    "outputs": [{"name": "image", "type": "IMAGE", "links": [2]}],
+                    "widgets_values": ["nearest-exact", 128, 96, "disabled"]
+                },
+                {
+                    "id": "3", "type": "SaveImage",
+                    "pos": [900, 0], "size": [220, 180], "order": 2,
+                    "mode": 0, "properties": {}, "flags": {},
+                    "inputs": [{"name": "images", "type": "IMAGE", "link": 2}],
+                    "outputs": [], "widgets_values": ["boxes"]
+                }
+            ],
+            "links": [[1, "1", 0, "2", 0, "IMAGE"], [2, "2", 0, "3", 0, "IMAGE"]]
+        }))?;
+        let original = WorkflowFormatDocument::parse(&bytes)?;
+        let saved = crate::GraphDocument::from_workflow(&original)?.to_workflow_bytes()?;
+        let descriptors = crate::generated_native_frontend_descriptors(None)?;
+        for document in [original, WorkflowFormatDocument::parse(&saved)?] {
+            let submission = graph_to_prompt(&document, &descriptors, "positional")?;
+            let inputs = |id: &str| {
+                submission
+                    .prompt
+                    .0
+                    .get(&NodeId::from(id))
+                    .map(|node| &node.inputs)
+                    .ok_or("missing node")
+            };
+            assert_eq!(inputs("1")?.get("width"), Some(&json!(320)));
+            assert_eq!(inputs("1")?.get("height"), Some(&json!(192)));
+            assert_eq!(
+                inputs("1")?.get("editor_state"),
+                Some(&json!({"__value__":state}))
+            );
+            assert!(!inputs("1")?.contains_key("background"));
+            assert_eq!(inputs("2")?.get("image"), Some(&json!(["1", 0])));
+            assert_eq!(
+                inputs("2")?.get("upscale_method"),
+                Some(&json!("nearest-exact"))
+            );
+            assert_eq!(inputs("2")?.get("crop"), Some(&json!("disabled")));
+            assert_eq!(inputs("3")?.get("filename_prefix"), Some(&json!("boxes")));
+            crate::compile_generated_native_prompt(submission, None)?;
+        }
+        Ok(())
     }
 
     #[test]

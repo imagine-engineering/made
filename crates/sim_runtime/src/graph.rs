@@ -6023,17 +6023,8 @@ fn parse_node(value: &Value) -> Result<GraphNode, GraphError> {
     let size = parse_optional_size(object.get("size"), "workflow node size")?;
     let inputs = parse_ports(object.get("inputs"))?;
     let outputs = parse_ports(object.get("outputs"))?;
-    let widget_names = object
-        .get("properties")
-        .and_then(|properties| properties.get("widget_input_names"))
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        })
+    let widget_names = positional_widget_names(object, &type_identifier)
+        .map_err(|error| GraphError::Serialization(error.to_string()))?
         .unwrap_or_default();
     let mut widgets = parse_widgets(object, &widget_names)?;
     if type_identifier == "CustomCombo" && !object.contains_key(NATIVE_WIDGETS_FIELD) {
@@ -6080,6 +6071,71 @@ fn parse_node(value: &Value) -> Result<GraphNode, GraphError> {
         quarantine: BTreeMap::new(),
         source_fields: object.clone(),
     })
+}
+
+pub(crate) fn positional_widget_names(
+    node: &Map<String, Value>,
+    class_type: &str,
+) -> Result<Option<Vec<String>>, sim_nodes::NodeRegistryError> {
+    if let Some(names) = node
+        .get("properties")
+        .and_then(|properties| properties.get("widget_input_names"))
+        .and_then(Value::as_array)
+    {
+        return Ok(Some(
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect(),
+        ));
+    }
+    let Some(values) = node.get("widgets_values").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if values.is_empty() || node.contains_key(NATIVE_WIDGETS_FIELD) || class_type == "CustomCombo" {
+        return Ok(None);
+    }
+    let catalog = match sim_nodes::built_in_source_schema(class_type) {
+        Ok(catalog) => catalog,
+        Err(sim_nodes::NodeRegistryError::MissingSourceProjection(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // Legacy workflows store widget values in order, omitting socket-only inputs.
+    // Dynamic extensions can insert controls, so require an exact count.
+    let names = catalog
+        .inputs
+        .into_iter()
+        .filter_map(|input| {
+            use sim_nodes::{NativeInputRequirement, NativeSourceValueClass};
+            let schema = input.schema;
+            if !matches!(
+                input.requirement,
+                NativeInputRequirement::Required | NativeInputRequirement::Optional
+            ) || schema.force_input
+                || schema.raw_link
+            {
+                return None;
+            }
+            let widget = schema.widget_type.is_some()
+                || !schema.choices.is_empty()
+                || !schema.source_type_names.is_empty()
+                    && schema.source_type_names.iter().all(|name| {
+                        matches!(name.as_str(), "BOUNDING_BOXES" | "CURVE")
+                            || sim_nodes::native_source_type_projection(name).is_ok_and(
+                                |projection| {
+                                    matches!(
+                                        projection.value_class(),
+                                        NativeSourceValueClass::Primitive(_)
+                                            | NativeSourceValueClass::SchemaScalar
+                                    )
+                                },
+                            )
+                    });
+            widget.then_some(schema.name)
+        })
+        .collect::<Vec<_>>();
+    Ok((names.len() == values.len()).then_some(names))
 }
 
 pub(crate) fn custom_combo_widget_name(index: usize) -> String {
