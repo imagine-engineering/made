@@ -74,6 +74,12 @@ mod linux_task_completion_fixture;
 
 #[derive(Subcommand)]
 pub enum Commands {
+    #[cfg(all(windows, feature = "rust-tools"))]
+    #[command(hide = true)]
+    ObserveCoverageTask {
+        #[arg(long)]
+        pipe: String,
+    },
     #[cfg(all(target_os = "linux", feature = "rust-tools"))]
     #[command(hide = true)]
     CheckLinuxCargoRuntimeObserver,
@@ -174,6 +180,17 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
     use release_channel::{RELEASE_CHANNEL, ReleaseChannel};
 
     match command {
+        #[cfg(all(windows, feature = "rust-tools"))]
+        Commands::ObserveCoverageTask { pipe } => {
+            let status = smol::block_on(
+                native_task_helper::task_completion::windows::run_windows_coverage_task(&pipe),
+            )?;
+            std::process::exit(
+                status
+                    .code()
+                    .context("Missing Windows workload exit code")?,
+            );
+        }
         #[cfg(all(target_os = "linux", feature = "rust-tools"))]
         Commands::CheckLinuxCargoRuntimeObserver => {
             native_task_helper::linux_cargo_runtime::PackagedLinuxCargoRuntime::unpack(
@@ -1543,6 +1560,7 @@ async fn spawn_server(
 
     #[cfg(windows)]
     {
+        debug_assert!(!isolated_recipe_test);
         spawn_server_windows(&binary_name, paths)?;
     }
 
@@ -2020,6 +2038,30 @@ fn is_file_in_use(file_name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "rust-tools"))]
+    #[test]
+    fn coverage_task_completion_accepts_only_a_pipe() {
+        use clap::Parser as _;
+        use native_task_helper::task_completion::windows::WindowsCoverageTaskCompletion;
+
+        #[derive(clap::Parser)]
+        struct Arguments {
+            #[command(subcommand)]
+            command: Commands,
+        }
+
+        let owner = WindowsCoverageTaskCompletion::bind().expect("bind task pipe");
+        let arguments = std::iter::once("server").chain(owner.helper_arguments());
+        let parsed = Arguments::try_parse_from(arguments.clone()).expect("helper role");
+        assert!(matches!(
+            parsed.command,
+            Commands::ObserveCoverageTask { .. }
+        ));
+        for extra in [["--", "cargo.exe"], ["--exit", "0"], ["--pid", "1"]] {
+            assert!(Arguments::try_parse_from(arguments.clone().chain(extra)).is_err());
+        }
+    }
 
     #[cfg(feature = "jvm-tools")]
     #[test]

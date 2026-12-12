@@ -1,6 +1,9 @@
 use std::{io, path::Path};
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use std::process::ExitStatus;
 
 #[cfg(any(target_os = "macos", test))]
@@ -383,7 +386,7 @@ where
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", all(windows, test)))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) async fn run_coverage_workload(
     command: std::process::Command,
     interruption: impl Future<Output = io::Error>,

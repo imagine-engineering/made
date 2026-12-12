@@ -3,7 +3,7 @@ use feature_flags::{
     RustNamedCargoPresetsExperimentalFeatureFlag, RustNativeProfilingExperimentalFeatureFlag,
 };
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use gpui::{Context, TaskExt as _, Window, actions};
 use project::{
     ProjectPath, TaskSourceKind, WorktreeId,
@@ -872,6 +872,8 @@ impl CargoActionDispatcher for WorkspaceCargoActionDispatcher<'_, '_> {
                     crate::cargo_profile::validate_native_profile_selection(&selection, &preset)?;
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     if project.read_with(cx, |project, cx| project.is_direct_linux_profile_host(cx)) {
+                        use anyhow::Context as _;
+
                         let request = project.read_with(cx, |project, cx| {
                             let store = project.cargo_workspace_store().read(cx);
                             let (snapshot, true) = store.cached_snapshot(cx)

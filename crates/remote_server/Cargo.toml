@@ -96,6 +96,7 @@ native_task_helper = { path = "../native_task_helper", optional = true }
 terminal = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+native_task_helper = { path = "../native_task_helper", optional = true }
 windows.workspace = true
 gpui = { workspace = true, features = ["windows-manifest"] }
 

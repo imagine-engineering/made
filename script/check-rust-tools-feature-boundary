@@ -49,6 +49,7 @@ assert remote["features"]["rust-tools"] == [
     "project/rust-tests", "project/rust-coverage", "dep:native_task_helper",
 ]
 assert remote["target"]["cfg(target_os = \"linux\")"]["dependencies"]["native_task_helper"]["optional"]
+assert remote["target"]["cfg(windows)"]["dependencies"]["native_task_helper"]["optional"]
 assert remote["features"]["rust-tools-process-test"] == ["rust-tools", "dep:terminal"]
 assert remote["target"]["cfg(target_os = \"linux\")"]["dependencies"]["terminal"]["optional"]
 assert terminal["features"]["rust-coverage"] == ["dep:native_task_helper"]
