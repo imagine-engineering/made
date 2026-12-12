@@ -1258,6 +1258,7 @@ fn validate_coverage_task_declaration(
     feature = "rust-coverage",
     any(
         target_os = "linux",
+        windows,
         all(target_os = "macos", feature = "cargo-workspace")
     )
 ))]
@@ -1471,11 +1472,12 @@ fn admit_coverage_task_sources(
     feature = "rust-coverage",
     any(
         target_os = "linux",
+        windows,
         all(target_os = "macos", feature = "cargo-workspace")
     )
 ))]
 impl TaskStore {
-    #[cfg(feature = "cargo-workspace")]
+    #[cfg(all(unix, feature = "cargo-workspace"))]
     async fn refresh_coverage_output_directory(
         worktrees: &Entity<WorktreeStore>,
         directory: &Path,
@@ -1508,7 +1510,7 @@ impl TaskStore {
         Ok(())
     }
 
-    #[cfg(feature = "cargo-workspace")]
+    #[cfg(all(unix, feature = "cargo-workspace"))]
     pub fn run_host_coverage_prerequisite(
         &self,
         prerequisite: &crate::cargo_workspace_store::HostCoveragePrerequisite,
@@ -1876,6 +1878,12 @@ impl TaskStore {
                     provider
                         .read(cx)
                         .revalidate_task_capture_before_launch(&capture, cx)?;
+                    #[cfg(windows)]
+                    {
+                        TerminalBuilder::new_with_windows_coverage_task(
+                            launch, invocation, report, cx,
+                        )
+                    }
                     #[cfg(target_os = "linux")]
                     {
                         TerminalBuilder::new_with_coverage_task(

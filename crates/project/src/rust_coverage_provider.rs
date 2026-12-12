@@ -1377,6 +1377,7 @@ impl RustCoverageProviderStore {
 
     #[cfg(any(
         target_os = "linux",
+        windows,
         all(target_os = "macos", feature = "cargo-workspace")
     ))]
     pub(crate) fn owns_host_task_worktrees(&self, worktrees: &Entity<WorktreeStore>) -> bool {
@@ -1386,6 +1387,7 @@ impl RustCoverageProviderStore {
 
     #[cfg(any(
         target_os = "linux",
+        windows,
         all(target_os = "macos", feature = "cargo-workspace")
     ))]
     pub(crate) fn finish_host_task_failure(
@@ -1418,6 +1420,7 @@ impl RustCoverageProviderStore {
 
     #[cfg(any(
         target_os = "linux",
+        windows,
         all(target_os = "macos", feature = "cargo-workspace")
     ))]
     pub(crate) fn publish_host_task_report(
@@ -3666,6 +3669,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     fn mapped_baseline_fixture_task(report_bytes: usize) -> (String, task::ResolvedTask) {
         let run_id = uuid::Uuid::new_v4().to_string();
         let task = task::TaskTemplate {

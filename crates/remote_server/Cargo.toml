@@ -16,6 +16,11 @@ doctest = false
 [[bin]]
 name = "remote_server"
 
+[[test]]
+name = "windows_coverage_task"
+harness = false
+required-features = ["rust-tools-process-test"]
+
 [features]
 default = []
 debug-embed = ["dep:rust-embed"]

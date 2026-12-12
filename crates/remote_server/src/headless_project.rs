@@ -641,7 +641,10 @@ impl HeadlessProject {
         }))
     }
 
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "rust-tools"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "rust-tools"
+    ))]
     pub fn run_host_coverage_task(
         &self,
         run_id: String,
