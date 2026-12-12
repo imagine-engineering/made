@@ -383,7 +383,7 @@ where
     .await
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(windows, test)))]
 pub(crate) async fn run_coverage_workload(
     command: std::process::Command,
     interruption: impl Future<Output = io::Error>,
@@ -402,6 +402,9 @@ pub(crate) async fn run_coverage_workload(
         Err(error) => {
             let termination = terminate(&mut child);
             child.status().await?;
+            #[cfg(windows)]
+            termination?;
+            #[cfg(unix)]
             if let Err(termination) = termination
                 && termination.raw_os_error() != Some(libc::ESRCH)
             {
@@ -763,16 +766,30 @@ mod tests {
                     ]),
                 )
                 .expect("bounded selected child invocation");
-                let mut command = std::process::Command::new(expected.program());
-                command
-                    .args(expected.arguments())
-                    .current_dir(expected.working_directory())
-                    .envs(expected.environment())
-                    .env(
-                        "NATIVE_TASK_HELPER_OBSERVED_ONLY_VALUE",
-                        "additional final value",
-                    );
-                let status = capture_owned_task_stdout(connection.clone(), command, 4096)
+                let command = || {
+                    let mut command = std::process::Command::new(expected.program());
+                    command
+                        .args(expected.arguments())
+                        .current_dir(expected.working_directory())
+                        .envs(expected.environment())
+                        .env(
+                            "NATIVE_TASK_HELPER_OBSERVED_ONLY_VALUE",
+                            "additional final value",
+                        );
+                    command
+                };
+                #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+                {
+                    let status = run_coverage_workload(
+                        command(),
+                        future::pending(),
+                        smol::process::Child::kill,
+                    )
+                    .await
+                    .expect("coverage child completion");
+                    assert_eq!(status.code(), Some(code));
+                }
+                let status = capture_owned_task_stdout(connection.clone(), command(), 4096)
                     .await
                     .expect("actual owned child completion");
                 assert_eq!(status.code(), Some(code));
@@ -789,6 +806,80 @@ mod tests {
                         .windows(b"owned-child-completed".len())
                         .any(|window| window == b"owned-child-completed")
                 );
+            }
+        });
+    }
+
+    #[test]
+    fn task_completion_held_workload_fixture() {
+        let Some(path) = std::env::var_os("NATIVE_TASK_HELPER_TEST_LOCK") else {
+            return;
+        };
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open test lock");
+        file.lock().expect("hold the resource until process exit");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        panic!("the observer did not stop its workload");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn task_completion_coverage_cancel_and_drop_release_the_running_child() {
+        use std::fs::TryLockError;
+        use std::time::{Duration, Instant};
+
+        smol::block_on(async {
+            for cancel in [true, false] {
+                let resource = tempfile::NamedTempFile::new().expect("child resource");
+                let mut command =
+                    std::process::Command::new(std::env::current_exe().expect("image"));
+                command
+                    .args([
+                        "--exact",
+                        "task_completion::tests::task_completion_held_workload_fixture",
+                    ])
+                    .env("NATIVE_TASK_HELPER_TEST_LOCK", resource.path());
+                let (stop, stopped) = smol::channel::bounded(1);
+                let mut workload = Box::pin(run_coverage_workload(
+                    command,
+                    async {
+                        stopped.recv().await.expect("explicit cancellation");
+                        io::Error::new(io::ErrorKind::Interrupted, "cancel coverage")
+                    },
+                    smol::process::Child::kill,
+                ));
+                assert!(future::poll_once(workload.as_mut()).await.is_none());
+
+                // The child owns the lock until process exit. A marker alone would
+                // not prove it was still running at cancellation or gone afterward.
+                let wait_for_lock = |held, deadline| {
+                    loop {
+                        assert!(Instant::now() < deadline, "expected child lock held={held}");
+                        let locked = match resource.reopen().expect("open probe").try_lock() {
+                            Ok(()) => false,
+                            Err(TryLockError::WouldBlock) => true,
+                            Err(TryLockError::Error(error)) => panic!("probe child lock: {error}"),
+                        };
+                        if locked == held {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                };
+                wait_for_lock(true, Instant::now() + Duration::from_secs(10));
+                let stop_deadline = Instant::now() + Duration::from_secs(10);
+                if cancel {
+                    stop.send(()).await.expect("signal cancellation");
+                    let error = workload
+                        .await
+                        .expect_err("cancelled coverage cannot succeed");
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                } else {
+                    drop(workload);
+                }
+                wait_for_lock(false, stop_deadline);
             }
         });
     }
