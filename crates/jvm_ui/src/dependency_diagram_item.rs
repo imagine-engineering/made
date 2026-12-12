@@ -1279,6 +1279,21 @@ impl Render for DependencyDiagramItem {
                     )
                 },
             ))
+            .child(
+                IconButton::new("dependency-diagram-multi-select", ui::IconName::CheckDouble)
+                    .shape(ui::IconButtonShape::Square)
+                    .tab_index(0_isize)
+                    .aria_label("Select multiple dependencies")
+                    .toggle_state(self.canvas.read(cx).multi_select)
+                    .tooltip(ui::Tooltip::text("Select multiple dependencies"))
+                    .on_click(cx.listener(|item, _, _, cx| {
+                        item.canvas.update(cx, |canvas, cx| {
+                            canvas.multi_select = !canvas.multi_select;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })),
+            )
             .children(
                 [
                     (
@@ -3056,14 +3071,7 @@ mod tests {
             "focus returns to the exact dependency after Escape"
         );
 
-        let viewport = item.update(cx, |item, cx| {
-            item.canvas.update(cx, |canvas, cx| {
-                canvas.select_node("c1", false, false);
-                canvas.select_node("c2", true, false);
-                cx.notify();
-                canvas.viewport.clone()
-            })
-        });
+        let viewport = item.read_with(cx, |item, cx| item.canvas.read(cx).viewport.clone());
         let item_focus = cx.update(|window, cx| {
             window.activate_a11y_for_test();
             let focus = item.read(cx).focus_handle(cx);
@@ -3093,6 +3101,60 @@ mod tests {
             "toolbar focus must not open a menu for a previously selected dependency"
         );
         assert!(aria_focus(cx, "Fit dependency diagram", "Button"));
+
+        let toggle_mode = |cx: &mut gpui::VisualTestContext| {
+            assert!((0..32).any(|_| {
+                cx.simulate_keystrokes("tab");
+                aria_focus(cx, "Select multiple dependencies", "Button")
+            }));
+            activate_button(cx, "space");
+        };
+        let activate_node = |cx: &mut gpui::VisualTestContext, id: &str, key: &str| {
+            cx.update(|window, cx| {
+                let focus = item
+                    .read(cx)
+                    .canvas
+                    .read(cx)
+                    .focus_handle_for_node(id)
+                    .expect("node focus");
+                window.focus(&focus, cx);
+            });
+            activate_button(cx, key);
+        };
+        toggle_mode(cx);
+        activate_node(cx, "c1", "enter");
+        activate_node(cx, "c2", "space");
+        activate_node(cx, "c1", "space");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().expect("multi-selection"))
+                    .expect("accessibility JSON");
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            for (name, state) in [
+                ("Select multiple dependencies", "True"),
+                ("Dependency org.example:left 1.0", "False"),
+                ("Dependency org.example:right 2.0", "True"),
+            ] {
+                assert!(
+                    nodes
+                        .values()
+                        .any(|node| node["aria"]["label"] == name
+                            && node["aria"]["toggled"] == state),
+                    "{name} should be {state}"
+                );
+            }
+        });
+        activate_node(cx, "c2", "enter");
+        assert_eq!(
+            item.read_with(cx, |item, cx| item.selected_context_target(cx)),
+            DependencyDiagramContextTarget::Canvas
+        );
+        activate_node(cx, "c1", "space");
+        activate_node(cx, "c2", "enter");
+        cx.update(|window, cx| window.focus(&item_focus, cx));
+        toggle_mode(cx);
+        assert!(!item.read_with(cx, |item, cx| item.canvas.read(cx).multi_select));
 
         assert!((0..32).any(|_| {
             cx.simulate_keystrokes("tab");

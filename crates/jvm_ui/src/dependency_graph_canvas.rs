@@ -783,6 +783,7 @@ pub struct CanvasState {
     hovered_edge: Option<usize>,
     edge_paths: Vec<Vec<GraphPoint>>,
     pub focus: Option<String>,
+    pub(crate) multi_select: bool,
     pub(crate) surface_focus_handle: Option<gpui::FocusHandle>,
     node_focus: BTreeMap<String, gpui::FocusHandle>,
     last_rendered_focus: Option<String>,
@@ -815,6 +816,7 @@ impl CanvasState {
             hover: None,
             hovered_edge: None,
             focus: None,
+            multi_select: false,
             surface_focus_handle: None,
             node_focus: BTreeMap::new(),
             last_rendered_focus: None,
@@ -1172,6 +1174,7 @@ impl gpui::Render for CanvasState {
         } else {
             (self.hover.as_ref().or(focused.as_ref()), self.hovered_edge)
         };
+        let multi_select = self.multi_select;
         let selection = self.selection.clone();
         let inspected: HashSet<String> = self.inspected.iter().cloned().collect();
         let box_selection = self.box_selection;
@@ -1317,7 +1320,9 @@ impl gpui::Render for CanvasState {
                     move |state, event: &gpui::MouseDownEvent, _, cx: &mut gpui::Context<Self>| {
                         let position = state.canvas_position(event.position);
                         if let Some(node) = state.node_at(position) {
-                            let toggle = event.modifiers.platform || event.modifiers.control;
+                            let toggle = event.modifiers.platform
+                                || event.modifiers.control
+                                || (state.multi_select && !event.modifiers.shift);
                             state.select_node(&node, event.modifiers.shift || toggle, toggle);
                         } else if event.modifiers.shift {
                             let start = state.viewport.screen_to_graph(position);
@@ -1577,10 +1582,17 @@ impl gpui::Render for CanvasState {
                         .overflow_hidden()
                         .role(gpui::Role::Button)
                         .aria_label(accessible)
+                        .when(multi_select, |node| {
+                            node.aria_toggled(if selected {
+                                gpui::accesskit::Toggled::True
+                            } else {
+                                gpui::accesskit::Toggled::False
+                            })
+                        })
                         .when_some(focus_handle, |node, focus| node.track_focus(&focus))
                         .on_click(cx.listener(move |state, event: &gpui::ClickEvent, _, cx| {
                             if matches!(event, gpui::ClickEvent::Keyboard(_))
-                                && state.select_node(&id, false, false)
+                                && state.select_node(&id, state.multi_select, state.multi_select)
                             {
                                 cx.notify();
                             }
@@ -2274,6 +2286,20 @@ mod tests {
             BTreeSet::from(["root".into(), "c1".into()])
         );
         cx.simulate_click(second, toggle);
+        canvas.update(cx, |state, cx| {
+            state.multi_select = true;
+            cx.notify();
+        });
+        cx.simulate_click(second, Default::default());
+        assert_eq!(
+            canvas.read_with(cx, |state, _| state.selection.clone()),
+            BTreeSet::from(["root".into(), "c1".into()])
+        );
+        cx.simulate_click(second, Default::default());
+        assert_eq!(
+            canvas.read_with(cx, |state, _| state.selection.clone()),
+            BTreeSet::from(["root".into()])
+        );
         let extend = gpui::Modifiers {
             shift: true,
             ..Default::default()

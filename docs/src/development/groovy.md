@@ -437,8 +437,11 @@ panel and Dependency Analyzer. Use the arrow keys to navigate tree rows.
 Open **Show Dependency Diagram** from the module or configuration menu. Use
 the diagram toolbar to fit, zoom, change scope, search for and reveal a
 dependency, or open the Structure overview. Drag blank space to pan. Use
-Command-click or Control-click to toggle nodes in the selection. Shift-drag
-from blank space to extend the selection with a rectangle. Use **Layout** in
+Command-click or Control-click to toggle nodes in the selection. To select
+without holding a modifier, turn on **Select multiple dependencies** in the
+toolbar. Click a node or focus it and press Enter or Space to add or remove
+it. Turning the control off keeps your selection. Shift-drag from blank
+space to extend the selection with a rectangle. Use **Layout** in
 the blank-canvas menu to switch between left-to-right and top-to-bottom ranks.
 Use Tab and Shift-Tab to move between diagram controls, the canvas, and nodes.
 On the focused canvas, use {#kb groovy_dependencies_panel::ShowDependencyDiagramContextMenu}
