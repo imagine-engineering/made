@@ -18,6 +18,7 @@ pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "ColorToRGBInt",
     "ComfyMathExpression",
     "ComfyNumberConvert",
+    "CreateBoundingBoxes",
     "CreateList",
     "CurveEditor",
     "CustomCombo",
@@ -44,6 +45,7 @@ enum Utility {
     ColorPicker,
     MathExpression,
     NumberConvert,
+    CreateBoundingBoxes,
     CreateList,
     CurveEditor,
     CustomCombo,
@@ -57,6 +59,7 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
         Utility::ColorPicker,
         Utility::MathExpression,
         Utility::NumberConvert,
+        Utility::CreateBoundingBoxes,
         Utility::CreateList,
         Utility::CurveEditor,
         Utility::CustomCombo,
@@ -100,6 +103,11 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 "string to number",
                 "bool to int",
             ],
+        ),
+        Utility::CreateBoundingBoxes => (
+            &["background", "width", "height", "editor_state"],
+            &["preview", "bboxes", "elements"],
+            &[],
         ),
         Utility::CreateList => (
             &[],
@@ -163,7 +171,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                     NativePortCardinality::Scalar
                 },
                 allows_literal: !matches!(node, Utility::ImageHistogram)
-                    && input.name != "histogram",
+                    && !matches!(input.name.as_str(), "histogram" | "background"),
             })
         })
         .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
@@ -270,6 +278,7 @@ impl NativeNode for Utility {
             Self::ColorPicker => "ColorToRGBInt",
             Self::MathExpression => "ComfyMathExpression",
             Self::NumberConvert => "ComfyNumberConvert",
+            Self::CreateBoundingBoxes => "CreateBoundingBoxes",
             Self::CreateList => "CreateList",
             Self::CurveEditor => "CurveEditor",
             Self::CustomCombo => "CustomCombo",
@@ -284,6 +293,7 @@ impl NativeNode for Utility {
             Self::ColorPicker => "source-61e37fc0-v1",
             Self::MathExpression => "source-b117db3e-v1",
             Self::NumberConvert => "source-3249f74c-v1",
+            Self::CreateBoundingBoxes => "source-9352fd01-v1",
             Self::CreateList => "source-d27a5381-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
             Self::CustomCombo => "source-2cb1ce14-v1",
@@ -306,7 +316,10 @@ impl NativeNode for Utility {
             };
             check_cancellation()?;
             let outcome = self.evaluate(&context, inputs)?;
-            check_cancellation()?;
+            // The preview publisher checks cancellation while it can still revoke both handles.
+            if !matches!(self, Self::CreateBoundingBoxes) {
+                check_cancellation()?;
+            }
             Ok(outcome)
         })
     }
@@ -323,6 +336,7 @@ impl Utility {
             _ => Err(invalid(format!("Expected a primitive input for {name}"))),
         };
         let outputs = match self {
+            Self::CreateBoundingBoxes => return crate::bounding_boxes::execute(context, inputs),
             Self::CreateList => return create_list(context, inputs),
             Self::MathExpression => return crate::math_expression::execute(context, inputs),
             Self::ImageHistogram => return image_histogram(context, inputs),
@@ -756,7 +770,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> NativeNodeFailure {
     }
 }
 
-fn parse_color(color: &str) -> Option<i64> {
+pub(crate) fn parse_color(color: &str) -> Option<i64> {
     let characters = color.strip_prefix('#')?;
     if characters.chars().take(7).count() != 6 {
         return None;

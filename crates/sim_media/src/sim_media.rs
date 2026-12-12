@@ -1,6 +1,7 @@
 use image::{DynamicImage, ImageFormat};
 use std::io::Cursor;
 
+mod bounding_boxes;
 pub mod gaussian_splat;
 pub mod image_quantization;
 pub mod metadata;
@@ -9,6 +10,7 @@ pub mod png;
 pub mod text_rendering;
 pub mod video;
 
+pub use bounding_boxes::*;
 pub use gaussian_splat::*;
 pub use image_quantization::*;
 pub use metadata::*;

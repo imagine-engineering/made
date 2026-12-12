@@ -189,7 +189,7 @@ impl NativeMediaTextRenderer {
         )?)
     }
 
-    fn rasterize_run(
+    pub(crate) fn rasterize_run(
         &self,
         run: &TextRun,
         width: u64,

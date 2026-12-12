@@ -1,0 +1,334 @@
+[
+  {
+    "width": 64,
+    "height": 64,
+    "editor_state": [],
+    "background": null,
+    "pixels": [],
+    "elements": [],
+    "ui": {
+      "dims": [
+        64,
+        64
+      ]
+    },
+    "shape": [
+      1,
+      64,
+      64,
+      3
+    ],
+    "rgb_sha256": "ec6173a5461ba786931283814af599d5751f1f656cbfb189de6ff0aaa304508a"
+  },
+  {
+    "width": 320,
+    "height": 192,
+    "editor_state": [
+      {
+        "x": 12,
+        "y": 10,
+        "width": 124,
+        "height": 160,
+        "metadata": {
+          "type": "text",
+          "text": "SIM",
+          "desc": "Lines of text that wrap\nwith a break",
+          "palette": [
+            "#fab232",
+            "#E432c1"
+          ]
+        }
+      },
+      {
+        "x": 156,
+        "y": 46,
+        "width": 140,
+        "height": 100,
+        "metadata": {
+          "desc": "A blue object",
+          "palette": [
+            "#1440cc",
+            "#56edbb",
+            "#344556",
+            "#ddeeff",
+            "#eeeeFF",
+            "#000000"
+          ]
+        }
+      }
+    ],
+    "background": null,
+    "pixels": [
+      [
+        {
+          "x": 12,
+          "y": 10,
+          "width": 124,
+          "height": 160
+        },
+        {
+          "x": 156,
+          "y": 46,
+          "width": 140,
+          "height": 100
+        }
+      ]
+    ],
+    "elements": [
+      {
+        "type": "text",
+        "bbox": [
+          52,
+          38,
+          885,
+          425
+        ],
+        "text": "SIM",
+        "desc": "Lines of text that wrap\nwith a break",
+        "color_palette": [
+          "#FAB232",
+          "#E432C1"
+        ]
+      },
+      {
+        "type": "obj",
+        "bbox": [
+          240,
+          488,
+          760,
+          925
+        ],
+        "desc": "A blue object",
+        "color_palette": [
+          "#1440CC",
+          "#56EDBB",
+          "#344556",
+          "#DDEEFF",
+          "#EEEEFF"
+        ]
+      }
+    ],
+    "ui": {
+      "dims": [
+        320,
+        192
+      ]
+    },
+    "shape": [
+      1,
+      192,
+      320,
+      3
+    ],
+    "rgb_sha256": "bc982c8452c3e708c4a2f732345d91cf3c02dcc62f7b4f380a789d44b67c7364"
+  },
+  {
+    "width": 128,
+    "height": 96,
+    "editor_state": [
+      null,
+      {
+        "x": 110,
+        "y": 90,
+        "width": -115,
+        "height": -105
+      },
+      {
+        "x": 20.5,
+        "y": 24.5,
+        "width": 42.5,
+        "height": 55.5,
+        "metadata": {
+          "palette": [
+            "",
+            "bad"
+          ],
+          "type": "other",
+          "desc": "second box"
+        }
+      }
+    ],
+    "background": null,
+    "pixels": [
+      [
+        {
+          "x": -5,
+          "y": -15,
+          "width": 115,
+          "height": 105
+        },
+        {
+          "x": 20,
+          "y": 24,
+          "width": 42,
+          "height": 56
+        }
+      ]
+    ],
+    "elements": [
+      {
+        "type": "obj",
+        "bbox": [
+          0,
+          0,
+          938,
+          859
+        ],
+        "desc": ""
+      },
+      {
+        "type": "obj",
+        "bbox": [
+          255,
+          160,
+          833,
+          492
+        ],
+        "desc": "second box",
+        "color_palette": [
+          "BAD"
+        ]
+      }
+    ],
+    "ui": {
+      "dims": [
+        128,
+        96
+      ]
+    },
+    "shape": [
+      1,
+      96,
+      128,
+      3
+    ],
+    "rgb_sha256": "78ec7ff2c246418565fb41af3b343412ac208de17b3dd852f3942706f1b3ada4"
+  },
+  {
+    "width": 1600,
+    "height": 800,
+    "editor_state": [
+      {
+        "x": 16,
+        "y": 24,
+        "width": 1400,
+        "height": 640
+      }
+    ],
+    "background": null,
+    "pixels": [
+      [
+        {
+          "x": 16,
+          "y": 24,
+          "width": 1400,
+          "height": 640
+        }
+      ]
+    ],
+    "elements": [
+      {
+        "type": "obj",
+        "bbox": [
+          30,
+          10,
+          830,
+          885
+        ],
+        "desc": ""
+      }
+    ],
+    "ui": {
+      "dims": [
+        1600,
+        800
+      ]
+    },
+    "shape": [
+      1,
+      512,
+      1024,
+      3
+    ],
+    "rgb_sha256": "6da35877c2c56b0b702d5f6ebfa35f0d1e743f9d282d280f19b832ffea553eef"
+  },
+  {
+    "width": 64,
+    "height": 64,
+    "editor_state": [
+      {
+        "x": 8,
+        "y": 8,
+        "width": 48,
+        "height": 48
+      }
+    ],
+    "background": [
+      2,
+      48,
+      96,
+      4
+    ],
+    "pixels": [
+      [
+        {
+          "x": 8,
+          "y": 8,
+          "width": 48,
+          "height": 48
+        }
+      ]
+    ],
+    "elements": [
+      {
+        "type": "obj",
+        "bbox": [
+          125,
+          125,
+          875,
+          875
+        ],
+        "desc": ""
+      }
+    ],
+    "ui": {
+      "dims": [
+        64,
+        64
+      ]
+    },
+    "shape": [
+      1,
+      48,
+      96,
+      3
+    ],
+    "rgb_sha256": "dc0a36abb71560d8f40360eb508727c57294d3945b8f99e7bb49cbf40d518491"
+  },
+  {
+    "width": 64,
+    "height": 64,
+    "editor_state": [],
+    "background": [
+      1,
+      64,
+      1152,
+      3
+    ],
+    "pixels": [],
+    "elements": [],
+    "ui": {
+      "dims": [
+        64,
+        64
+      ]
+    },
+    "shape": [
+      1,
+      57,
+      1024,
+      3
+    ],
+    "rgb_sha256": "b506ca16d82b79e2128fa4c8b3ff857a788d07fe7b5430720de0cf77a9d7ccbb"
+  }
+]

@@ -9663,6 +9663,273 @@ fn verify_utility_workflow(
 }
 
 #[derive(Deserialize)]
+struct BoundingBoxCase {
+    width: u64,
+    height: u64,
+    editor_state: Value,
+    background: Option<[u64; 4]>,
+    pixels: Value,
+    elements: Value,
+    ui: Value,
+    shape: [u64; 4],
+    rgb_sha256: String,
+}
+
+fn box_reference() -> Result<Vec<BoundingBoxCase>, Box<dyn Error>> {
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/bounding-boxes-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "63429eb66ec98b13ddfcc17f2a1c2f7d09dcc2eab5dd7f1ce0a7f94e484c7648"
+    );
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn preview_digest(pixels: &[f32]) -> String {
+    let rgb = pixels
+        .iter()
+        .map(|value| (value * 255.).round() as u8)
+        .collect::<Vec<_>>();
+    format!("{:x}", Sha256::digest(rgb))
+}
+
+#[test]
+fn task679_boxes_match_source_and_revoke_partial_results() -> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry
+        .node("CreateBoundingBoxes")
+        .ok_or("missing CreateBoundingBoxes")?;
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let attempt = AttemptId(Uuid::from_u128(0x67981));
+    let make_context =
+        |generation: &NativeHandleStoreGeneration, cancellation| -> Result<_, Box<dyn Error>> {
+            let scratch = authority.authorize_workspace(memory_limit)?;
+            let node_id = NodeId::from("boxes");
+            let identity = sim_nodes::NativeNodeServiceIdentity::checked(
+                Uuid::from_u128(0x67982),
+                attempt,
+                node_id.clone(),
+            )?;
+            let compute = sim_nodes::NativeNodeComputeSession::checked(
+                identity,
+                backend.clone(),
+                StreamId::DEFAULT,
+                &scratch,
+            )?;
+            Ok(sim_nodes::NativeNodeContext::new_with_services(
+                PromptId(Uuid::from_u128(0x67983)),
+                attempt,
+                node_id,
+                cancellation,
+                scratch,
+                generation.handle_store_for_attempt(attempt),
+                sim_nodes::NativeNodeServices::checked(None, None, Some(compute))?,
+            )?)
+        };
+    for (index, case) in box_reference()?.into_iter().enumerate() {
+        let generation = NativeHandleStoreGeneration::with_capacities(3, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let cancellation = CancellationToken::default();
+        let mut inputs = BTreeMap::from([
+            (
+                "width".to_owned(),
+                numeric_fixture_value(&json!(case.width))?,
+            ),
+            (
+                "height".to_owned(),
+                numeric_fixture_value(&json!(case.height))?,
+            ),
+            (
+                "editor_state".to_owned(),
+                NativeValue::PreservedUnknown {
+                    type_name: "BOUNDING_BOXES".into(),
+                    value: case.editor_state,
+                },
+            ),
+        ]);
+        if index == 0 {
+            let tiny = NativeHandleStoreGeneration::with_capacity(1)?;
+            assert!(
+                smol::block_on(
+                    node.execute(make_context(&tiny, cancellation.clone())?, inputs.clone())
+                )
+                .is_err()
+            );
+            assert!(tiny.is_empty());
+            let cancelled = CancellationToken::default();
+            assert!(cancelled.cancel());
+            assert!(matches!(
+                smol::block_on(node.execute(make_context(&generation, cancelled)?, inputs.clone())),
+                Err(NativeNodeFailure {
+                    kind: NativeNodeFailureKind::Interrupted,
+                    ..
+                })
+            ));
+            for (key, value) in [
+                ("width", numeric_fixture_value(&json!(63))?),
+                ("height", numeric_fixture_value(&json!(16385))?),
+                (
+                    "editor_state",
+                    NativeValue::PreservedUnknown {
+                        type_name: "BOUNDING_BOXES".into(),
+                        value: json!([{"width":"invalid"}]),
+                    },
+                ),
+                ("background", numeric_fixture_value(&json!(1))?),
+            ] {
+                let mut invalid = inputs.clone();
+                invalid.insert(key.to_owned(), value);
+                assert!(
+                    smol::block_on(
+                        node.execute(make_context(&generation, cancellation.clone())?, invalid)
+                    )
+                    .is_err()
+                );
+                assert!(generation.is_empty());
+            }
+        }
+        if let Some(shape @ [batch, height, width, channels]) = case.background {
+            let execution = backend.execution_context(
+                StreamId::DEFAULT,
+                authority.authorize_workspace(memory_limit)?,
+                &cancellation,
+            );
+            let values = (0..shape.iter().product::<u64>())
+                .map(|index| (index % 256) as f32 / 255.)
+                .collect::<Vec<_>>();
+            let image = ImageTensor::from_f32(
+                &backend, &execution, batch, height, width, channels, &values,
+            )?;
+            let value = store.publish(
+                NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                    NativeTensorRole::Image,
+                    image,
+                )?)),
+                &cancellation,
+            )?;
+            inputs.insert("background".into(), NativeValue::Handle { value });
+        }
+        let result =
+            smol::block_on(node.execute(make_context(&generation, cancellation.clone())?, inputs))?;
+        result.validate()?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result
+        else {
+            return Err("missing bounding box values".into());
+        };
+        assert!(effects.is_empty());
+        assert_eq!(ui, Some(case.ui));
+        let [
+            NativeValue::Handle { value: preview },
+            NativeValue::Handle { value: boxes },
+            elements,
+        ] = outputs.as_slice()
+        else {
+            return Err("unexpected box outputs".into());
+        };
+        assert_eq!(
+            elements,
+            &NativeValue::PreservedUnknown {
+                type_name: "ARRAY".into(),
+                value: case.elements
+            }
+        );
+        let boxes = store.resolve(
+            boxes,
+            &NativeHandleType::new(NativeHandleKind::StructuredCompute, "BOUNDING_BOX")?,
+            &cancellation,
+        )?;
+        let NativeStoredPayload::BoundingBox(boxes) = boxes.as_ref() else {
+            return Err("missing box frames".into());
+        };
+        let frames=boxes.frames().iter().map(|frame|frame.iter().map(|item|json!({"x":item.x() as i64,"y":item.y() as i64,"width":item.width() as i64,"height":item.height() as i64})).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(json!(frames), case.pixels);
+        let preview = store.resolve(
+            preview,
+            &NativeHandleType::new(NativeHandleKind::Image, "IMAGE")?,
+            &cancellation,
+        )?;
+        let NativeStoredPayload::Tensor(tensor) = preview.as_ref() else {
+            return Err("missing box preview".into());
+        };
+        let image = tensor.image().ok_or("missing preview image")?;
+        let [batch, height, width, channels] = case.shape;
+        assert_eq!(image.dimensions()?, (batch, height, width, channels));
+        assert_eq!(
+            preview_digest(image.as_f32_slice()?),
+            case.rgb_sha256,
+            "case {index}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn task679_boxes_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/bounding-boxes-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-boxes")?;
+    let plan = compile_generated_native_prompt(submission, None)?;
+    let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    persisted.validate_integrity()?;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(64 * 1024 * 1024)?;
+    let backend = Arc::new(backend);
+    let executor = || {
+        NativeImageExecutor::new_with_generated_registry(
+            PROFILE_ID,
+            BTreeMap::new(),
+            true,
+            backend.clone(),
+        )
+    };
+    let run = |executor: &NativeImageExecutor, plan: &CompiledPlan, attempt| {
+        Ok::<_, Box<dyn Error>>(executor.execute_blocking(
+            plan,
+            AttemptId(Uuid::from_u128(attempt)),
+            CancellationToken::default(),
+            0,
+            authority.authorize_workspace(32 * 1024 * 1024)?,
+        )?)
+    };
+    let reference = box_reference()?
+        .into_iter()
+        .nth(1)
+        .ok_or("missing box fixture")?;
+    let original = executor()?;
+    let first = run(&original, &plan, 0x67984)?;
+    let cached = run(&original, &persisted, 0x67985)?;
+    let recovered = run(&executor()?, &persisted, 0x67986)?;
+    for result in [&first, &cached, &recovered] {
+        assert_eq!(
+            result.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            result.report.error
+        );
+        assert_eq!(
+            result.report.ui_outputs.get(&NodeId::from("1")),
+            Some(&reference.ui)
+        );
+        let [proposal] = result.output_proposals.as_slice() else {
+            return Err("missing preview PNG".into());
+        };
+        let png = sim_media::decode_png(proposal.output().content(), PngLimits::default())?;
+        assert_eq!((png.width, png.height), (320, 192));
+        assert_eq!(preview_digest(&png.pixels_bhwc), reference.rgb_sha256);
+    }
+    assert!(cached.report.cache_hits > first.report.cache_hits);
+    Ok(())
+}
+
+#[derive(Deserialize)]
 struct CurveReference {
     histograms: Vec<HistogramReference>,
     curves: Vec<CurveCase>,
