@@ -551,6 +551,8 @@ pub enum GddArchiveError {
     UnchangedGraphGridPosition,
     #[error("The change in Graphite grid coordinates is outside the supported range.")]
     GraphGridMoveOutOfRange,
+    #[error("Graphite string preview failed. {0}")]
+    GraphStringPreview(&'static str),
     #[error("Graphite preview requires a supported numeric graph with literal inputs.")]
     UnsupportedGraphNumericPreview,
     #[error("The selected Graphite numeric graph has a cycle.")]
@@ -7010,6 +7012,7 @@ pub struct GddGraphNode {
     artwork_fill: Option<GddArtworkFill>,
     can_delete_in_copy: bool,
     can_duplicate_in_copy: bool,
+    string_operation: Option<crate::evaluate::StringOperation>,
     can_preview_numeric_output: bool,
     graphic_profile: Option<SavedGraphicProfile>,
     can_preview_merge_thumbnail: bool,
@@ -7535,6 +7538,10 @@ impl GddGraphNode {
 
     pub fn grid_position(&self) -> Option<[i32; 2]> {
         self.grid_position
+    }
+
+    pub fn can_preview_string_output(&self) -> bool {
+        self.string_operation.is_some()
     }
 
     pub fn can_preview_numeric_output(&self) -> bool {
@@ -8601,6 +8608,7 @@ impl InspectedGddV1 {
                     artwork_fill: None,
                     can_delete_in_copy: false,
                     can_duplicate_in_copy: false,
+                    string_operation: None,
                     can_preview_numeric_output: false,
                     graphic_profile: None,
                     can_preview_merge_thumbnail: false,
@@ -8822,6 +8830,11 @@ impl InspectedGddV1 {
                     .collect();
             }
             node.numeric_input = graph_numeric_input(&interface, node);
+            if !interface.is_layer(&node.local_id, path) {
+                node.string_operation = interface
+                    .document_node(&node.local_id, path)
+                    .and_then(crate::evaluate::StringOperation::from_node);
+            }
             node.can_preview_numeric_output = !interface.is_layer(&node.local_id, path)
                 && interface
                     .document_node(&node.local_id, path)
@@ -11002,6 +11015,31 @@ impl InspectedGddV1 {
             budget,
         )
         .await
+    }
+
+    pub async fn preview_graph_string_output(
+        &self,
+        node: &GddGraphNode,
+    ) -> Result<TaggedValue, GddArchiveError> {
+        use futures::FutureExt as _;
+
+        self.check_node_edit_target(node)?;
+        let operation = node
+            .string_operation
+            .ok_or(GddArchiveError::GraphStringPreview(
+                "Select a supported string node.",
+            ))?;
+        let interface = self.runtime_graph().await?.into_interface()?;
+        let document = interface
+            .document_node(&node.local_id, &node.network_path)
+            .ok_or(GddArchiveError::StaleGraphNode)?;
+        std::panic::AssertUnwindSafe(operation.evaluate(document, MAX_PREVIEW_VALUES))
+            .catch_unwind()
+            .await
+            .map_err(|_| {
+                GddArchiveError::GraphStringPreview("The selected node failed to evaluate.")
+            })?
+            .map_err(GddArchiveError::GraphStringPreview)
     }
 
     pub async fn preview_graph_numeric_output(

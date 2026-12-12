@@ -337,3 +337,102 @@ fn mix_color_gamma_srgb_boundary_matches_original_channels_and_mode_opacity() {
         }
     }
 }
+
+#[test]
+fn at_gra_node_178_179_180_183_188_191_nc23_literal_string_outputs() {
+    use crate::evaluate::StringOperation;
+    use graphite_graph_craft::document::{
+        DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+    };
+    use graphite_std::text_nodes::{
+        string_concatenate, string_contains, string_escape, string_length, string_reverse,
+        string_trim,
+    };
+
+    let string = |text: &str| NodeInput::value(TaggedValue::String(text.to_owned()), true);
+    let flag = |value| NodeInput::value(TaggedValue::Bool(value), false);
+    let node = |identifier, inputs| DocumentNode {
+        implementation: DocumentNodeImplementation::ProtoNode(identifier),
+        inputs,
+        ..Default::default()
+    };
+    let evaluate = |node: &DocumentNode| {
+        let operation = StringOperation::from_node(node).expect("pinned text identifier");
+        futures::executor::block_on(operation.evaluate(node, 64))
+    };
+    for (text, reversed, length) in [
+        ("", "", 0.),
+        ("abc", "cba", 3.),
+        ("e\u{301}界👩‍💻", "👩‍💻界e\u{301}", 3.),
+        ("かな", "なか", 2.),
+    ] {
+        assert_eq!(
+            evaluate(&node(string_length::IDENTIFIER, vec![string(text)])),
+            Ok(TaggedValue::Number(length))
+        );
+        assert_eq!(
+            evaluate(&node(string_reverse::IDENTIFIER, vec![string(text)])),
+            Ok(TaggedValue::String(reversed.to_owned()))
+        );
+        assert_eq!(
+            evaluate(&node(
+                string_concatenate::IDENTIFIER,
+                vec![string(text), string("π")]
+            )),
+            Ok(TaggedValue::String(format!("{text}π")))
+        );
+    }
+    for (start, end, expected) in [
+        (true, true, "界"),
+        (true, false, "界\t"),
+        (false, true, " 界"),
+        (false, false, " 界\t"),
+    ] {
+        assert_eq!(
+            evaluate(&node(
+                string_trim::IDENTIFIER,
+                vec![string(" 界\t"), flag(start), flag(end)]
+            )),
+            Ok(TaggedValue::String(expected.into()))
+        );
+        assert_eq!(
+            evaluate(&node(
+                string_contains::IDENTIFIER,
+                vec![string("abca"), string("a"), flag(start), flag(end)]
+            )),
+            Ok(TaggedValue::Bool(true))
+        );
+        assert_eq!(
+            evaluate(&node(
+                string_contains::IDENTIFIER,
+                vec![string("abca"), string("bc"), flag(start), flag(end)]
+            )),
+            Ok(TaggedValue::Bool(!start && !end))
+        );
+    }
+    for (text, unescape, expected) in [(r"\n\t\\", true, "\n\t\\"), ("\n\t\\", false, r"\n\t\\")] {
+        assert_eq!(
+            evaluate(&node(
+                string_escape::IDENTIFIER,
+                vec![string(text), flag(unescape)]
+            )),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for inputs in [
+        vec![],
+        vec![flag(false)],
+        vec![NodeInput::node(NodeId(42), 0)],
+        vec![string("a"), string("b")],
+        vec![string(&"é".repeat(33))],
+    ] {
+        assert!(evaluate(&node(string_length::IDENTIFIER, inputs)).is_err());
+    }
+    let mut wrong = node(string_length::IDENTIFIER, vec![string("x")]);
+    wrong.visible = false;
+    assert!(evaluate(&wrong).is_err());
+    wrong.visible = true;
+    wrong.call_argument = graphite_core_types::concrete!(bool);
+    assert!(evaluate(&wrong).is_err());
+    assert!(StringOperation::from_node(&DocumentNode::default()).is_none());
+}

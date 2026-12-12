@@ -299,6 +299,118 @@ fn evaluate_source_node<'node, Output, Evaluation: Future<Output = Output>>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StringOperation {
+    Concatenate,
+    Contains,
+    Escape,
+    Length,
+    Reverse,
+    Trim,
+}
+
+impl StringOperation {
+    pub(crate) fn from_node(node: &DocumentNode) -> Option<Self> {
+        use graphite_std::text_nodes::{
+            string_concatenate, string_contains, string_escape, string_length, string_reverse,
+            string_trim,
+        };
+
+        let DocumentNodeImplementation::ProtoNode(identifier) = &node.implementation else {
+            return None;
+        };
+        [
+            (string_concatenate::IDENTIFIER, Self::Concatenate),
+            (string_contains::IDENTIFIER, Self::Contains),
+            (string_escape::IDENTIFIER, Self::Escape),
+            (string_length::IDENTIFIER, Self::Length),
+            (string_reverse::IDENTIFIER, Self::Reverse),
+            (string_trim::IDENTIFIER, Self::Trim),
+        ]
+        .into_iter()
+        .find_map(|(source, operation)| (&source == identifier).then_some(operation))
+    }
+
+    pub(crate) async fn evaluate(
+        self,
+        node: &DocumentNode,
+        byte_limit: usize,
+    ) -> Result<TaggedValue, &'static str> {
+        use graphite_std::text_nodes::{
+            StringConcatenateNode, StringContainsNode, StringEscapeNode, StringLengthNode,
+            StringReverseNode, StringTrimNode,
+        };
+
+        if Self::from_node(node) != Some(self)
+            || !node.visible
+            || node.call_argument != graphite_core_types::concrete!(Context<'static>)
+            || node.context_features != Default::default()
+        {
+            return Err("This node needs its original visible Graphite string context.");
+        }
+        let mut remaining = byte_limit;
+        let mut text = |input: &NodeInput| {
+            let Some(TaggedValue::String(value)) = input.as_value() else {
+                return Err("This preview requires literal text inputs.");
+            };
+            remaining = remaining
+                .checked_sub(value.len())
+                .ok_or("The text exceeds the preview budget.")?;
+            Ok(Input(Item::new_from_element(value.clone())))
+        };
+        let flag = |input: &NodeInput| {
+            let Some(TaggedValue::Bool(value)) = input.as_value() else {
+                return Err("This preview requires literal checkbox values.");
+            };
+            Ok(Input(Item::new_from_element(*value)))
+        };
+        match (self, node.inputs.as_slice()) {
+            (Self::Concatenate, [first, second]) => {
+                let node = StringConcatenateNode::new(text(first)?, text(second)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Contains, [string, substring, start, end]) => {
+                let node = StringContainsNode::new(
+                    text(string)?,
+                    text(substring)?,
+                    flag(start)?,
+                    flag(end)?,
+                );
+                Ok(TaggedValue::Bool(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Escape, [string, unescape]) => {
+                let node = StringEscapeNode::new(text(string)?, flag(unescape)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Length, [string]) => {
+                let node = StringLengthNode::new(text(string)?);
+                Ok(TaggedValue::Number(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Reverse, [string]) => {
+                let node = StringReverseNode::new(text(string)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Trim, [string, start, end]) => {
+                let node = StringTrimNode::new(text(string)?, flag(start)?, flag(end)?);
+                Ok(TaggedValue::String(
+                    node.eval(Context::default()).await.into_element(),
+                ))
+            }
+            _ => Err("The saved ports do not match this Graphite string node."),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryNumericOperation {
     Ceiling,
     Floor,

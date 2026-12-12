@@ -3001,6 +3001,7 @@ struct PortRenameForm {
 
 enum SavedNodePreview {
     Numeric,
+    StringOperation,
     DocumentLayer(GddGraphLayerPreview),
     MergeThumbnail,
 }
@@ -3011,6 +3012,8 @@ impl SavedNodePreview {
             Some(Self::DocumentLayer(layer))
         } else if node.can_preview_merge_thumbnail() {
             Some(Self::MergeThumbnail)
+        } else if node.can_preview_string_output() {
+            Some(Self::StringOperation)
         } else {
             node.can_preview_numeric_output().then_some(Self::Numeric)
         }
@@ -3022,6 +3025,7 @@ enum NodeOutputPreview {
     Pending { request: Arc<()>, _task: Task<()> },
     Cancelled,
     Ready(GddNumericValue),
+    ReadyText(String),
     ReadyImage(Arc<RenderImage>),
     Failed(SharedString),
 }
@@ -3036,6 +3040,7 @@ impl NodeOutputPreview {
             Self::Ready(GddNumericValue::NumberList(values)) if values.is_empty() => {
                 Some(("[]".into(), Color::Default))
             }
+            Self::ReadyText(text) => Some((text.clone(), Color::Default)),
             Self::Ready(value) => Some((value.to_string(), Color::Default)),
             Self::Failed(error) => Some((error.to_string(), Color::Error)),
             Self::Cancelled => Some(("Graph run canceled.".into(), Color::Muted)),
@@ -18547,6 +18552,7 @@ canvas.resize_armed = !canvas.resize_armed;
         if matches!(
             form.output_preview,
             NodeOutputPreview::Pending { .. }
+                | NodeOutputPreview::ReadyText(_)
                 | NodeOutputPreview::Ready(_)
                 | NodeOutputPreview::ReadyImage(_)
         ) {
@@ -18582,6 +18588,20 @@ canvas.resize_armed = !canvas.resize_armed;
                     preview_merge_thumbnail(&contents, &node, &renderer),
                 )
                 .map(NodeOutputPreview::ReadyImage),
+                SavedNodePreview::StringOperation => {
+                    use graphite_graph_craft::document::value::TaggedValue;
+                    futures::executor::block_on(contents.preview_graph_string_output(&node))
+                        .map_err(|error| error.to_string())
+                        .and_then(|value| match value {
+                            TaggedValue::String(text) => {
+                                serde_json::to_string(&text).map_err(|error| error.to_string())
+                            }
+                            TaggedValue::Number(number) => Ok(number.to_string()),
+                            TaggedValue::Bool(flag) => Ok(flag.to_string()),
+                            _ => Err("Unexpected Graphite string output type.".to_owned()),
+                        })
+                        .map(NodeOutputPreview::ReadyText)
+                }
                 SavedNodePreview::Numeric => {
                     futures::executor::block_on(contents.preview_graph_numeric_output(&node))
                         .map(NodeOutputPreview::Ready)
@@ -19307,6 +19327,13 @@ canvas.resize_armed = !canvas.resize_armed;
                 "GRAPHITE-GDD-LAYER-THUMBNAIL-IMAGE",
                 "Layer Thumbnail",
             ),
+            SavedNodePreview::StringOperation => (
+                "graphite-gdd-preview-string",
+                "GRAPHITE-GDD-PREVIEW-STRING",
+                "GRAPHITE-GDD-STRING-RESULT",
+                "GRAPHITE-GDD-STRING-IMAGE",
+                "String Output",
+            ),
             SavedNodePreview::Numeric => (
                 "graphite-gdd-preview-numeric",
                 "GRAPHITE-GDD-PREVIEW-NUMERIC",
@@ -19317,11 +19344,19 @@ canvas.resize_armed = !canvas.resize_armed;
         };
         let label = match preview {
             NodeOutputPreview::Pending { .. } => format!("Cancel {name} Preview"),
-            NodeOutputPreview::Ready(_) | NodeOutputPreview::ReadyImage(_) => {
+            NodeOutputPreview::Ready(_)
+            | NodeOutputPreview::ReadyText(_)
+            | NodeOutputPreview::ReadyImage(_) => {
                 format!("Hide {name} Preview")
             }
             NodeOutputPreview::Failed(_) => format!("Retry {name} Preview"),
-            _ if matches!(kind, SavedNodePreview::Numeric) => "Preview Saved Output".to_owned(),
+            _ if matches!(
+                kind,
+                SavedNodePreview::Numeric | SavedNodePreview::StringOperation
+            ) =>
+            {
+                "Preview Saved Output".to_owned()
+            }
             _ => format!("Preview Saved {name}"),
         };
         v_flex()
@@ -26418,6 +26453,113 @@ pub(crate) mod tests {
             };
             click(window, selector);
         }
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_188_workspace_previews_a_saved_grapheme_reverse(cx: &mut TestAppContext) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, NodeNetwork,
+            value::TaggedValue,
+        };
+        use graphite_resource::ResourceRegistry;
+        use graphite_std::text_nodes::string_reverse;
+
+        let reverse = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(string_reverse::IDENTIFIER),
+            inputs: vec![NodeInput::value(
+                TaggedValue::String("e\u{301}界👩‍💻".into()),
+                true,
+            )],
+            ..Default::default()
+        };
+        let graph = NodeNetwork {
+            nodes: [(NodeId(7), reverse)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut owner = GddV1::create_in(
+            AnyContainer::Memory(MemoryBackend::new()),
+            GddV1Layout,
+            Default::default(),
+            184,
+            "Pinned Graphite".into(),
+            "Pinned library".into(),
+        )
+        .expect("GDD");
+        let resources = HashMapResourceStorage::new();
+        owner
+            .commit_from_runtime(
+                &graph,
+                &graphite_document_graph_storage::NoMetadata,
+                &ResourceRegistry::new(),
+                &resources,
+            )
+            .expect("save String Reverse");
+        let original = owner
+            .export_to_bytes(
+                ExportFormat::Zip,
+                ExportOptions::default(),
+                &resources,
+                None,
+            )
+            .await
+            .expect("ZIP");
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/f-text-reverse.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("save source");
+        window.run_until_parked();
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        item.update_in(window, |item, _, cx| {
+            item.toggle_node_output_preview(cx);
+            assert!(matches!(&item.node_copy, NodeCopyPanel::Ready(form)
+                if matches!(form.output_preview, NodeOutputPreview::Pending { .. })));
+            item.toggle_node_output_preview(cx);
+        });
+        window.run_until_parked();
+        item.read_with(window, |item, _| {
+            assert!(matches!(&item.node_copy, NodeCopyPanel::Ready(form)
+                if matches!(form.output_preview, NodeOutputPreview::Hidden)));
+        });
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        window.run_until_parked();
+        paint(window);
+        assert!(window.debug_bounds("GRAPHITE-GDD-STRING-RESULT").is_some());
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector");
+            };
+            let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
+                panic!("String Reverse result");
+            };
+            assert_eq!(text, "\"👩‍💻界e\u{301}\"");
+            assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+            assert!(!item.is_dirty(cx));
+        });
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        paint(window);
+        assert!(window.debug_bounds("GRAPHITE-GDD-STRING-RESULT").is_none());
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("unchanged ZIP")
+                .as_slice(),
+            original.as_slice()
+        );
     }
 
     enum NumericGraphFixture {

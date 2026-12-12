@@ -2343,7 +2343,126 @@ mod tests {
         registered
     }
 
-    fn check_registered_appearance_node(
+    #[test]
+    fn at_gra_node_178_179_180_183_188_191_1_matches_the_pinned_text_contracts() {
+        use graphite_std::text_nodes::{
+            string_concatenate, string_contains, string_escape, string_length, string_reverse,
+            string_trim,
+        };
+        for (source, name) in [
+            (
+                string_concatenate::IDENTIFIER,
+                "text_nodes::StringConcatenateNode",
+            ),
+            (
+                string_contains::IDENTIFIER,
+                "text_nodes::StringContainsNode",
+            ),
+            (string_escape::IDENTIFIER, "text_nodes::StringEscapeNode"),
+            (string_length::IDENTIFIER, "text_nodes::StringLengthNode"),
+            (string_reverse::IDENTIFIER, "text_nodes::StringReverseNode"),
+            (string_trim::IDENTIFIER, "text_nodes::StringTrimNode"),
+        ] {
+            assert_eq!(source.as_str(), name);
+            let metadata = registered_node(name).expect("original text node").metadata;
+            assert!(metadata.context_features.is_empty());
+            assert!(!metadata.inject_scope && !metadata.memoize);
+            assert_eq!(metadata.properties, None);
+            for (index, field) in metadata.fields.iter().enumerate() {
+                assert!(!field.hidden && !field.exposed);
+                assert_eq!(
+                    field.multiline,
+                    source == string_concatenate::IDENTIFIER && index == 1
+                );
+                assert!(matches!(
+                    field.widget_override,
+                    RegistryWidgetOverride::None
+                ));
+            }
+        }
+        let string = |exposed| NodeInput::value(TaggedValue::String(String::new()), exposed);
+        let flag = |value| NodeInput::value(TaggedValue::Bool(value), false);
+        check_registered_proto_node(
+            string_concatenate::IDENTIFIER,
+            "String Concatenate",
+            "Text",
+            &["First", "Second"],
+            &[
+                ranked_signature([item!(String), item!(String)], concrete!(Item<String>)),
+                ranked_signature([list!(String), list!(String)], concrete!(List<String>)),
+            ],
+            &[NodeInput::type_default(list!(String), true), string(false)],
+        );
+        check_registered_proto_node(
+            string_contains::IDENTIFIER,
+            "String Contains",
+            "Text",
+            &["String", "Substring", "At Start", "At End"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(String), item!(bool), item!(bool)],
+                    concrete!(Item<bool>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(String), list!(bool), list!(bool)],
+                    concrete!(List<bool>),
+                ),
+            ],
+            &[string(true), string(false), flag(false), flag(false)],
+        );
+        check_registered_proto_node(
+            string_escape::IDENTIFIER,
+            "String Escape",
+            "Text",
+            &["String", "Unescape"],
+            &[
+                ranked_signature([item!(String), item!(bool)], concrete!(Item<String>)),
+                ranked_signature([list!(String), list!(bool)], concrete!(List<String>)),
+            ],
+            &[string(true), flag(true)],
+        );
+        check_registered_proto_node(
+            string_length::IDENTIFIER,
+            "String Length",
+            "Text",
+            &["String"],
+            &[
+                ranked_signature([item!(String)], concrete!(Item<f64>)),
+                ranked_signature([list!(String)], concrete!(List<f64>)),
+            ],
+            &[string(true)],
+        );
+        check_registered_proto_node(
+            string_reverse::IDENTIFIER,
+            "String Reverse",
+            "Text",
+            &["String"],
+            &[
+                ranked_signature([item!(String)], concrete!(Item<String>)),
+                ranked_signature([list!(String)], concrete!(List<String>)),
+            ],
+            &[string(true)],
+        );
+        check_registered_proto_node(
+            string_trim::IDENTIFIER,
+            "String Trim",
+            "Text",
+            &["String", "Start", "End"],
+            &[
+                ranked_signature(
+                    [item!(String), item!(bool), item!(bool)],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [list!(String), list!(bool), list!(bool)],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[string(true), flag(true), flag(true)],
+        );
+    }
+
+    fn check_registered_proto_node(
         identifier: ProtoNodeIdentifier,
         display_name: &str,
         category: &str,
@@ -2353,7 +2472,7 @@ mod tests {
     ) {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
 
-        let registered = registered_node(identifier.as_str()).expect("pinned appearance node");
+        let registered = registered_node(identifier.as_str()).expect("pinned proto node");
         assert_eq!(registered.metadata.display_name, display_name);
         assert_eq!(registered.metadata.category, category, "{display_name}");
         assert_eq!(
@@ -2383,7 +2502,7 @@ mod tests {
             );
         }
         let template = &resolve_proto_node_type(identifier.clone())
-            .expect("pinned appearance template")
+            .expect("pinned proto template")
             .node_template;
         assert_eq!(
             template.implementation,
@@ -2401,7 +2520,7 @@ mod tests {
         use graphite_vector_types::GradientRamp;
 
         let number = |value| NodeInput::value(TaggedValue::Number(value), false);
-        check_registered_appearance_node(
+        check_registered_proto_node(
             evaluate_gradient::IDENTIFIER,
             "Evaluate Gradient",
             "Color",
@@ -2470,7 +2589,7 @@ mod tests {
             let defaults = std::iter::once(NodeInput::value(TaggedValue::None, false))
                 .chain(channels.into_iter().map(number))
                 .collect::<Vec<_>>();
-            check_registered_appearance_node(
+            check_registered_proto_node(
                 identifier,
                 label,
                 "Color",
@@ -2480,7 +2599,7 @@ mod tests {
             );
         }
 
-        check_registered_appearance_node(
+        check_registered_proto_node(
             string_to_color::IDENTIFIER,
             "String to Color",
             "Color",
@@ -2491,7 +2610,7 @@ mod tests {
             ],
             &[NodeInput::value(TaggedValue::String(String::new()), true)],
         );
-        check_registered_appearance_node(
+        check_registered_proto_node(
             image_color_palette::IDENTIFIER,
             "Image Color Palette",
             "Color",
@@ -2520,7 +2639,7 @@ mod tests {
             GradientSpread,
         };
 
-        check_registered_appearance_node(
+        check_registered_proto_node(
             colors_to_gradient::IDENTIFIER,
             "Colors to Gradient",
             "Gradient",
@@ -2562,7 +2681,7 @@ mod tests {
                     .map(|value| NodeInput::value(value, false)),
             )
             .collect::<Vec<_>>();
-            check_registered_appearance_node(
+            check_registered_proto_node(
                 identifier,
                 label,
                 "Gradient",
@@ -2660,7 +2779,7 @@ mod tests {
         use graphite_std::{graphic::gradient_to_colors, vector_nodes::assign_colors};
         use graphite_vector_types::GradientRamp;
 
-        check_registered_appearance_node(
+        check_registered_proto_node(
             gradient_to_colors::IDENTIFIER,
             "Gradient to Colors",
             "Gradient",
@@ -2697,7 +2816,7 @@ mod tests {
             ),
         ];
         let boolean = |value| NodeInput::value(TaggedValue::Bool(value), false);
-        check_registered_appearance_node(
+        check_registered_proto_node(
             assign_colors::IDENTIFIER,
             "Assign Colors",
             "Vector: Style",
@@ -2737,7 +2856,7 @@ mod tests {
             vector::style::{DashPattern, StrokeAlign, StrokeCap, StrokeJoin},
         };
 
-        check_registered_appearance_node(
+        check_registered_proto_node(
             dash_pattern::IDENTIFIER,
             "Dash Pattern",
             "Vector: Style",
@@ -2763,7 +2882,7 @@ mod tests {
             })
         };
         let literal = |value| NodeInput::value(value, false);
-        check_registered_appearance_node(
+        check_registered_proto_node(
             fill::IDENTIFIER,
             "Fill",
             "Vector: Style",
@@ -2797,7 +2916,7 @@ mod tests {
             ],
         );
         let number = (item!(f64), list!(f64));
-        check_registered_appearance_node(
+        check_registered_proto_node(
             stroke::IDENTIFIER,
             "Stroke",
             "Vector: Style",
