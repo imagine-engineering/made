@@ -882,6 +882,129 @@ fn checked_png_frame(
     Ok((frame, width, height, values_per_frame))
 }
 
+pub(crate) fn encode_rgb_texture(
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+    pixels: impl Iterator<Item = f32>,
+    width: u64,
+    height: u64,
+    maximum_bytes: u64,
+) -> Result<Vec<u8>, PngError> {
+    use std::io::Write;
+    let width = u32::try_from(width).map_err(|_| PngError::SizeOverflow)?;
+    let height = u32::try_from(height).map_err(|_| PngError::SizeOverflow)?;
+    let limits = PngLimits::default();
+    validate_dimensions(width, height, limits)?;
+    let limit = limits
+        .max_input_bytes
+        .min(usize::try_from(maximum_bytes).unwrap_or(usize::MAX));
+    let length = width as usize * 3;
+    let mut rows = backend.workspace_vec(context, length * 4)?;
+    for _ in 0..length * 4 {
+        rows.try_push(0u8)?;
+    }
+    let (previous, rest) = rows.split_at_mut(length);
+    let (row, rest) = rest.split_at_mut(length);
+    let (best, candidate) = rest.split_at_mut(length);
+    let mut pixels = pixels.map(quantize_channel);
+    let mut stream = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let encode_error = |error: std::io::Error| PngError::Codec(error.to_string());
+    for _ in 0..height {
+        context.check()?;
+        for channel in row.iter_mut() {
+            *channel = pixels.next().ok_or(PngError::SizeOverflow)?;
+        }
+        let mut lowest = u64::MAX;
+        let mut filter = 0u8;
+        // Pillow tries Up before Sub, keeps the first tied filter, and omits Average unless optimizing.
+        for kind in [0, 2, 1, 4] {
+            let mut cost = 0u64;
+            for index in 0..length {
+                let above = previous[index];
+                let left = if index >= 3 { row[index - 3] } else { 0 };
+                let prediction = match kind {
+                    0 => 0,
+                    2 => above,
+                    1 => left,
+                    _ => {
+                        let diagonal = if index >= 3 { previous[index - 3] } else { 0 };
+                        let horizontal = i16::from(above) - i16::from(diagonal);
+                        let vertical = i16::from(left) - i16::from(diagonal);
+                        let distance = (horizontal + vertical).abs();
+                        if horizontal.abs() <= vertical.abs() && horizontal.abs() <= distance {
+                            left
+                        } else if vertical.abs() <= distance {
+                            above
+                        } else {
+                            diagonal
+                        }
+                    }
+                };
+                let delta = row[index].wrapping_sub(prediction);
+                candidate[index] = delta;
+                cost += u64::from((delta as i8).unsigned_abs());
+                if cost >= lowest {
+                    break;
+                }
+            }
+            if cost < lowest {
+                filter = kind;
+                lowest = cost;
+                best.copy_from_slice(candidate);
+            }
+        }
+        stream.write_all(&[filter]).map_err(encode_error)?;
+        stream.write_all(best).map_err(encode_error)?;
+        if stream.get_ref().len() > limit {
+            return Err(PngError::InputTooLarge {
+                actual: stream.get_ref().len(),
+                limit,
+            });
+        }
+        previous.copy_from_slice(row);
+    }
+    if pixels.next().is_some() {
+        return Err(PngError::SizeOverflow);
+    }
+    let compressed = stream.finish().map_err(encode_error)?;
+    let block = 65536usize.max(length + 1);
+    let size = compressed
+        .len()
+        .checked_add(45 + 12 * compressed.len().div_ceil(block))
+        .ok_or(PngError::SizeOverflow)?;
+    if size > limit {
+        return Err(PngError::InputTooLarge {
+            actual: size,
+            limit,
+        });
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(size)
+        .map_err(|error| PngError::Allocation(error.to_string()))?;
+    output.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut chunk = |name: &[u8; 4], content: &[u8]| {
+        let mut checksum = flate2::Crc::new();
+        checksum.update(name);
+        checksum.update(content);
+        output.extend_from_slice(&(content.len() as u32).to_be_bytes());
+        output.extend_from_slice(name);
+        output.extend_from_slice(content);
+        output.extend_from_slice(&checksum.sum().to_be_bytes());
+    };
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8..10].copy_from_slice(&[8, 2]);
+    chunk(b"IHDR", &header);
+    for data in compressed.chunks(block) {
+        context.check()?;
+        chunk(b"IDAT", data);
+    }
+    chunk(b"IEND", &[]);
+    Ok(output)
+}
+
 fn quantize_channel(value: f32) -> u8 {
     let scaled = (value * 255.0).clamp(0.0, 255.0);
     scaled as u8

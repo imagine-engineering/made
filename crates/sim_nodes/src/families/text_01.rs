@@ -7,10 +7,10 @@ use crate::{
     NativeTextFormatError, NativeTextFormatter, NativeTextRegex, NativeTextRegexError,
     NativeTextRegexFlags, NativeTypeUnion, NativeValue, NativeValueType, built_in_source_schema,
 };
-use sim_types::CancellationToken;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use sim_types::CancellationToken;
+use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "AddTextPrefix",
@@ -687,6 +687,28 @@ fn json_extract(
     })
 }
 
+pub(crate) fn dump_ascii_json(
+    value: &Value,
+    indent: usize,
+    cancellation: &CancellationToken,
+    class_type: &str,
+) -> Result<String, NativeNodeFailure> {
+    let json = dump_json(value, indent, cancellation, class_type)?;
+    // Python's json.dumps escapes non-ASCII code points as UTF-16 units.
+    let mut text = String::with_capacity(json.len());
+    for (index, unit) in json.encode_utf16().enumerate() {
+        if index.is_multiple_of(4096) {
+            check_cancellation(cancellation, class_type)?;
+        }
+        if unit < 0x7f {
+            text.push(unit as u8 as char);
+        } else {
+            write!(text, "\\u{unit:04x}").map_err(|error| invalid_inputs(error.to_string()))?;
+        }
+    }
+    Ok(text)
+}
+
 pub(crate) fn dump_json(
     value: &Value,
     indent: usize,
@@ -748,7 +770,9 @@ fn write_json_value(
             output.push('}');
         }
         Value::Number(number) if number.is_f64() => {
-            let number = number.as_f64().ok_or_else(|| invalid_inputs("Invalid JSON number"))?;
+            let number = number
+                .as_f64()
+                .ok_or_else(|| invalid_inputs("Invalid JSON number"))?;
             output.push_str(&crate::text_format::python_float(number));
         }
         _ => output.push_str(
@@ -1003,9 +1027,9 @@ mod tests {
         NativeHandleStore, NativeHandleStoreError, NativeHandleStoreIdentity, NativeHandleType,
         NativeOpaqueHandle, NativeResolvedPayload, NativeStoredPayload, NodeRegistry,
     };
+    use serde_json::json;
     use sim_tensor::CpuWorkspaceAuthority;
     use sim_types::{AttemptId, NodeId, PromptId};
-    use serde_json::json;
     use std::error::Error;
     use uuid::Uuid;
 

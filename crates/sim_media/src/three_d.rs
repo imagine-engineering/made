@@ -1,4 +1,11 @@
-use crate::{NativeCameraPayload, NativeCameraProjection, NativeMediaPayloadError};
+use crate::{
+    NativeCameraPayload, NativeCameraProjection, NativeMediaPayloadError, NativeMeshBatch,
+    PngError, png::encode_rgb_texture,
+};
+use serde_json::{Map, Value, json};
+use sim_tensor::{CpuBackend, DType, ExecutionContext, Tensor, TensorBackend, TensorError};
+use thiserror::Error;
+
 pub(crate) type Matrix3 = [[f32; 3]; 3];
 
 pub(crate) fn quaternion_product([w, x, y, z]: [f32; 4], [a, b, c, d]: [f32; 4]) -> [f32; 4] {
@@ -183,4 +190,264 @@ impl NativeCameraPayload {
             "cameraType":camera_type,"zoom":self.zoom()
         }))
     }
+}
+
+#[derive(Debug, Error)]
+pub enum GlbError {
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
+    #[error(transparent)]
+    Texture(#[from] PngError),
+    #[error("GLB exceeds the output size limit")]
+    Size,
+    #[error("Expected a nonempty mesh with CPU tensors and 32-bit vertex indices")]
+    InvalidMesh,
+    #[error("Cannot serialize GLB header: {0}")]
+    Json(String),
+}
+
+fn mesh_floats(tensor: &Tensor) -> Result<impl Iterator<Item = f32> + '_, GlbError> {
+    Ok(tensor
+        .contiguous_bytes()?
+        .chunks_exact(4)
+        .map(|bytes| f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+}
+
+fn glb_texture(
+    texture: &Tensor,
+    maximum_bytes: u64,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<Vec<u8>, GlbError> {
+    let &[height, width, 3] = texture.descriptor().shape() else {
+        return Err(GlbError::InvalidMesh);
+    };
+    Ok(encode_rgb_texture(
+        backend,
+        context,
+        mesh_floats(texture)?,
+        width,
+        height,
+        maximum_bytes,
+    )?)
+}
+
+struct GlbLayout {
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+    attributes: Map<String, Value>,
+    length: usize,
+}
+
+impl GlbLayout {
+    fn add(&mut self, name: Option<&str>, count: u64, channels: usize) -> Result<(), GlbError> {
+        let index = self.views.len();
+        let size = usize::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(channels * 4))
+            .ok_or(GlbError::Size)?;
+        let (target, component) = if let Some(name) = name {
+            self.attributes.insert(name.to_owned(), json!(index));
+            (34962, 5126)
+        } else {
+            (34963, 5125)
+        };
+        let kind = match channels {
+            1 => "SCALAR",
+            2 => "VEC2",
+            3 => "VEC3",
+            4 => "VEC4",
+            _ => return Err(GlbError::InvalidMesh),
+        };
+        self.views
+            .push(json!({"buffer":0,"byteOffset":self.length,"byteLength":size,"target":target}));
+        self.accessors.push(json!({"bufferView":index,"byteOffset":0,"componentType":component,"count":count,"type":kind}));
+        self.length = self.length.checked_add(size).ok_or(GlbError::Size)?;
+        Ok(())
+    }
+}
+
+pub fn encode_mesh_glb(
+    mesh: &NativeMeshBatch,
+    unlit: bool,
+    extras: &Map<String, Value>,
+    maximum_bytes: u64,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+    serialize: impl FnOnce(&Value) -> Result<String, String>,
+) -> Result<Vec<u8>, GlbError> {
+    context.check()?;
+    backend.validate_scratch_reservation(&context.scratch)?;
+    let vertices = mesh.vertices();
+    let faces = mesh.faces();
+    let &[count, 3] = vertices.descriptor().shape() else {
+        return Err(GlbError::InvalidMesh);
+    };
+    if count == 0
+        || [
+            Some(vertices),
+            Some(faces),
+            mesh.uvs(),
+            mesh.colors(),
+            mesh.texture(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|tensor| tensor.descriptor().device() != backend.device())
+    {
+        return Err(GlbError::InvalidMesh);
+    }
+    let mut layout = GlbLayout {
+        views: vec![],
+        accessors: vec![],
+        attributes: Map::new(),
+        length: 0,
+    };
+    layout.add(Some("POSITION"), count, 3)?;
+    layout.add(None, faces.descriptor().element_count()?, 1)?;
+    if mesh.uvs().is_some() {
+        layout.add(Some("TEXCOORD_0"), count, 2)?;
+    }
+    if let Some(colors) = mesh.colors() {
+        let &[_, channels] = colors.descriptor().shape() else {
+            return Err(GlbError::InvalidMesh);
+        };
+        layout.add(Some("COLOR_0"), count, channels as usize)?;
+    }
+    if layout.length as u64 > maximum_bytes {
+        return Err(GlbError::Size);
+    }
+    let mut low = [f32::INFINITY; 3];
+    let mut high = [f32::NEG_INFINITY; 3];
+    for (index, value) in mesh_floats(vertices)?.enumerate() {
+        if index.is_multiple_of(4096) {
+            context.check()?;
+        }
+        let axis = index % 3;
+        if value <= low[axis] {
+            low[axis] = value;
+        }
+        if value >= high[axis] {
+            high[axis] = value;
+        }
+    }
+    let position = layout.accessors.first_mut().ok_or(GlbError::InvalidMesh)?;
+    position["max"] = json!(high.map(f64::from));
+    position["min"] = json!(low.map(f64::from));
+    let texture = mesh
+        .texture()
+        .map(|tensor| {
+            glb_texture(
+                tensor,
+                maximum_bytes - layout.length as u64,
+                backend,
+                context,
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let mut primitive = json!({"attributes":layout.attributes,"indices":1,"mode":4});
+    let textured = !texture.is_empty() && mesh.uvs().is_some();
+    let flat = unlit && texture.is_empty();
+    let image_view = layout.views.len();
+    if flat || textured {
+        primitive["material"] = json!(0);
+    }
+    if textured {
+        layout
+            .views
+            .push(json!({"buffer":0,"byteOffset":layout.length,"byteLength":texture.len()}));
+    }
+    let binary_size = layout
+        .length
+        .checked_add(texture.len())
+        .and_then(|size| size.checked_next_multiple_of(4))
+        .ok_or(GlbError::Size)?;
+    let mut document = json!({
+        "asset":{"version":"2.0","generator":"ComfyUI"},
+        "buffers":[{"byteLength":binary_size}],
+        "bufferViews":layout.views,
+        "accessors":layout.accessors,
+        "meshes":[{"primitives":[primitive]}],
+        "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
+    });
+    if textured {
+        document["images"] = json!([{"bufferView":image_view,"mimeType":"image/png"}]);
+        document["samplers"] =
+            json!([{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}]);
+        document["textures"] = json!([{"source":0,"sampler":0}]);
+        document["materials"] = json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":0},"metallicFactor":0.0,"roughnessFactor":1.0},"doubleSided":true}]);
+    } else if flat {
+        document["materials"] = json!([{"pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,1.0],"metallicFactor":0.0,"roughnessFactor":1.0},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}]);
+        document["extensionsUsed"] = json!(["KHR_materials_unlit"]);
+    }
+    if !extras.is_empty() {
+        document["asset"]["extras"] = Value::Object(extras.clone());
+    }
+    let header = serialize(&document).map_err(GlbError::Json)?;
+    let json_size = header
+        .len()
+        .checked_next_multiple_of(4)
+        .ok_or(GlbError::Size)?;
+    let total = json_size
+        .checked_add(binary_size)
+        .and_then(|length| length.checked_add(28))
+        .ok_or(GlbError::Size)?;
+    if total as u64 > maximum_bytes || total > u32::MAX as usize {
+        return Err(GlbError::Size);
+    }
+    context.check()?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(total)
+        .map_err(|_| GlbError::Size)?;
+    output.extend_from_slice(b"glTF");
+    for field in [2u32, total as u32, json_size as u32] {
+        output.extend_from_slice(&field.to_le_bytes());
+    }
+    output.extend_from_slice(b"JSON");
+    output.extend_from_slice(header.as_bytes());
+    output.resize(20 + json_size, b' ');
+    output.extend_from_slice(&(binary_size as u32).to_le_bytes());
+    output.extend_from_slice(b"BIN\0");
+    let append = |output: &mut Vec<u8>, tensor: &Tensor, clip: bool| -> Result<(), GlbError> {
+        for (index, value) in mesh_floats(tensor)?.enumerate() {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            let value = if clip { value.clamp(0., 1.) } else { value };
+            output.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    };
+    append(&mut output, vertices, false)?;
+    let width = if faces.descriptor().dtype() == DType::I32 {
+        4
+    } else {
+        8
+    };
+    for (index, bytes) in faces.contiguous_bytes()?.chunks_exact(width).enumerate() {
+        if index.is_multiple_of(4096) {
+            context.check()?;
+        }
+        let value = if width == 4 {
+            u32::from_ne_bytes(bytes.try_into().map_err(|_| GlbError::InvalidMesh)?)
+        } else {
+            u32::try_from(i64::from_ne_bytes(
+                bytes.try_into().map_err(|_| GlbError::InvalidMesh)?,
+            ))
+            .map_err(|_| GlbError::InvalidMesh)?
+        };
+        output.extend_from_slice(&value.to_le_bytes());
+    }
+    if let Some(uvs) = mesh.uvs() {
+        append(&mut output, uvs, false)?;
+    }
+    if let Some(colors) = mesh.colors() {
+        append(&mut output, colors, true)?;
+    }
+    output.extend_from_slice(&texture);
+    output.resize(total, 0);
+    context.check()?;
+    Ok(output)
 }

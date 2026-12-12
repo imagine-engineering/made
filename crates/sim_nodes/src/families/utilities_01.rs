@@ -12,7 +12,7 @@ use crate::{
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sim_tensor::NativeTensorRole;
-use std::{collections::BTreeMap, fmt::Write, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "ColorToRGBInt",
@@ -465,20 +465,12 @@ fn preview_any(
             value: Value::String(text),
             ..
         } => text.clone(),
-        NativeValue::PreservedUnknown { value, .. } => {
-            let json =
-                crate::generated_text_01::dump_json(value, 4, &context.cancellation, "PreviewAny")?;
-            // Python's json.dumps escapes non-ASCII code points as UTF-16 units.
-            let mut text = String::with_capacity(json.len());
-            for unit in json.encode_utf16() {
-                if unit < 0x7f {
-                    text.push(unit as u8 as char);
-                } else {
-                    write!(text, "\\u{unit:04x}").map_err(|error| invalid(error.to_string()))?;
-                }
-            }
-            text
-        }
+        NativeValue::PreservedUnknown { value, .. } => crate::generated_text_01::dump_ascii_json(
+            value,
+            4,
+            &context.cancellation,
+            "PreviewAny",
+        )?,
         NativeValue::List { .. } => return Err(invalid("PreviewAny expects a mapped scalar")),
         NativeValue::Handle { value: handle } => {
             let resolved = context

@@ -12197,70 +12197,25 @@ impl sim_nodes::NativeNode for SplatFileFixture {
     }
 }
 
-struct MeshDigestFixture;
-
-impl sim_nodes::NativeNode for MeshDigestFixture {
-    fn class_type(&self) -> &str {
-        "MeshDigestFixture"
-    }
-    fn implementation_version(&self) -> &str {
-        "mesh-fixture-v1"
-    }
-    fn execute<'a>(
-        &'a self,
-        context: sim_nodes::NativeNodeContext,
-        inputs: BTreeMap<String, NativeValue>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<NativeNodeOutcome, NativeNodeFailure>>
-                + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move {
-            let failure = |message: String| NativeNodeFailure {
-                kind: NativeNodeFailureKind::Failure,
-                code: "fixture".into(),
-                message,
-                retryable: false,
-            };
-            let Some(NativeValue::Handle { value }) = inputs.get("source") else {
-                return Err(failure("missing mesh".into()));
-            };
-            let resolved = context
-                .handle_store()
-                .resolve(value, value.handle_type(), &context.cancellation)
-                .map_err(|error| failure(error.to_string()))?;
-            let NativeStoredPayload::Mesh(mesh) = resolved.as_ref() else {
-                return Err(failure("wrong payload".into()));
-            };
-            if !mesh.unlit()
-                || !mesh.batches().iter().any(|batch| {
-                    batch
-                        .faces()
-                        .descriptor()
-                        .shape()
-                        .first()
-                        .is_some_and(|count| *count > 0)
-                })
-            {
-                return Err(failure("expected unlit surface".into()));
-            }
-            let digest = resolved.as_ref().digest_sha256();
-            Ok(NativeNodeOutcome::Values {
-                ui: Some(json!({"text":[digest]})),
-                outputs: vec![NativeValue::Primitive {
-                    value: NativePrimitive::String(digest),
-                }],
-                effects: Vec::new(),
-            })
-        })
-    }
-}
-
 #[test]
 fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn Error>> {
     use sim_nodes::NativeNode;
+    use sim_runtime::{
+        AssetNamespace, AssetRoots, OutputCommitter, authorize_native_output_committer,
+    };
+    let directory = tempfile::tempdir()?;
+    let output_root = directory.path().join("output");
+    let temporary = directory.path().join("temporary");
+    std::fs::create_dir(&output_root)?;
+    std::fs::create_dir(&temporary)?;
+    let roots = AssetRoots::new(
+        PROFILE_ID.0.to_string(),
+        [
+            (AssetNamespace::Output, output_root.clone()),
+            (AssetNamespace::Temporary, temporary.clone()),
+        ],
+    )?;
+    let authorization = authorize_native_output_committer(&roots.profile_id)?;
     let memory_limit = 64 * 1024 * 1024;
     let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
     let backend = Arc::new(backend);
@@ -12291,44 +12246,21 @@ fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn
     producer.inputs.clear();
     producer.class_type = fixture.class_type().into();
     producer.implementation_version = fixture.implementation_version().into();
-    let mut sink = registry
-        .descriptor("PreviewAny")
-        .cloned()
-        .ok_or("mesh sink descriptor")?;
-    sink.schema_version = sim_nodes::LEGACY_NATIVE_NODE_CONTRACT_SCHEMA_VERSION;
-    sink.source_schema = None;
-    sink.class_type = MeshDigestFixture.class_type().into();
-    sink.implementation_version = MeshDigestFixture.implementation_version().into();
     let register = |registry: &mut sim_runtime::NativeNodeRegistry| {
         registry
-            .register_bound_batch_with_presentations([
-                (
-                    producer.clone(),
-                    fixture.clone() as Arc<dyn NativeNode>,
-                    sim_nodes::NativeNodePresentation {
-                        display_name: "Splat file fixture".into(),
-                        category: "test".into(),
-                        description: String::new(),
-                        output_names: vec!["model_3d".into()],
-                        search_aliases: Vec::new(),
-                        is_deprecated: false,
-                        is_experimental: false,
-                    },
-                ),
-                (
-                    sink.clone(),
-                    Arc::new(MeshDigestFixture) as Arc<dyn NativeNode>,
-                    sim_nodes::NativeNodePresentation {
-                        display_name: "Mesh digest".into(),
-                        category: "test".into(),
-                        description: String::new(),
-                        output_names: sink.outputs.iter().map(|port| port.name.clone()).collect(),
-                        search_aliases: Vec::new(),
-                        is_deprecated: false,
-                        is_experimental: false,
-                    },
-                ),
-            ])
+            .register_bound_batch_with_presentations([(
+                producer.clone(),
+                fixture.clone() as Arc<dyn NativeNode>,
+                sim_nodes::NativeNodePresentation {
+                    display_name: "Splat file fixture".into(),
+                    category: "test".into(),
+                    description: String::new(),
+                    output_names: vec!["model_3d".into()],
+                    search_aliases: Vec::new(),
+                    is_deprecated: false,
+                    is_experimental: false,
+                },
+            )])
             .map_err(|error| sim_runtime::NativeImageRuntimeError::Registry(error.to_string()))
     };
     register(&mut registry)?;
@@ -12352,7 +12284,8 @@ fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn
             "12":{"class_type":"CreateList","inputs":{"inputs.input0":["2",0],"inputs.input1":["3",0]}},
             "13":{"class_type":"SplatToMesh","inputs":{"splat":["12",0],"resolution":64,"kernel":3,"smooth":1,
                 "level":0.4,"min_component":0,"min_opacity":0.02,"color_sharpen":2}},
-            "14":{"class_type":"MeshDigestFixture","inputs":{"source":["13",0]}}
+            "14":{"class_type":"SaveGLB","inputs":{"mesh":["13",0],"filename_prefix":"3d/render"}},
+            "15":{"class_type":"SaveGLB","inputs":{"mesh":["1",0],"filename_prefix":"3d/input"}}
         }}))?;
         Ok(sim_runtime::PromptCompiler::new(&registry).compile(submission)?)
     };
@@ -12389,26 +12322,90 @@ fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn
             result.report.ui_outputs.get(&NodeId::from("8")),
             Some(&json!({"text":["8"]}))
         );
-        let [output] = result.output_proposals.as_slice() else {
-            return Err("expected one rendered PNG".into());
+        assert_eq!(result.output_proposals.len(), 4);
+        let proposals = result
+            .output_proposals
+            .iter()
+            .map(|output| output.output().clone())
+            .collect::<Vec<_>>();
+        let mut committer = OutputCommitter::open(roots.clone())?;
+        let before = committer.operations().len();
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(
+            committer
+                .commit_proposal_batch_now(&proposals, &authorization, &cancelled)
+                .is_err()
+        );
+        let receipts = committer.commit_proposal_batch_now(&proposals, &authorization, &token)?;
+        assert_eq!(receipts.len(), proposals.len());
+        drop(committer);
+        let reopened = OutputCommitter::open(roots.clone())?;
+        assert_eq!(reopened.operations().len(), before + 4);
+        for (receipt, proposal) in receipts.iter().zip(&proposals) {
+            let operation = receipt.operation();
+            assert_eq!(reopened.operation(operation.operation_id), Some(operation));
+            assert_eq!(operation.identity.namespace, AssetNamespace::Output);
+            let path = &operation.identity.relative_path;
+            let folder = if proposal.extension() == "png" {
+                ""
+            } else {
+                "3d"
+            };
+            assert_eq!(path.parent(), Some(std::path::Path::new(folder)));
+            assert_eq!(std::fs::read(output_root.join(path))?, proposal.content());
+            assert!(!temporary.join(&operation.staging_relative_path).exists());
+        }
+        let outputs = |node: &str| {
+            result
+                .output_proposals
+                .iter()
+                .filter(|proposal| proposal.node_id() == &NodeId::from(node))
+                .collect::<Vec<_>>()
+        };
+        let rendered = outputs("11");
+        let [output] = rendered.as_slice() else {
+            return Err("expected PNG".into());
         };
         let png = sim_media::decode_png(output.output().content(), PngLimits::default())?;
         assert_eq!((png.width, png.height), (96, 64));
-        let meshes = result
-            .report
-            .ui_outputs
-            .get(&NodeId::from("14"))
-            .and_then(Value::as_array)
-            .ok_or("missing mapped mesh fingerprints")?;
-        let [first, second] = meshes.as_slice() else {
-            return Err("expected two mapped meshes".into());
+        let files = outputs("15");
+        let [passthrough] = files.as_slice() else {
+            return Err("expected PLY".into());
+        };
+        assert_eq!(passthrough.output().extension(), "ply");
+        assert_eq!(passthrough.output().content(), fixture.0.bytes());
+        assert_eq!(
+            passthrough.media_kind(),
+            sim_nodes::NativeOutputMediaKind::ThreeD
+        );
+        let mut fingerprints = Vec::new();
+        for proposal in outputs("14") {
+            assert_eq!(proposal.output().filename_prefix(), "3d/render");
+            assert_eq!(proposal.output().extension(), "glb");
+            assert_eq!(proposal.media_type(), "model/gltf-binary");
+            let (document, binary) = split_glb(proposal.output().content())?;
+            assert_eq!(
+                document.pointer("/extensionsUsed/0"),
+                Some(&json!("KHR_materials_unlit"))
+            );
+            assert!(
+                document
+                    .pointer("/asset/extras/prompt")
+                    .and_then(Value::as_str)
+                    .is_some_and(|prompt| prompt.contains("SplatToMesh"))
+            );
+            fingerprints.push(Sha256::digest(binary));
+        }
+        let [first, second] = fingerprints.as_slice() else {
+            return Err("expected mapped meshes".into());
         };
         assert_ne!(first, second);
         Ok((
             preview_digest(&png.pixels_bhwc),
             result.report.cache_hits,
-            first.clone(),
-            second.clone(),
+            *first,
+            *second,
         ))
     };
     let original = executor()?;
@@ -12708,5 +12705,398 @@ fn task585_mesh_matches_pinned_topology_colors_and_empty_batches() -> Result<(),
             .all(|(vertex, color)| *vertex < 2e-6 && *color < 0.002),
         "{differences:?}"
     );
+    Ok(())
+}
+
+fn split_glb(bytes: &[u8]) -> Result<(Value, &[u8]), Box<dyn Error>> {
+    let word = |offset: usize| -> Result<usize, Box<dyn Error>> {
+        Ok(usize::try_from(u32::from_le_bytes(
+            bytes
+                .get(offset..offset + 4)
+                .ok_or("truncated GLB")?
+                .try_into()?,
+        ))?)
+    };
+    assert_eq!(bytes.get(..4), Some(b"glTF".as_slice()));
+    assert_eq!(word(4)?, 2);
+    assert_eq!(word(8)?, bytes.len());
+    let header = word(12)?;
+    assert_eq!(header % 4, 0);
+    assert_eq!(word(16)?, 0x4e4f534a);
+    let document: Value =
+        serde_json::from_slice(bytes.get(20..20 + header).ok_or("missing GLB header")?)?;
+    let size = word(20 + header)?;
+    assert_eq!(size % 4, 0);
+    assert_eq!(word(24 + header)?, 0x004e4942);
+    let binary = bytes.get(28 + header..).ok_or("missing GLB data")?;
+    assert_eq!(binary.len(), size);
+    assert_eq!(
+        document.pointer("/buffers/0/byteLength"),
+        Some(&json!(size))
+    );
+    Ok((document, binary))
+}
+
+#[derive(Deserialize)]
+struct GlbReference {
+    vertices: Vec<f32>,
+    faces: Vec<i64>,
+    colors: Vec<[f32; 4]>,
+    uvs: Vec<f32>,
+    pixels: Vec<f32>,
+    cases: Vec<GlbCase>,
+}
+
+#[derive(Deserialize)]
+struct GlbCase {
+    channels: usize,
+    uvs: bool,
+    texture: bool,
+    unlit: bool,
+    extras: Option<Value>,
+    glb: String,
+}
+
+#[derive(Debug)]
+struct GlbOutputService {
+    identity: sim_nodes::NativeNodeServiceIdentity,
+    metadata: bool,
+    cancel_after: Option<usize>,
+    reject_after: Option<usize>,
+    pending: std::sync::Mutex<
+        Vec<(
+            sim_nodes::NativePreparedEffectRequest,
+            sim_nodes::NativeOutputEffectRequest,
+        )>,
+    >,
+}
+
+impl sim_nodes::NativePreparedEffectService for GlbOutputService {
+    fn identity(&self) -> &sim_nodes::NativeNodeServiceIdentity {
+        &self.identity
+    }
+    fn maximum_output_bytes(&self) -> u64 {
+        1024 * 1024
+    }
+    fn metadata_enabled(&self) -> Result<bool, sim_nodes::NativeEffectServiceError> {
+        Ok(self.metadata)
+    }
+    fn prepare_output(
+        &self,
+        request: sim_nodes::NativeOutputEffectRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<sim_nodes::NativePreparedEffectRequest, sim_nodes::NativeEffectServiceError> {
+        use sim_nodes::NativeEffectServiceError;
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| NativeEffectServiceError::Rejected)?;
+        if Some(pending.len()) == self.reject_after {
+            return Err(NativeEffectServiceError::Rejected);
+        }
+        let ticket = sim_nodes::NativePreparedEffectRequest::checked(
+            self.identity.service_id(),
+            Uuid::from_u128(0x584ab0 + pending.len() as u128),
+            NativePreparedEffectKind::Output,
+            request.request_digest_sha256(),
+        )
+        .map_err(|_| NativeEffectServiceError::Rejected)?;
+        pending.push((ticket.clone(), request));
+        if Some(pending.len()) == self.cancel_after {
+            assert!(cancellation.cancel());
+        }
+        Ok(ticket)
+    }
+    fn rollback_prepared(
+        &self,
+        request: &sim_nodes::NativePreparedEffectRequest,
+    ) -> Result<(), sim_nodes::NativeEffectServiceError> {
+        use sim_nodes::NativeEffectServiceError;
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| NativeEffectServiceError::Rejected)?;
+        let (ticket, _) = pending
+            .pop()
+            .ok_or(NativeEffectServiceError::InvalidTicket)?;
+        assert_eq!(ticket.transaction_id(), request.transaction_id());
+        Ok(())
+    }
+    fn rollback_all_prepared(&self) -> Result<(), sim_nodes::NativeEffectServiceError> {
+        self.pending
+            .lock()
+            .map_err(|_| sim_nodes::NativeEffectServiceError::Rejected)?
+            .clear();
+        Ok(())
+    }
+}
+
+#[test]
+fn task584_save_glb_matches_source_and_rolls_back_incomplete_batches() -> Result<(), Box<dyn Error>>
+{
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "SaveGLB";
+    let descriptor = registry
+        .descriptor(name)
+        .ok_or("missing SaveGLB descriptor")?;
+    descriptor.validate_exact_schema_v2()?;
+    assert!(descriptor.output_node && descriptor.outputs.is_empty());
+    assert_eq!(descriptor.cache, sim_nodes::NativeCachePolicy::Never);
+    assert_eq!(
+        descriptor.effect,
+        sim_nodes::NativeEffectClass::WritesArtifact
+    );
+    assert_eq!(
+        descriptor
+            .inputs
+            .iter()
+            .filter(|port| port.hidden)
+            .map(|port| port.name.as_str())
+            .collect::<Vec<_>>(),
+        ["prompt", "extra_pnginfo"]
+    );
+    assert_eq!(
+        descriptor
+            .inputs
+            .first()
+            .ok_or("mesh port")?
+            .accepted_types
+            .members()
+            .len(),
+        14
+    );
+    let implementation = registry.node(name).ok_or("missing SaveGLB")?;
+    let reference: GlbReference = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/save-glb.json"
+    ))?;
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(limit)?,
+        &token,
+    );
+    let tensor = |shape: &[u64], values: &[f32]| {
+        tensor_from_f32_with_context_exact_native(
+            &backend,
+            shape,
+            values,
+            DType::F32,
+            backend.device(),
+            &execution,
+        )
+    };
+    let faces = |values: &[i64], dtype| -> Result<_, Box<dyn Error>> {
+        let descriptor = sim_tensor::TensorDescriptor::contiguous(
+            vec![(values.len() / 3) as u64, 3],
+            dtype,
+            backend.device(),
+            StreamId::DEFAULT,
+        )?;
+        let mut bytes = Vec::new();
+        for &value in values {
+            if dtype == DType::I32 {
+                bytes.extend_from_slice(&i32::try_from(value)?.to_ne_bytes());
+            } else {
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        let (tensor, event) = backend.upload_bytes(descriptor, &bytes, &execution)?;
+        backend.wait_event(event, &execution)?;
+        Ok(tensor)
+    };
+    let empty = sim_media::NativeMeshBatch::checked(
+        tensor(&[0, 3], &[])?,
+        faces(&[], DType::I64)?,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(reference.cases.len(), 5);
+    for (index, case) in reference.cases.iter().enumerate() {
+        let expected = case
+            .glb
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let colors = reference
+            .colors
+            .iter()
+            .flat_map(|row| row.iter().take(case.channels).copied())
+            .collect::<Vec<_>>();
+        let batch = sim_media::NativeMeshBatch::checked(
+            tensor(&[4, 3], &reference.vertices)?,
+            faces(
+                &reference.faces,
+                if index % 2 == 0 {
+                    DType::I32
+                } else {
+                    DType::I64
+                },
+            )?,
+            None,
+            case.uvs
+                .then(|| tensor(&[4, 2], &reference.uvs))
+                .transpose()?,
+            (case.channels > 0)
+                .then(|| tensor(&[4, case.channels as u64], &colors))
+                .transpose()?,
+            case.texture
+                .then(|| tensor(&[2, 2, 3], &reference.pixels))
+                .transpose()?,
+        )?;
+        let mesh = Arc::new(sim_media::NativeMeshPayload::checked(
+            vec![batch.clone(), empty.clone(), batch],
+            case.unlit,
+        )?);
+        let invoke = |prefix: &str,
+                      reject_after: Option<usize>,
+                      cancel_after: Option<usize>|
+         -> Result<_, Box<dyn Error>> {
+            let attempt = AttemptId(Uuid::new_v4());
+            let node_id = NodeId::from(name);
+            let token = CancellationToken::default();
+            let generation = NativeHandleStoreGeneration::with_capacities(1, limit as usize)?;
+            let store = generation.handle_store_for_attempt(attempt);
+            let value = store.publish(NativeStoredPayload::Mesh(mesh.clone()), &token)?;
+            let inputs = BTreeMap::from([
+                ("mesh".into(), NativeValue::Handle { value }),
+                (
+                    "filename_prefix".into(),
+                    numeric_fixture_value(&json!(prefix))?,
+                ),
+                (
+                    "prompt".into(),
+                    NativeValue::PreservedUnknown {
+                        type_name: "PROMPT".into(),
+                        value: json!({"test":"雪 🚲"}),
+                    },
+                ),
+                (
+                    "extra_pnginfo".into(),
+                    NativeValue::PreservedUnknown {
+                        type_name: "EXTRA_PNGINFO".into(),
+                        value: json!({"workflow":{"nodes":[]}}),
+                    },
+                ),
+            ]);
+            let service = Arc::new(GlbOutputService {
+                identity: sim_nodes::NativeNodeServiceIdentity::checked(
+                    Uuid::new_v4(),
+                    attempt,
+                    node_id.clone(),
+                )?,
+                metadata: case.extras.is_some(),
+                cancel_after,
+                reject_after,
+                pending: Default::default(),
+            });
+            let scratch = authority.authorize_workspace(limit)?;
+            let compute = sim_nodes::NativeNodeComputeSession::checked(
+                sim_nodes::NativeNodeServiceIdentity::checked(
+                    Uuid::new_v4(),
+                    attempt,
+                    node_id.clone(),
+                )?,
+                backend.clone(),
+                StreamId::DEFAULT,
+                &scratch,
+            )?;
+            let context = sim_nodes::NativeNodeContext::new_with_services(
+                PromptId(Uuid::new_v4()),
+                attempt,
+                node_id,
+                token,
+                scratch.clone(),
+                store,
+                sim_nodes::NativeNodeServices::checked(None, Some(service.clone()), Some(compute))?,
+            )?;
+            let result = smol::block_on(implementation.execute(context, inputs));
+            assert_eq!(scratch.in_use_bytes(), 0);
+            let pending = service.pending.lock().map_err(|_| "effects")?.clone();
+            if result.is_err() {
+                assert!(pending.is_empty());
+            }
+            Ok((result, pending))
+        };
+        let prefix = "3d/subfolder/ComfyUI";
+        for invalid in [
+            "../file",
+            "3d/../../file",
+            "/abs",
+            "3d//file",
+            "3d/",
+            "3d\\file",
+            "C:/file",
+        ] {
+            assert!(invoke(invalid, None, None)?.0.is_err());
+        }
+        assert!(invoke(prefix, Some(1), None)?.0.is_err());
+        for ordinal in [1, 2] {
+            assert!(matches!(
+                invoke(prefix, None, Some(ordinal))?.0,
+                Err(NativeNodeFailure {
+                    kind: NativeNodeFailureKind::Interrupted,
+                    ..
+                })
+            ));
+        }
+        let (result, pending) = invoke(prefix, None, None)?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result?
+        else {
+            return Err("missing saved GLBs".into());
+        };
+        assert!(outputs.is_empty());
+        assert_eq!(effects.len(), 2);
+        assert_eq!(
+            ui.as_ref()
+                .and_then(|value| value.get("3d"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(pending.len(), 2);
+        for ((ticket, request), batch) in pending.iter().zip([0, 2]) {
+            assert_eq!(
+                ticket.request_digest_sha256(),
+                request.request_digest_sha256()
+            );
+            assert_eq!(request.batch_index(), batch);
+            assert_eq!(request.filename_prefix(), prefix);
+            let bytes = request.content().as_ref();
+            let (actual, binary) = split_glb(bytes)?;
+            let (source, expected_binary) = split_glb(&expected)?;
+            assert_eq!(actual, source);
+            assert_eq!(binary, expected_binary);
+            assert_eq!(
+                Sha256::digest(bytes),
+                Sha256::digest(&expected),
+                "case {index}"
+            );
+            if case.texture {
+                let offset = if case.uvs {
+                    4 * 3 * 4 + 2 * 3 * 4 + 4 * 2 * 4 + 4 * case.channels * 4
+                } else {
+                    4 * 3 * 4 + 2 * 3 * 4
+                };
+                let texture = |data: &[u8]| -> Result<_, Box<dyn Error>> {
+                    let png = sim_media::decode_png(
+                        data.get(offset..).ok_or("missing texture")?,
+                        PngLimits::default(),
+                    )?;
+                    Ok((png.width, png.height, png.pixels_bhwc))
+                };
+                assert_eq!(texture(binary)?, texture(expected_binary)?);
+            }
+        }
+    }
     Ok(())
 }

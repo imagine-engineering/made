@@ -1656,6 +1656,11 @@ impl NativeOutputMediaKind {
                 | (Self::Audio, "mp3", "audio/mpeg")
                 | (Self::ThreeD, "glb", "model/gltf-binary")
                 | (Self::ThreeD, "gltf", "model/gltf+json")
+                | (
+                    Self::ThreeD,
+                    "obj" | "fbx" | "stl" | "usdz" | "ply" | "splat" | "spz" | "ksplat",
+                    "application/octet-stream"
+                )
                 | (Self::Text, "txt", "text/plain")
                 | (Self::Json, "json", "application/json")
                 | (Self::Binary, _, "application/octet-stream")
@@ -1810,7 +1815,7 @@ fn default_output_media(extension: &str) -> (NativeOutputMediaKind, String) {
     (kind, media_type.to_owned())
 }
 
-fn is_safe_output_filename_prefix(filename_prefix: &str) -> bool {
+pub(crate) fn is_safe_output_filename_prefix(filename_prefix: &str) -> bool {
     if filename_prefix.is_empty()
         || filename_prefix.len() > MAX_IDENTIFIER_BYTES
         || filename_prefix
