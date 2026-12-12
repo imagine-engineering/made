@@ -28,7 +28,15 @@ The class and method are deliberately unambiguous. The fixture does not justify
 inferring an invocable method from arbitrary display names or parameterized
 cases.
 
-Build the default reactor before opening it for mixed-language Java editing.
+Copy the complete fixture to a fresh directory, including the dotfiles and
+all optional modules. Run the offline command above before opening it for
+mixed-language Java editing. The default import should show the parent
+and two Java projects named `application` and `library`.
+
+The optional module paths use properties declared inside their profiles.
+Literal paths let m2e scan inactive modules. The deliberate cycle then
+prevents Java import, and the two versions of `parity-shared` change the
+Eclipse project names that the application classpath relies on.
 The library's Eclipse compiler preference preserves Maven-compiled Kotlin
 classes during JDTLS builds. The application's explicit binary classpath entry
 lets JDTLS resolve those classes alongside the Maven project reference. It
@@ -65,7 +73,7 @@ python3 script/test-groovy-java-debug-provider.py \
 
 ## Tool-window parity extensions
 
-The inactive `parity` profile adds `parity-module`; `parity-cycle` deliberately
+The `parity` profile adds six modules. The separate `parity-cycle` profile
 adds a cyclic reactor. Profile discovery must distinguish available from active
 profiles and update current module identities after switching and reimport.
 

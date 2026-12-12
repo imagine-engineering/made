@@ -58,15 +58,25 @@ downloads from the publisher.
 
 ### Mounted Maven Java-to-Kotlin navigation
 
-The cached Maven build succeeds because it runs the default reactor. JDTLS
-`1.61.0` scans POMs on disk, including the inactive `parity-cycle` fixture
-projects. m2e logs a dependency cycle between `cycle-left` and `cycle-right`
-and aborts the import before `java.project.getAll` can return either default
-module. The standalone probe now copies only the default reactor.
+Use the complete Maven fixture for the default import. JDTLS `1.61.0`
+scans literal module paths even in inactive profiles. In the original
+fixture, m2e aborted project configuration on the intentional cycle.
+Removing just the cycle still let two versions of `parity-shared` trigger
+group-qualified Eclipse project names. The library became `evidence-library`,
+so the application's `/library/target/classes` entry missed the compiled
+Kotlin class.
 
-JDTLS then imports `application` and `library`, reports the compile-scoped
-project dependency and lists the library's Kotlin source root. Standalone
-Java definition still returns an empty result with `Greeting.class` present.
+The root POM now uses profile properties for the optional module paths.
+Maven resolves them when the corresponding profile is active. With all
+fixture directories present, the default import reports `application` and
+`library` as Java projects. The pinned probes check the Maven classpath,
+Kotlin output, valid and misspelled references, and the Java Debug source
+frame. The macOS ARM64 development editor reported no problems on `Main.java`.
+The offline parity build still generated its Java source in a nine-project
+reactor. The separate cycle profile still failed before compilation.
+
+The original standalone Java definition check returned an empty result
+with `Greeting.class` present.
 When that happens in Groovy, the editor uses the current Maven project data from
 both providers to ask Kotlin LSP for the exact type and accepts a unique source
 location in the referenced module.
@@ -77,8 +87,8 @@ passed with JDTLS `1.61.0`, Kotlin LSP `271.2085.0` and external networking
 denied. The normal editor action on the Java `Greeting` reference opened
 `library/src/main/kotlin/evidence/Greeting.kt`. To replay the opt-in test with
 `tasks_ui/jvm-workflow-test-support`, set `GROOVY_MAVEN_NAVIGATION_FIXTURE` to a
-fresh, offline-built copy of `crates/project/test_data/groovy_jvm_maven`
-omitting the `cycle-*` and `parity-*` directories. Supply the pinned Groovy
+fresh, offline-built copy of `crates/project/test_data/groovy_jvm_maven`.
+Supply the pinned Groovy
 JDTLS companion via `GROOVY_MAVEN_MODEL_JAR` so the test can verify which
 imported modules Maven owns. Set `GROOVY_JDTLS_LAUNCHER`,
 `GROOVY_LSP_JAVA_HOME`, `GROOVY_KOTLIN_LSP`, and `GROOVY_KOTLIN_JAVA_HOME`

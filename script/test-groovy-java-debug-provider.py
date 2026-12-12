@@ -86,11 +86,7 @@ def probe(launcher, java_home, debug_jar, expected_sha256):
         raise AssertionError(f"Java Debug jar SHA-256 differs: {digest}")
     with tempfile.TemporaryDirectory(prefix="groovy-java-debug-") as directory:
         root = Path(directory) / "fixture"
-        root.mkdir()
-        # JDTLS scans all POMs, including the intentionally cyclic parity fixture.
-        for name in ["application", "library"]:
-            shutil.copytree(FIXTURE / name, root / name)
-        shutil.copy2(FIXTURE / "pom.xml", root)
+        shutil.copytree(FIXTURE, root, ignore=shutil.ignore_patterns("target"))
         java_settings = {
             "import": {"maven": {"enabled": True, "offline": {"enabled": True}}}
         }

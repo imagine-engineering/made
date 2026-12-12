@@ -751,13 +751,22 @@ public class CancelledMavenQuery {
                 expect_failure(client, root)
                 expect_failure(client, root, parameters=True)
                 receipt["checks"].append("oversized cached descriptor rejected")
-                prefix = ('<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId>'
-                          '<version>3.5.2</version><goalPrefix>surefire</goalPrefix><mojos><mojo><goal>test</goal><parameters>')
-                suffix = ('</parameters><configuration><example default-value="/private/' + canary + '">${env.SECRET}</example>'
-                          '</configuration></mojo></mojos></plugin>')
-                def replace_parameters(contents):
+                def replace_parameters(contents, goal_count=1):
+                    goals = "".join(
+                        f'<mojo><goal>test{index}</goal><parameters>{contents}</parameters>'
+                        f'<configuration><example default-value="/private/{canary}">${{env.SECRET}}</example>'
+                        '</configuration></mojo>'
+                        for index in range(goal_count)
+                    )
+                    descriptor = (
+                        '<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId>'
+                        f'<version>3.5.2</version><goalPrefix>surefire</goalPrefix><mojos>{goals}</mojos></plugin>'
+                    )
+                    if len(descriptor.encode()) > 1024 * 1024:
+                        raise AssertionError("Parameter probe exceeded the descriptor size limit")
                     with zipfile.ZipFile(plugin, "w") as archive:
-                        archive.writestr("META-INF/maven/plugin.xml", prefix + contents + suffix)
+                        archive.writestr("META-INF/maven/plugin.xml", descriptor)
+
                 replace_parameters('<parameter><name>example</name><alias>friendly</alias><type>java.lang.String</type></parameter>')
                 defaults = discover(client, root, parameters=True)
                 default_application = next(project for project in defaults["projects"] if project["artifactId"] == "application")
@@ -768,8 +777,16 @@ public class CancelledMavenQuery {
                 if canary in json.dumps(defaults) or "env.SECRET" in json.dumps(defaults):
                     raise AssertionError("Configuration expressions or default values leaked")
                 receipt["checks"].extend(["absent descriptor booleans use documented defaults", "configuration/default expressions excluded"])
-                replace_parameters(''.join(f'<parameter><name>parameter{index}</name><description>' + 'x' * 4000
-                                          + '</description></parameter>' for index in range(240)))
+                # Each declaration charges four fields at least 80 characters each. Across the
+                # three default projects, 24 goals of 224 declarations exceed the 4 MiB budget.
+                declarations = "".join(
+                    f"<parameter><name>parameter{index}</name></parameter>" for index in range(224)
+                )
+                replace_parameters(declarations)
+                discover(client, root, parameters=True)
+                replace_parameters("<parameter><name>example</name></parameter>", goal_count=24)
+                discover(client, root, parameters=True)
+                replace_parameters(declarations, goal_count=24)
                 if discover(client, root, details=True)["version"] != 2:
                     raise AssertionError("Legacy metadata changed under added declaration volume")
                 expect_failure(client, root, forbidden=canary, parameters=True)
