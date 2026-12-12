@@ -12,7 +12,7 @@
   },
   "lockfile": {
     "path": "Cargo.lock",
-    "sha256": "8f4ddec21dd181b003730180d3b2a0cad0c48e1c9bedf12ff315ec0fbbedd1bd"
+    "sha256": "8135e546055854bf84b683a4be55e76f69534be11f561095e4e239650d6d14d9"
   },
   "packages": {
     "anyhow": {
