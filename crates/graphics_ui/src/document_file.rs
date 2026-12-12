@@ -27073,10 +27073,10 @@ pub(crate) mod tests {
     }
 
     async fn string_graph_archive(node: graphite_graph_craft::document::DocumentNode) -> Vec<u8> {
-        string_nodes_archive([(graphite_graph_craft::document::NodeId(7), node)]).await
+        inspector_nodes_archive([(graphite_graph_craft::document::NodeId(7), node)]).await
     }
 
-    async fn string_nodes_archive(
+    async fn inspector_nodes_archive(
         nodes: impl IntoIterator<
             Item = (
                 graphite_graph_craft::document::NodeId,
@@ -27381,7 +27381,7 @@ pub(crate) mod tests {
         );
     }
 
-    async fn open_string_draft<'a>(
+    async fn open_inspector_draft<'a>(
         cx: &'a mut TestAppContext,
         path: &std::path::Path,
         original: &[u8],
@@ -27436,7 +27436,7 @@ pub(crate) mod tests {
         })
         .await;
         let path = PathBuf::from("/project/text-capitalization.gdd.zip");
-        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
         item.read_with(window, |item, cx| {
             let NodeCopyPanel::Ready(form) = &item.node_copy else {
                 panic!("Inspector")
@@ -27502,7 +27502,7 @@ pub(crate) mod tests {
         })
         .await;
         let path = PathBuf::from("/project/format-number.gdd.zip");
-        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
         let baseline = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
 
         paint(window);
@@ -27597,7 +27597,7 @@ pub(crate) mod tests {
         })
         .await;
         let path = PathBuf::from("/project/f-text-repeat.gdd.zip");
-        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
         let baseline = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
 
         paint(window);
@@ -27688,9 +27688,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let original =
-            string_nodes_archive([(NodeId(1), map), (NodeId(2), split), (NodeId(3), read)]).await;
+            inspector_nodes_archive([(NodeId(1), map), (NodeId(2), split), (NodeId(3), read)])
+                .await;
         let path = PathBuf::from("/project/map-strings.gdd.zip");
-        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
         let (map, split, reader) = item.read_with(window, |item, _| {
             let NodeCopyPanel::Ready(form) = &item.node_copy else {
                 panic!("Inspector")
@@ -27769,6 +27770,65 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn at_gra_node_207_208_workspace_preserves_signed_integer_precision(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::math_nodes::as_integer;
+        let node = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(as_integer::IDENTIFIER),
+            inputs: vec![NodeInput::value(TaggedValue::Integer(0), false)],
+            ..Default::default()
+        };
+        let original = inspector_nodes_archive([(NodeId(71), node)]).await;
+        let path = PathBuf::from("/project/typed-integer.gdd.zip");
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
+        for text in ["18446744073709551615", "2.5", "9007199254740993"] {
+            let field = item.read_with(window, |item, _| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("Inspector")
+                };
+                form.value.clone()
+            });
+            field.update_in(window, |editor, window, cx| {
+                editor.set_text(text, window, cx)
+            });
+            paint(window);
+            click(window, "GRAPHITE-GDD-APPLY-NUMERIC-INPUT");
+            window.run_until_parked();
+            paint(window);
+            if text.parse::<i64>().is_err() {
+                item.read_with(window, |item, cx| {
+                    assert!(matches!(item.copy_feedback, Some((_, Color::Error))));
+                    assert!(!item.is_dirty(cx));
+                });
+            }
+        }
+        click(window, "GRAPHITE-GDD-PREVIEW-NUMERIC");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            assert!(matches!(
+                form.output_preview,
+                NodeOutputPreview::Ready(GddNumericValue::Integer(9_007_199_254_740_993))
+            ));
+            assert!(item.is_dirty(cx));
+        });
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("read original")
+                .as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
     async fn at_gra_node_176_182_workspace_joins_mapped_strings(cx: &mut TestAppContext) {
         use graphite_graph_craft::document::{
             DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
@@ -27798,9 +27858,10 @@ pub(crate) mod tests {
             ],
         );
         let original =
-            string_nodes_archive([(NodeId(1), split), (NodeId(2), map), (NodeId(3), join)]).await;
+            inspector_nodes_archive([(NodeId(1), split), (NodeId(2), map), (NodeId(3), join)])
+                .await;
         let path = PathBuf::from("/project/join-mapped.gdd.zip");
-        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
         let (join, map) = item.read_with(window, |item, _| {
             let NodeCopyPanel::Ready(form) = &item.node_copy else {
                 panic!("Inspector")
@@ -27913,7 +27974,7 @@ pub(crate) mod tests {
                 escape,
             ],
         );
-        let original = string_nodes_archive([(NodeId(7), split), (NodeId(8), join)]).await;
+        let original = inspector_nodes_archive([(NodeId(7), split), (NodeId(8), join)]).await;
         let (workspace, window) = native_workspace(cx).await;
         let filesystem = workspace.read_with(window, |workspace, cx| {
             workspace.project().read(cx).fs().clone()

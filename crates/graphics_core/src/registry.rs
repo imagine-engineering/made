@@ -1578,6 +1578,72 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_206_207_208_1_numeric_assertions_have_distinct_signed_and_decimal_profiles() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_math_nodes::{as_integer, as_number};
+
+        for (identifier, source, name, index, default, value, signatures) in [
+            (
+                as_number::IDENTIFIER,
+                "math_nodes::AsNumberNode",
+                "As Number",
+                as_number::ValueInput::INDEX,
+                item!(f64),
+                TaggedValue::Number(0.),
+                [item_signature::<f64>(), list_signature::<f64>()],
+            ),
+            (
+                as_integer::IDENTIFIER,
+                "math_nodes::AsIntegerNode",
+                "As Integer",
+                as_integer::ValueInput::INDEX,
+                item!(i64),
+                TaggedValue::Integer(0),
+                [item_signature::<i64>(), list_signature::<i64>()],
+            ),
+        ] {
+            assert_eq!(identifier.as_str(), source);
+            assert_eq!(index, 0);
+            let entry = registered_node(source).expect("numeric assertion");
+            assert_eq!(entry.metadata.display_name, name);
+            assert_eq!(entry.metadata.category, "Type Assertion");
+            assert_eq!(entry.metadata.properties, None);
+            assert!(entry.metadata.context_features.is_empty());
+            let [field] = entry.metadata.fields.as_slice() else {
+                panic!("one Value port")
+            };
+            assert_eq!(field.name, "Value");
+            assert_eq!(field.default_type, Some(default));
+            assert!(!field.exposed && !field.hidden);
+            assert!(matches!(field.value_source, RegistryValueSource::None));
+            assert!(matches!(
+                field.widget_override,
+                RegistryWidgetOverride::None
+            ));
+            assert_eq!(entry.signatures.len(), signatures.len());
+            assert_eq!(
+                entry.signatures.into_iter().collect::<HashSet<_>>(),
+                HashSet::from(signatures)
+            );
+            let template = resolve_proto_node_type(identifier).expect("pinned template");
+            assert_eq!(
+                template.node_template.inputs,
+                vec![NodeInput::value(value, true)]
+            );
+        }
+        for legacy in [
+            "math_nodes::AsF64Node",
+            "math_nodes::AsU32Node",
+            "math_nodes::AsU64Node",
+        ] {
+            assert!(matches!(
+                registered_node(legacy),
+                Err(RegistryError::MissingSourceNode)
+            ));
+        }
+    }
+
+    #[test]
     fn at_gra_node_099_1_absolute_value_registers_exactly_six_source_signatures() {
         let identifier = absolute_value::IDENTIFIER;
         assert_eq!(identifier.as_str(), "math_nodes::AbsoluteValueNode");

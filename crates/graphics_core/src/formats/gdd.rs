@@ -29776,10 +29776,23 @@ fn validate_numeric_preview_literal(
         .ok_or(GddArchiveError::UnsupportedGraphNumericPreview)
 }
 
+fn numeric_assertion_port(document: &DocumentNode) -> Option<GddNumericPort> {
+    let (value, exposed) = crate::evaluate::numeric_assertion_input(document)?;
+    Some(GddNumericPort {
+        index: 0,
+        value: preview_numeric_value(value).ok()?,
+        exposed,
+    })
+}
+
 fn numeric_preview_inputs(document: &DocumentNode) -> Option<&[NodeInput]> {
     let DocumentNodeImplementation::ProtoNode(identifier) = &document.implementation else {
         return None;
     };
+    if crate::evaluate::numeric_assertion(identifier) {
+        numeric_assertion_port(document)?;
+        return Some(document.inputs.as_slice());
+    }
     (numeric_proto_input_count(identifier) == Some(document.inputs.len())
         && document.context_features == Default::default())
     .then_some(document.inputs.as_slice())
@@ -30199,6 +30212,10 @@ fn graph_numeric_input(
             value: GddNumericValue::Integer(*count),
             exposed: false,
         }));
+    }
+    if crate::evaluate::numeric_assertion(identifier) && !interface.is_layer(&node.local_id, path) {
+        let document = interface.document_node(&node.local_id, path)?;
+        return numeric_assertion_port(document).map(GddNumericInput::Literal);
     }
     let (_, input_index, integer_supported) = [
         (
@@ -47114,6 +47131,121 @@ mod tests {
                     .expect("untouched source"),
                 original_archive
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_206_207_208_2_signed_and_decimal_assertions_preserve_exact_values() {
+        use graphite_math_nodes::{as_integer, as_number};
+
+        futures::executor::block_on(async {
+            let make_node = |identifier, value| DocumentNode {
+                implementation: DocumentNodeImplementation::ProtoNode(identifier),
+                inputs: vec![NodeInput::value(value, false)],
+                ..Default::default()
+            };
+            for node in [
+                make_node(as_integer::IDENTIFIER, TaggedValue::Number(9.75)),
+                make_node(as_number::IDENTIFIER, TaggedValue::Integer(i64::MAX)),
+                make_node(as_number::IDENTIFIER, TaggedValue::Number(f64::INFINITY)),
+                make_node(
+                    as_number::IDENTIFIER,
+                    TaggedValue::Numbers(vec![0.; MAX_PREVIEW_VALUES + 1]),
+                ),
+                DocumentNode {
+                    visible: false,
+                    ..make_node(as_number::IDENTIFIER, TaggedValue::Number(1.))
+                },
+            ] {
+                assert!(numeric_preview_inputs(&node).is_none());
+                assert!(numeric_assertion_port(&node).is_none());
+            }
+            for (identifier, input, change) in [
+                (
+                    as_integer::IDENTIFIER,
+                    TaggedValue::Integer(i64::MAX),
+                    GddNumericValue::Integer(i64::MIN),
+                ),
+                (
+                    as_number::IDENTIFIER,
+                    TaggedValue::Number(-0.),
+                    GddNumericValue::Number(1.25),
+                ),
+                (
+                    as_number::IDENTIFIER,
+                    TaggedValue::Numbers(vec![3., -0.]),
+                    GddNumericValue::NumberList(Arc::from([2.5, -1.])),
+                ),
+            ] {
+                let graph = NodeNetwork {
+                    nodes: [(NodeId(8), make_node(identifier, input.clone()))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                };
+                let mut owner = document();
+                let resources = HashMapResourceStorage::new();
+                owner
+                    .commit_from_runtime(
+                        &graph,
+                        &graphite_document_graph_storage::NoMetadata,
+                        &graphite_resource::ResourceRegistry::new(),
+                        &resources,
+                    )
+                    .expect("save numeric assertion");
+                let bytes: Arc<[u8]> = owner
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("ZIP")
+                    .into();
+                let archive = open_gdd_zip(&bytes, budget()).await.expect("open");
+                let nodes = archive.graph_nodes().await.expect("assertion");
+                let [node] = nodes.as_slice() else {
+                    panic!("single assertion")
+                };
+                let expected = preview_numeric_value(&input).expect("typed input");
+                assert!(
+                    archive
+                        .preview_graph_numeric_output(node)
+                        .await
+                        .expect("typed result")
+                        .same_value(&expected)
+                );
+                let changed = archive
+                    .set_graph_numeric_input_in_copy(node, change.clone(), budget())
+                    .await
+                    .expect("update");
+                let undone = changed
+                    .move_history_in_copy(GddHistoryDirection::Undo, budget())
+                    .await
+                    .expect("undo");
+                let restored = undone
+                    .move_history_in_copy(GddHistoryDirection::Redo, budget())
+                    .await
+                    .expect("redo");
+                for (copy, value) in [
+                    (&changed, &change),
+                    (&undone, &expected),
+                    (&restored, &change),
+                ] {
+                    let nodes = copy.graph_nodes().await.expect("reopen");
+                    let [node] = nodes.as_slice() else {
+                        panic!("one node")
+                    };
+                    assert!(
+                        copy.preview_graph_numeric_output(node)
+                            .await
+                            .expect("re-evaluate")
+                            .same_value(value)
+                    );
+                }
+                assert_eq!(archive.original_bytes(), bytes.as_ref());
+            }
         });
     }
 

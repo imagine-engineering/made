@@ -866,6 +866,46 @@ pub(crate) enum NumericGraphPreparationError {
 
 pub(crate) const NUMERIC_NETWORK_WRAPPER: NodeId = NodeId(0);
 
+pub(crate) fn numeric_assertion(identifier: &graphite_core_types::ProtoNodeIdentifier) -> bool {
+    identifier == &graphite_math_nodes::as_integer::IDENTIFIER
+        || identifier == &graphite_math_nodes::as_number::IDENTIFIER
+}
+
+pub(crate) fn numeric_assertion_input(node: &DocumentNode) -> Option<(&TaggedValue, bool)> {
+    use graphite_math_nodes::{as_integer, as_number};
+    let DocumentNodeImplementation::ProtoNode(identifier) = &node.implementation else {
+        return None;
+    };
+    let [
+        NodeInput::Value {
+            tagged_value,
+            exposed,
+        },
+    ] = node.inputs.as_slice()
+    else {
+        return None;
+    };
+    if !node.visible
+        || node.context_features != Default::default()
+        || node.call_argument != graphite_core_types::concrete!(Context<'static>)
+    {
+        return None;
+    }
+    // The compiler can insert conversions. A literal preview must keep the
+    // selected assertion's original rank and element type.
+    match &**tagged_value {
+        value @ TaggedValue::Integer(_) if identifier == &as_integer::IDENTIFIER => {
+            Some((value, *exposed))
+        }
+        value @ (TaggedValue::Number(_) | TaggedValue::Numbers(_))
+            if identifier == &as_number::IDENTIFIER =>
+        {
+            Some((value, *exposed))
+        }
+        _ => None,
+    }
+}
+
 impl NumericGraphEvaluator {
     pub(crate) async fn prepare(
         network: NodeNetwork,

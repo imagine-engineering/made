@@ -9,6 +9,61 @@ fn original_real(expression: &str) -> f64 {
 }
 
 #[test]
+fn at_gra_node_206_207_208_3_nc26_assertions_keep_order_and_attributes() {
+    use crate::Input;
+    use graphite_core_types::{
+        Context, Node,
+        list::{Item, List},
+    };
+    use graphite_math_nodes::{
+        AsIntegerNode, AsIntegerNodeMapped, AsNumberNode, AsNumberNodeMapped,
+    };
+    futures::executor::block_on(async {
+        let integer = Item::new_from_element(9_007_199_254_740_993_i64)
+            .with_attribute("origin", String::from("integer"));
+        let number =
+            Item::new_from_element(-0.0_f64).with_attribute("origin", String::from("number"));
+        let output = AsIntegerNode::new(Input(integer.clone()))
+            .eval(Context::default())
+            .await;
+        assert_eq!(output, integer);
+        let output = AsNumberNode::new(Input(number.clone()))
+            .eval(Context::default())
+            .await;
+        assert_eq!(output.element().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(output.attributes(), number.attributes());
+        for values in [vec![], vec![i64::MIN, i64::MAX, 0, i64::MIN]] {
+            let input: List<i64> = values
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| Item::new_from_element(value).with_attribute("index", index))
+                .collect();
+            let output = AsIntegerNodeMapped::new(Input(input.clone()))
+                .eval(Context::default())
+                .await;
+            assert_eq!(output, input);
+        }
+        for values in [vec![], vec![2.75, 0., -0., 2.75]] {
+            let input: List<f64> = values
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| Item::new_from_element(value).with_attribute("index", index))
+                .collect();
+            let output = AsNumberNodeMapped::new(Input(input.clone()))
+                .eval(Context::default())
+                .await;
+            assert_eq!(output, input);
+            assert!(
+                output
+                    .iter_element_values()
+                    .zip(input.iter_element_values())
+                    .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
+            );
+        }
+    });
+}
+
+#[test]
 fn number_input_arithmetic_and_functions_use_original_expression_evaluation() {
     for (expression, expected) in [
         ("5+1*1+5", 11.),
