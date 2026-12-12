@@ -412,12 +412,13 @@ installation compatible with the build and a Gradle user home with the
 dependencies already cached. Refresh the imported project after changing
 these settings.
 
-To inspect dependency relationships, select a Maven project or a resolvable
-Gradle configuration and choose **Collect offline graph** from its row menu. This local operation
-executes trusted configuration and resolves cached metadata; offline does not
-mean read-only. Missing cache entries and unresolved relationships remain
-explicit. The accompanying **Cancel** ends that collection. Default
-library summaries do not establish directness; separately collected graphs
+To inspect dependency relationships, select a local Maven project or a
+resolvable Gradle configuration. Open **Graph actions** (the ellipsis on
+the selected row) or use the row's context menu. Opening the menu leaves
+the graph unchanged. Choose **Collect offline graph** to run trusted build
+configuration and resolve cached metadata. Missing cache entries and
+unresolved relationships remain visible. Use **Cancel** to stop collection.
+Library summaries alone cannot establish directness. Collected graphs
 retain the provider's component or occurrence identities and available edges.
 The Gradle tree shows collected coordinates and transitive paths under the
 reported configuration. Maven nests modules from the reported reactor and

@@ -4560,9 +4560,7 @@ impl DependenciesPanel {
             })
             .collect::<Vec<_>>();
         let eligible = self.resolve_selected_canvas_graph(cx).is_some();
-        let can_collect_graph = self.selected_graph().is_some()
-            && self.graph_query_token.is_none()
-            && !self.project.read(cx).is_remote();
+        let can_collect_graph = self.can_collect_selected_graph(cx);
         let maven_settings_files: Vec<_> = [MavenSettingsFile::User, MavenSettingsFile::Global]
             .into_iter()
             .filter_map(|kind| {
@@ -6880,6 +6878,15 @@ impl DependenciesPanel {
             Err(_) => self.show_build_phase_error(cx),
         }
         self.rebuild(cx);
+    }
+
+    fn can_collect_selected_graph(&self, cx: &App) -> bool {
+        self.graph_query_token.is_none()
+            && !self.project.read(cx).is_remote()
+            && self
+                .host
+                .selected()
+                .is_some_and(|id| self.graph_selections.contains_key(id))
     }
 
     fn selected_graph(&self) -> Option<GraphSelection> {
@@ -10677,6 +10684,40 @@ impl DependenciesPanel {
             })
     }
 
+    fn graph_actions_button(
+        panel: gpui::WeakEntity<Self>,
+        id: LanguageToolNodeId,
+        label: String,
+    ) -> impl IntoElement {
+        h_flex()
+            .key_context("GroovyDependenciesPanelControls")
+            .flex_shrink_0()
+            .pr_1()
+            .child(
+                IconButton::new("groovy-selected-graph-actions", IconName::Ellipsis)
+                    .shape(ui::IconButtonShape::Square)
+                    .size(ButtonSize::Compact)
+                    .icon_size(IconSize::Small)
+                    .aria_label(label.clone())
+                    .tooltip(Tooltip::text(label))
+                    .tab_index(0_isize)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let Some(panel) = panel.upgrade() else { return };
+                        panel.update(cx, |panel, cx| {
+                            if panel.host.selected() == Some(&id)
+                                && panel.can_collect_selected_graph(cx)
+                                && let Some(position) =
+                                    crate::selected_dependency_row_menu_position(&panel.host)
+                            {
+                                panel.focus_handle.focus(window, cx);
+                                panel.show_graph_context_menu(id.clone(), position, window, cx);
+                            }
+                        });
+                    }),
+            )
+    }
+
     fn render_tree_controls(
         &self,
         show_search: bool,
@@ -10853,6 +10894,10 @@ impl Render for DependenciesPanel {
         let click_panel = cx.weak_entity();
         let toggle_panel = cx.weak_entity();
         let menu_panel = cx.weak_entity();
+        let graph_actions_row = selected
+            .clone()
+            .filter(|_| self.can_collect_selected_graph(cx));
+        let graph_panel = cx.weak_entity();
         let running_operations = self.running_operations.clone();
         let tree_focus = self.focus_handle.clone();
         v_flex()
@@ -11066,6 +11111,13 @@ impl Render for DependenciesPanel {
                 rows,
                 selected,
                 LanguageToolTreeOptions::with_row_end(None, move |row| {
+                    if graph_actions_row.as_ref() == Some(&row.id) {
+                        return Some(Self::graph_actions_button(
+                            graph_panel.clone(),
+                            row.id.clone(),
+                            format!("Graph actions for {}", row.label),
+                        ).into_any_element());
+                    }
                     let handle = Self::cancellable_operation(&running_operations, &row.id)?.clone();
                     let focus = tree_focus.clone();
                     let label = format!("Cancel {}", row.label);
@@ -16538,6 +16590,10 @@ mod tests {
 
     fn invoke_panel_menu_command(cx: &mut gpui::VisualTestContext, label: &str) {
         open_panel_menu(cx);
+        confirm_open_menu_item(cx, label);
+    }
+
+    fn confirm_open_menu_item(cx: &mut gpui::VisualTestContext, label: &str) {
         select_open_menu_item(cx, label);
         cx.update(|window, cx| {
             window.dispatch_action(
@@ -18393,6 +18449,7 @@ mod tests {
                         .clone();
                     panel.host.select(invalid);
                     assert!(panel.selected_graph().is_none());
+                    assert!(!panel.can_collect_selected_graph(cx));
                     panel.collect_selected_graph(cx);
                 });
                 assert_eq!(
@@ -18509,8 +18566,27 @@ mod tests {
                 }
                 select(cx);
             }
-            invoke_selected_row_command(&panel, cx, "Collect offline graph");
-            cx.run_until_parked();
+            let label = panel.update(cx, |panel, cx| {
+                panel.host.reveal_selection(ScrollStrategy::Center);
+                cx.notify();
+                let index = panel.host.selected_index().expect("selected graph row");
+                let row = panel
+                    .host
+                    .visible_rows()
+                    .get(index)
+                    .expect("visible graph row");
+                format!("Graph actions for {}", row.label)
+            });
+            focus_tree_control(cx, &label);
+            press_tree_key(cx, "enter");
+            settle_tool_menu(cx);
+            assert!(panel.read_with(cx, |panel, _| panel.graph_context_menu.is_some()));
+            assert_eq!(
+                commands.load(Ordering::SeqCst),
+                0,
+                "opening the menu is read-only"
+            );
+            confirm_open_menu_item(cx, "Collect offline graph");
             assert_eq!(commands.load(Ordering::SeqCst), 1);
             assert!(panel.read_with(cx, |panel, cx| panel.graph_query_is_pending(cx)));
             let mut cancel_focused = false;
