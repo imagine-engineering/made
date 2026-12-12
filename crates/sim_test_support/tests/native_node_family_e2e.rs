@@ -11094,3 +11094,213 @@ fn task585_splat_count_preserves_active_rows_handles_and_hidden_identity()
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct SplatCodecs {
+    source: [Vec<f32>; 5],
+    cases: Vec<SplatCodecCase>,
+}
+
+#[derive(Deserialize)]
+struct SplatCodecCase {
+    format: String,
+    length: usize,
+    chunks: Vec<(usize, String)>,
+    decoded: [Vec<f32>; 5],
+}
+
+impl SplatCodecCase {
+    fn bytes(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut bytes = vec![0; self.length];
+        for (offset, encoded) in &self.chunks {
+            for (index, pair) in encoded.as_bytes().chunks_exact(2).enumerate() {
+                *bytes.get_mut(*offset + index).ok_or("fixture offset")? =
+                    u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn compare(
+        &self,
+        payload: &sim_media::NativeSplatPayload,
+        backend: &CpuBackend,
+        execution: &ExecutionContext<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        let tensors = [
+            payload.positions(),
+            payload.scales(),
+            payload.rotations(),
+            payload.opacity(),
+            payload.spherical_harmonics(),
+        ];
+        for (tensor, expected) in tensors.into_iter().zip(&self.decoded) {
+            let values = tensor_to_f32_with_context_exact_native(backend, tensor, execution)?;
+            assert_eq!(values.len(), expected.len());
+            for (actual, expected) in values.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "{} {actual} differs from {expected}",
+                    self.format
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn task585_splat_files_match_four_pinned_readers_and_three_writers() -> Result<(), Box<dyn Error>> {
+    use sim_media::{
+        NativeFile3DFormat as Format, NativeFile3DPayload, NativeFile3DRole as Role,
+        NativeSplatPayload,
+    };
+    let fixture: SplatCodecs = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-splat-comfy-node-0172/splat-codecs.json"
+    ))?;
+    assert_eq!(fixture.cases.len(), 4);
+    let registry = generated_native_node_registry_projection(None)?;
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(memory_limit)?,
+        &token,
+    );
+    let tensor = |shape: &[u64], values: &[f32]| {
+        tensor_from_f32_with_context_exact_native(
+            &backend,
+            shape,
+            values,
+            DType::F32,
+            backend.device(),
+            &execution,
+        )
+    };
+    let [positions, scales, rotations, opacity, harmonics] = fixture.source;
+    let source = Arc::new(NativeSplatPayload::checked(
+        tensor(&[1, 2, 3], &positions)?,
+        tensor(&[1, 2, 3], &scales)?,
+        tensor(&[1, 2, 4], &rotations)?,
+        tensor(&[1, 2, 1], &opacity)?,
+        tensor(&[1, 2, 4, 3], &harmonics)?,
+        None,
+    )?);
+    for name in ["File3DToSplat", "SplatToFile3D"] {
+        let descriptor = registry
+            .descriptor(name)
+            .ok_or("missing splat converter descriptor")?;
+        descriptor.validate_exact_schema_v2()?;
+        assert!(descriptor.inputs.iter().all(|port| port.required
+            && !port.lazy
+            && port.allows_literal == (port.name == "format")));
+    }
+    for (ordinal, case) in fixture.cases.into_iter().enumerate() {
+        let attempt = AttemptId(Uuid::from_u128(0x58520 + ordinal as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(5, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let run = |name: &str,
+                   inputs: BTreeMap<String, NativeValue>|
+         -> Result<sim_nodes::NativeResolvedPayload, Box<dyn Error>> {
+            let implementation = registry.node(name).ok_or("missing codec")?;
+            let context =
+                |token| image_test_context(name, token, attempt, &backend, &authority, &generation);
+            let cancelled = CancellationToken::default();
+            assert!(cancelled.cancel());
+            assert!(matches!(
+                smol::block_on(implementation.execute(context(cancelled)?, inputs.clone())),
+                Err(NativeNodeFailure {
+                    kind: NativeNodeFailureKind::Interrupted,
+                    ..
+                })
+            ));
+            let invocation = context(token.clone())?;
+            let scratch = invocation.scratch.clone();
+            let result = smol::block_on(implementation.execute(invocation, inputs))?;
+            assert_eq!(scratch.in_use_bytes(), 0);
+            assert!(scratch.peak_bytes() > 0);
+            let NativeNodeOutcome::Values {
+                outputs,
+                ui,
+                effects,
+            } = result
+            else {
+                return Err("no converter output".into());
+            };
+            assert!(ui.is_none() && effects.is_empty());
+            let [NativeValue::Handle { value }] = outputs.as_slice() else {
+                return Err("expected one handle".into());
+            };
+            Ok(store.resolve(value, value.handle_type(), &token)?)
+        };
+        let (role, format) = match case.format.as_str() {
+            "ply" => (Role::Ply, Format::Ply),
+            "ksplat" => (Role::Ksplat, Format::Ksplat),
+            "splat" => (Role::Splat, Format::Splat),
+            "spz" => (Role::Spz, Format::Spz),
+            _ => return Err("unsupported fixture format".into()),
+        };
+        let bytes = case.bytes()?;
+        let input = NativeFile3DPayload::checked(role, format, bytes.clone())?;
+        let limited = backend.execution_context(
+            StreamId::DEFAULT,
+            authority.authorize_workspace(32)?,
+            &token,
+        );
+        assert!(sim_media::splat_from_file(&input, &backend, &limited).is_err());
+        assert_eq!(limited.scratch.in_use_bytes(), 0);
+        let (other, _) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+        assert!(sim_media::splat_from_file(&input, &other, &execution).is_err());
+        let value = store.publish(NativeStoredPayload::File3D(Arc::new(input)), &token)?;
+        let decoded = run(
+            "File3DToSplat",
+            BTreeMap::from([("model_3d".into(), NativeValue::Handle { value })]),
+        )?;
+        let NativeStoredPayload::Splat(splat) = decoded.as_ref() else {
+            return Err("expected splat".into());
+        };
+        case.compare(splat, &backend, &execution)?;
+        let value = store.publish(NativeStoredPayload::Splat(source.clone()), &token)?;
+        let encode = || {
+            run(
+                "SplatToFile3D",
+                BTreeMap::from([
+                    (
+                        "splat".into(),
+                        NativeValue::Handle {
+                            value: value.clone(),
+                        },
+                    ),
+                    (
+                        "format".into(),
+                        NativeValue::Primitive {
+                            value: NativePrimitive::String(case.format.clone()),
+                        },
+                    ),
+                ]),
+            )
+        };
+        if format == Format::Splat {
+            assert!(encode().is_err());
+            continue;
+        }
+        let encoded = encode()?;
+        let NativeStoredPayload::File3D(file) = encoded.as_ref() else {
+            return Err("expected 3D file".into());
+        };
+        assert_eq!(file.format(), format);
+        assert_eq!(file.role(), Role::SplatAny);
+        if format == Format::Ksplat {
+            assert_eq!(file.bytes(), bytes);
+        }
+        let again = sim_media::splat_from_file(file, &backend, &execution)?;
+        case.compare(&again, &backend, &execution)?;
+        assert_eq!(
+            file.bytes(),
+            sim_media::splat_to_file(&source, format, &backend, &execution)?.bytes()
+        );
+    }
+    Ok(())
+}

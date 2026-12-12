@@ -184,6 +184,23 @@ pub fn decode_gaussian_splat(
 ) -> Result<(NativeFile3DFormat, GaussianSplatData), GaussianSplatCodecError> {
     check_cancelled(cancellation)?;
     let format = detect_gaussian_splat_format(bytes, limits)?;
+    Ok((
+        format,
+        decode_gaussian_splat_as(bytes, format, limits, cancellation)?,
+    ))
+}
+
+pub(crate) fn decode_gaussian_splat_as(
+    bytes: &[u8],
+    format: NativeFile3DFormat,
+    limits: GaussianSplatCodecLimits,
+    cancellation: &CancellationToken,
+) -> Result<GaussianSplatData, GaussianSplatCodecError> {
+    check_cancelled(cancellation)?;
+    let limits = limits.validate()?;
+    if bytes.is_empty() || bytes.len() > limits.maximum_input_bytes {
+        return Err(GaussianSplatCodecError::InputTooLarge);
+    }
     let data = match format {
         NativeFile3DFormat::Ply => decode_ply(bytes, limits, cancellation),
         NativeFile3DFormat::Splat => decode_splat(bytes, limits, cancellation),
@@ -192,7 +209,7 @@ pub fn decode_gaussian_splat(
         _ => Err(GaussianSplatCodecError::InvalidFormat),
     }?;
     check_cancelled(cancellation)?;
-    Ok((format, data))
+    Ok(data)
 }
 
 pub fn encode_gaussian_ply(
@@ -350,45 +367,54 @@ pub fn encode_gaussian_spz(
     for (index, splat) in data.splats.iter().enumerate() {
         check_periodic(index, cancellation)?;
         for value in splat.position {
-            let quantized = (value * 4096.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
+            let quantized = (value * 4096.0)
+                .round_ties_even()
+                .clamp(-8_388_608.0, 8_388_607.0) as i32;
             let bytes = quantized.to_le_bytes();
             raw.extend_from_slice(&bytes[..3]);
         }
     }
-    for splat in data.splats.iter() {
+    for (index, splat) in data.splats.iter().enumerate() {
+        check_periodic(index, cancellation)?;
         raw.push(float_to_byte(splat.opacity));
     }
     let color_scale = SH_DC / 0.15;
-    for splat in data.splats.iter() {
+    for (index, splat) in data.splats.iter().enumerate() {
+        check_periodic(index, cancellation)?;
         for coefficient in splat.spherical_harmonics[0] {
             let rgb = coefficient * SH_DC + 0.5;
             raw.push(float_to_byte((rgb - 0.5) / color_scale + 0.5));
         }
     }
-    for splat in data.splats.iter() {
+    for (index, splat) in data.splats.iter().enumerate() {
+        check_periodic(index, cancellation)?;
         for scale in splat.scale {
             raw.push(
-                (scale.max(1.0e-9).ln().mul_add(16.0, 160.0))
-                    .round()
+                ((scale.max(1.0e-9).ln() + 10.0) * 16.0)
+                    .round_ties_even()
                     .clamp(0.0, 255.0) as u8,
             );
         }
     }
-    for splat in data.splats.iter() {
+    for (index, splat) in data.splats.iter().enumerate() {
+        check_periodic(index, cancellation)?;
         let mut rotation = splat.rotation_wxyz;
         if rotation[0] < 0.0 {
             rotation = rotation.map(|value| -value);
         }
         for value in &rotation[1..] {
-            raw.push(((*value + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8);
+            raw.push(((*value + 1.0) * 127.5).round_ties_even().clamp(0.0, 255.0) as u8);
         }
     }
     let mut encoder = GzBuilder::new()
         .mtime(0)
         .write(Vec::new(), Compression::default());
-    encoder
-        .write_all(&raw)
-        .map_err(|error| GaussianSplatCodecError::Compression(error.to_string()))?;
+    for chunk in raw.chunks(64 * 1024) {
+        check_cancelled(cancellation)?;
+        encoder
+            .write_all(chunk)
+            .map_err(|error| GaussianSplatCodecError::Compression(error.to_string()))?;
+    }
     let output = encoder
         .finish()
         .map_err(|error| GaussianSplatCodecError::Compression(error.to_string()))?;
@@ -454,6 +480,7 @@ fn decode_ksplat(
         usize::try_from(read_u32(bytes, 8)?).map_err(|_| GaussianSplatCodecError::InvalidCount)?;
     let declared_count =
         usize::try_from(read_u32(bytes, 16)?).map_err(|_| GaussianSplatCodecError::InvalidCount)?;
+    check_count(declared_count, limits)?;
     let level = read_u16(bytes, 20)?;
     if maximum_sections == 0
         || section_count == 0
@@ -510,7 +537,7 @@ fn decode_ksplat(
             3 => 45,
             _ => return Err(GaussianSplatCodecError::InvalidFormat),
         };
-        if count > maximum_count || splats.len().saturating_add(count) > limits.maximum_splats {
+        if count > maximum_count || splats.len().saturating_add(count) > declared_count {
             return Err(GaussianSplatCodecError::InvalidCount);
         }
         let (center_bytes, scale_bytes, rotation_bytes, sh_component_bytes): (
@@ -666,17 +693,21 @@ fn decode_spz(
 ) -> Result<GaussianSplatData, GaussianSplatCodecError> {
     let mut decoder = GzDecoder::new(bytes);
     let mut raw = Vec::new();
-    decoder
-        .by_ref()
-        .take(
-            u64::try_from(limits.maximum_decoded_bytes)
-                .map_err(|_| GaussianSplatCodecError::DecodedTooLarge)?
-                .saturating_add(1),
-        )
-        .read_to_end(&mut raw)
-        .map_err(|error| GaussianSplatCodecError::Compression(error.to_string()))?;
-    if raw.len() > limits.maximum_decoded_bytes {
-        return Err(GaussianSplatCodecError::DecodedTooLarge);
+    let mut chunk = [0u8; 16384];
+    loop {
+        check_cancelled(cancellation)?;
+        let read = decoder
+            .read(&mut chunk)
+            .map_err(|error| GaussianSplatCodecError::Compression(error.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        if raw.len().saturating_add(read) > limits.maximum_decoded_bytes {
+            return Err(GaussianSplatCodecError::DecodedTooLarge);
+        }
+        raw.try_reserve(read)
+            .map_err(|_| GaussianSplatCodecError::AllocationFailed)?;
+        raw.extend_from_slice(&chunk[..read]);
     }
     if read_u32(&raw, 0)? != SPZ_MAGIC {
         return Err(GaussianSplatCodecError::InvalidFormat);
@@ -1171,7 +1202,7 @@ fn put_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), GaussianSp
 }
 
 fn float_to_byte(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
 }
 
 fn half_to_f32(value: u16) -> f32 {
