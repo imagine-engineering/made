@@ -6157,7 +6157,7 @@ fn is_source_widget(schema: &sim_nodes::NativeInputSchemaMetadata) -> bool {
             || !schema.choices.is_empty()
             || !schema.source_type_names.is_empty()
                 && schema.source_type_names.iter().all(|name| {
-                    matches!(name.as_str(), "BOUNDING_BOXES" | "CURVE")
+                    matches!(name.as_str(), "BOUNDING_BOXES" | "CURVE" | "LOAD_3D")
                         || sim_nodes::native_source_type_projection(name).is_ok_and(|projection| {
                             matches!(
                                 projection.value_class(),

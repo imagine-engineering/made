@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "CreateCameraInfo",
+    "Load3DAdvanced",
     "SaveGLB",
     "VoxelToMesh",
     "VoxelToMeshBasic",
@@ -35,6 +36,26 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
                 "make camera info",
                 "orbit camera",
                 "look at camera",
+            ],
+        )?,
+        NativeNodeBinding::mapped_pure(
+            Load3DAdvanced,
+            "Load 3D (Advanced)",
+            "3d",
+            &[
+                "model_3d",
+                "model_3d_info",
+                "camera_info",
+                "width",
+                "height",
+            ],
+            &[
+                "load mesh",
+                "load gltf",
+                "load glb",
+                "load obj",
+                "load fbx",
+                "load stl",
             ],
         )?,
         save_glb_binding()?,
@@ -478,6 +499,226 @@ impl NativeNode for VoxelToMesh {
                 outputs: vec![NativeValue::Handle { value }],
                 effects: Vec::new(),
                 ui: None,
+            })
+        })
+    }
+}
+
+struct Load3DAdvanced;
+
+fn model_selector(
+    value: &NativeValue,
+    advanced: bool,
+) -> Result<(&str, Option<sim_media::NativeFile3DFormat>), NativeNodeFailure> {
+    let NativeValue::PreservedUnknown {
+        type_name,
+        value: Value::String(name),
+    } = value
+    else {
+        return Err(invalid_inputs("Expected a 3D model filename"));
+    };
+    if type_name != "COMBO" {
+        return Err(invalid_inputs("Expected a model selector"));
+    }
+    let format = sim_media::scene_model_format(name, advanced)
+        .map_err(|error| invalid_inputs(error.to_string()))?;
+    Ok((name, format))
+}
+
+pub fn selected_model_asset(
+    value: &NativeValue,
+    advanced: bool,
+) -> Result<Option<crate::NativeAssetNameResolutionRequest>, NativeNodeFailure> {
+    let (name, format) = model_selector(value, advanced)?;
+    format
+        .map(|_| {
+            crate::NativeAssetNameResolutionRequest::checked(
+                "input",
+                vec![name.to_owned()],
+                "FILE_3D",
+            )
+            .map_err(|error| invalid_inputs(error.to_string()))
+        })
+        .transpose()
+}
+
+fn viewport(
+    context: &NativeNodeContext,
+    value: Option<&NativeValue>,
+) -> Result<Value, NativeNodeFailure> {
+    let scene = match value {
+        Some(NativeValue::PreservedUnknown { type_name, value }) if type_name == "LOAD_3D" => {
+            Arc::new(
+                sim_media::NativeScenePayload::checked(sim_media::NativeSceneKind::Viewport, value)
+                    .map_err(|error| invalid_inputs(error.to_string()))?,
+            )
+        }
+        Some(NativeValue::Handle { value }) if value.handle_type().type_id == "LOAD_3D" => {
+            let resolved = context
+                .handle_store()
+                .resolve(value, value.handle_type(), &context.cancellation)
+                .map_err(|error| invalid_inputs(error.to_string()))?;
+            let NativeStoredPayload::Scene(scene) = resolved.as_ref() else {
+                return Err(invalid_inputs("Expected 3D viewport state"));
+            };
+            scene.clone()
+        }
+        _ => return Err(invalid_inputs("Missing 3D viewport state")),
+    };
+    scene
+        .value()
+        .map_err(|error| invalid_inputs(error.to_string()))
+}
+
+fn scene_models(viewport: &Value) -> Result<NativeStoredPayload, NativeNodeFailure> {
+    let models = sim_media::NativeScenePayload::checked(
+        sim_media::NativeSceneKind::ModelInfo,
+        viewport.get("model_3d_info").unwrap_or(&json!([])),
+    )
+    .map_err(|error| invalid_inputs(error.to_string()))?;
+    Ok(NativeStoredPayload::Scene(Arc::new(models)))
+}
+
+fn scene_camera(viewport: &Value) -> Result<Option<NativeStoredPayload>, NativeNodeFailure> {
+    viewport
+        .get("camera_info")
+        .filter(|info| !info.is_null())
+        .map(|info| {
+            NativeCameraPayload::from_viewer_info(info)
+                .map(|camera| NativeStoredPayload::Camera(Arc::new(camera)))
+                .map_err(|error| invalid_inputs(error.to_string()))
+        })
+        .transpose()
+}
+
+fn scene_dimensions(
+    inputs: &BTreeMap<String, NativeValue>,
+) -> Result<[NativeValue; 2], NativeNodeFailure> {
+    let dimension = |name: &str| {
+        crate::generated_image_transform_02::bounded_unsigned(inputs.get(name), name, 1, 4096).map(
+            |value| NativeValue::Primitive {
+                value: NativePrimitive::UnsignedInteger(value),
+            },
+        )
+    };
+    Ok([dimension("width")?, dimension("height")?])
+}
+
+fn scene_failure(context: &NativeNodeContext, message: impl ToString) -> NativeNodeFailure {
+    check_cancellation(context, "3D scene")
+        .err()
+        .unwrap_or_else(|| invalid_inputs(message.to_string()))
+}
+
+fn selected_model(
+    context: &NativeNodeContext,
+    inputs: &BTreeMap<String, NativeValue>,
+    advanced: bool,
+) -> Result<Option<(sim_media::NativeFile3DFormat, crate::NativeResolvedAsset)>, NativeNodeFailure>
+{
+    let value = inputs
+        .get("model_file")
+        .ok_or_else(|| invalid_inputs("Missing model_file"))?;
+    let (name, format) = model_selector(value, advanced)?;
+    format
+        .map(|format| {
+            context
+                .read_asset("input", name, "FILE_3D", 256 * 1024 * 1024)
+                .map(|asset| (format, asset))
+                .map_err(|error| scene_failure(context, error))
+        })
+        .transpose()
+}
+
+fn model_payload(
+    model: Option<(sim_media::NativeFile3DFormat, crate::NativeResolvedAsset)>,
+) -> Result<Option<NativeStoredPayload>, NativeNodeFailure> {
+    model
+        .map(|(format, asset)| {
+            let payload = sim_media::NativeFile3DPayload::checked(
+                sim_media::NativeFile3DRole::Any,
+                format,
+                asset.bytes().to_vec(),
+            )
+            .map_err(|error| invalid_inputs(error.to_string()))?;
+            Ok(NativeStoredPayload::File3D(Arc::new(payload)))
+        })
+        .transpose()
+}
+
+fn publish_scene(
+    context: &NativeNodeContext,
+    payloads: Vec<Option<NativeStoredPayload>>,
+) -> Result<Vec<NativeValue>, NativeNodeFailure> {
+    let present = payloads.iter().map(Option::is_some).collect::<Vec<_>>();
+    let mut handles = context
+        .publish_many(payloads.into_iter().flatten(), |error| {
+            scene_failure(context, error)
+        })?
+        .into_iter();
+    present
+        .into_iter()
+        .map(|present| {
+            if present {
+                handles
+                    .next()
+                    .ok_or_else(|| invalid_inputs("Missing scene output"))
+            } else {
+                Ok(NativeValue::Primitive {
+                    value: NativePrimitive::Null,
+                })
+            }
+        })
+        .collect()
+}
+
+impl NativeNode for Load3DAdvanced {
+    fn class_type(&self) -> &str {
+        "Load3DAdvanced"
+    }
+    fn implementation_version(&self) -> &str {
+        "source-b4d29c32-v1"
+    }
+    fn cache_dependencies(
+        &self,
+        context: &NativeNodeContext,
+        inputs: &BTreeMap<String, NativeValue>,
+    ) -> Result<crate::NativeCacheDependencies, NativeNodeFailure> {
+        check_cancellation(context, self.class_type())?;
+        let mut dependencies = crate::NativeCacheDependencies::default();
+        if let Some((_, asset)) = selected_model(context, inputs, true)? {
+            dependencies
+                .artifact_digests
+                .insert("model_file".into(), asset.sha256().to_owned());
+        }
+        Ok(dependencies)
+    }
+    fn execute<'a>(
+        &'a self,
+        context: NativeNodeContext,
+        inputs: BTreeMap<String, NativeValue>,
+    ) -> BoxFuture<'a, Result<NativeNodeOutcome, NativeNodeFailure>> {
+        Box::pin(async move {
+            check_cancellation(&context, self.class_type())?;
+            if inputs.len() != 4 {
+                return Err(invalid_inputs("Unexpected Load3DAdvanced inputs"));
+            }
+            let dimensions = scene_dimensions(&inputs)?;
+            let viewport = viewport(&context, inputs.get("viewport_state"))?;
+            let file = model_payload(selected_model(&context, &inputs, true)?)?;
+            let mut outputs = publish_scene(
+                &context,
+                vec![
+                    file,
+                    Some(scene_models(&viewport)?),
+                    scene_camera(&viewport)?,
+                ],
+            )?;
+            outputs.extend(dimensions);
+            Ok(NativeNodeOutcome::Values {
+                outputs,
+                ui: None,
+                effects: Vec::new(),
             })
         })
     }

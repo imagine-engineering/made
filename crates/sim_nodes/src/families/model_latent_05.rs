@@ -1,14 +1,15 @@
 use crate::{
-    NATIVE_NODE_CONTRACT_SCHEMA_VERSION, NativeAssetNameResolutionRequest, NativeAssetReadRequest,
-    NativeAssetServiceError, NativeCacheDependencies, NativeCachePolicy, NativeEffectClass,
-    NativeHandleKind, NativeHandleType, NativeInputDescriptor, NativeInputRequirement, NativeNode,
-    NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext, NativeNodeContractError,
-    NativeNodeDescriptor, NativeNodeFailure, NativeNodeFailureKind, NativeNodeOutcome,
-    NativeNodePresentation, NativeOpaqueHandle, NativeOutputDescriptor, NativePortCardinality,
-    NativePrimitive, NativeResolvedAsset, NativeStoredPayload, NativeValue, NativeValueType,
-    NodeRegistry, built_in_source_schema, native_value_matches_input_schema,
+    NATIVE_NODE_CONTRACT_SCHEMA_VERSION, NativeAssetServiceError, NativeCacheDependencies,
+    NativeCachePolicy, NativeEffectClass, NativeHandleKind, NativeHandleType,
+    NativeInputDescriptor, NativeInputRequirement, NativeNode, NativeNodeBinding,
+    NativeNodeBindingsFactory, NativeNodeContext, NativeNodeContractError, NativeNodeDescriptor,
+    NativeNodeFailure, NativeNodeFailureKind, NativeNodeOutcome, NativeNodePresentation,
+    NativeOpaqueHandle, NativeOutputDescriptor, NativePortCardinality, NativePrimitive,
+    NativeResolvedAsset, NativeStoredPayload, NativeValue, NativeValueType, NodeRegistry,
+    built_in_source_schema, native_value_matches_input_schema,
     native_value_matches_source_input_schema, native_value_types_for_input_schema,
 };
+use futures::future::BoxFuture;
 use sim_model::{
     formats::parse_safetensors_bytes, parser_limits::ParserLimits, vae::VaeKernelProfile,
     vae_architecture::VaeLoaderConfiguration, vae_audio::audio_vae_source_plan,
@@ -40,7 +41,6 @@ use sim_tensor::{
     },
 };
 use sim_types::CancellationToken;
-use futures::future::BoxFuture;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -495,36 +495,9 @@ fn resolve_latent_asset(
 ) -> Result<NativeResolvedAsset, NativeNodeFailure> {
     check(context)?;
     let name = latent_asset_name(inputs)?;
-    let resolver = context
-        .asset_resolver()
+    let resolved = context
+        .read_asset("input", name, "LATENT", MAXIMUM_LATENT_ASSET_BYTES)
         .map_err(|error| asset_failure(context, error))?;
-    let request =
-        NativeAssetNameResolutionRequest::checked("input", vec![name.to_owned()], "LATENT")
-            .map_err(|error| asset_failure(context, error))?;
-    let resolution = resolver
-        .resolve_names(&request, &context.cancellation)
-        .map_err(|error| asset_failure(context, error))?;
-    let asset = resolution
-        .assets()
-        .first()
-        .filter(|asset| asset.name() == name)
-        .ok_or_else(|| invalid("Latent asset resolution changed its source name"))?;
-    if resolution.folder_category() != request.folder_category()
-        || resolution.assets().len() != 1
-        || asset.reference().service_id() != resolver.identity().service_id()
-        || asset.reference().source_type_id() != request.source_type_id()
-    {
-        return Err(invalid("Latent asset resolution changed its source domain"));
-    }
-    let read =
-        NativeAssetReadRequest::checked(asset.reference().clone(), MAXIMUM_LATENT_ASSET_BYTES)
-            .map_err(|error| asset_failure(context, error))?;
-    let resolved = resolver
-        .read_verified(&read, &context.cancellation)
-        .map_err(|error| asset_failure(context, error))?;
-    if resolved.reference() != read.reference() || resolved.byte_length() > read.maximum_bytes() {
-        return Err(invalid("Latent asset read changed its verified identity"));
-    }
     check(context)?;
     Ok(resolved)
 }

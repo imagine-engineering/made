@@ -13460,3 +13460,201 @@ fn task584_voxel_mesh_maps_exported_batches_through_cache_changes_and_restart()
     assert_eq!(run(&executor()?, &saved)?.0, first);
     Ok(())
 }
+
+#[test]
+fn task584_load_3d_seals_models_and_preserves_viewer_state() -> Result<(), Box<dyn Error>> {
+    let cases: Vec<Value> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/load-3d.json"
+    ))?;
+    let registry = generated_native_node_registry_projection(None)?;
+    let compile = |inputs: &Value,
+                   model: bool,
+                   camera: bool|
+     -> Result<CompiledPlan, Box<dyn Error>> {
+        let mut prompt = json!({
+            "1":{"class_type":"Load3DAdvanced","inputs":inputs},
+            "2":{"class_type":"PreviewAny","inputs":{"source":["1",1]}},
+            "4":{"class_type":"PreviewAny","inputs":{"source":["1",3]}},
+            "5":{"class_type":"PreviewAny","inputs":{"source":["1",4]}}
+        });
+        if camera {
+            prompt["3"] = json!({"class_type":"PreviewAny","inputs":{"source":["1",2]}});
+        }
+        if model {
+            prompt["6"] = json!({"class_type":"SaveGLB","inputs":{"mesh":["1",0],"filename_prefix":"models/copy"}});
+        }
+        Ok(sim_runtime::PromptCompiler::new(&registry)
+            .compile(serde_json::from_value(json!({"prompt":prompt}))?)?)
+    };
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let backend = Arc::new(backend);
+    let original = b"v 0 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+    let modified = b"v 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+    let camera = cases
+        .first()
+        .and_then(|case| case.pointer("/inputs/viewport_state/camera_info"))
+        .ok_or("missing camera")?;
+    let scene = cases
+        .first()
+        .and_then(|case| case.pointer("/inputs/viewport_state"))
+        .ok_or("missing viewport")?;
+    let generation = NativeHandleStoreGeneration::new()?;
+    let context = image_test_context(
+        "Load3DAdvanced",
+        CancellationToken::default(),
+        AttemptId(Uuid::new_v4()),
+        &backend,
+        &authority,
+        &generation,
+    )?;
+    for payload in [
+        NativeStoredPayload::Camera(Arc::new(sim_media::NativeCameraPayload::from_viewer_info(
+            camera,
+        )?)),
+        NativeStoredPayload::Scene(Arc::new(sim_media::NativeScenePayload::checked(
+            sim_media::NativeSceneKind::Viewport,
+            scene,
+        )?)),
+        NativeStoredPayload::Scene(Arc::new(sim_media::NativeScenePayload::checked(
+            sim_media::NativeSceneKind::ModelInfo,
+            scene.get("model_3d_info").ok_or("missing models")?,
+        )?)),
+    ] {
+        let kind = payload.handle_type()?;
+        let transport = sim_runtime::ProviderTransportValue::from_native_payload(
+            &kind.type_id,
+            sim_plugin_sdk::ValueFamily::Artifact,
+            &payload,
+        )?;
+        let restored = transport.materialize_native_payload(&kind, "plugin.fixture", &context)?;
+        assert_eq!(restored.digest_sha256(), payload.digest_sha256());
+        assert_eq!(restored.handle_type()?, kind);
+        let foreign = NativeHandleType::new(NativeHandleKind::ThreeD, "MESH")?;
+        assert!(
+            transport
+                .materialize_native_payload(&foreign, "plugin.fixture", &context)
+                .is_err()
+        );
+    }
+    for case in &cases {
+        let expected = case.get("outputs").ok_or("source outputs")?;
+        let name = expected.get(0).and_then(Value::as_str);
+        let assets = |bytes: &[u8]| {
+            name.map(|name| BTreeMap::from([(name.to_owned(), bytes.to_vec())]))
+                .unwrap_or_default()
+        };
+        let plan = compile(
+            case.get("inputs").ok_or("source inputs")?,
+            name.is_some(),
+            !expected[2].is_null(),
+        )?;
+        let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        persisted.validate_integrity()?;
+        let executor = || {
+            NativeImageExecutor::new_with_generated_registry(
+                PROFILE_ID,
+                assets(original),
+                true,
+                backend.clone(),
+            )
+        };
+        let run = |executor: &NativeImageExecutor, bytes: &[u8]| -> Result<_, Box<dyn Error>> {
+            let result = executor.execute_blocking(
+                &persisted,
+                AttemptId(Uuid::new_v4()),
+                CancellationToken::default(),
+                0,
+                authority.authorize_workspace(limit)?,
+            )?;
+            assert_eq!(
+                result.report.state,
+                AttemptState::Succeeded,
+                "{:?}",
+                result.report.error
+            );
+            for (index, value) in expected
+                .as_array()
+                .ok_or("outputs")?
+                .iter()
+                .enumerate()
+                .skip(1)
+            {
+                if value.is_null() {
+                    continue;
+                }
+                let node = NodeId((index + 1).to_string());
+                let preview = result
+                    .report
+                    .ui_outputs
+                    .get(&node)
+                    .and_then(|ui| ui.pointer("/text/0"))
+                    .and_then(Value::as_str)
+                    .ok_or("missing scene preview")?;
+                assert_eq!(serde_json::from_str::<Value>(preview)?, *value);
+            }
+            if name.is_some() {
+                let [file] = result.output_proposals.as_slice() else {
+                    return Err("missing model output".into());
+                };
+                assert_eq!(file.output().content(), bytes);
+                assert_eq!(file.output().extension(), "obj");
+            } else {
+                assert!(result.output_proposals.is_empty());
+            }
+            Ok(result.report.cache_hits)
+        };
+        let worker = executor()?;
+        let first = run(&worker, original)?;
+        let cached = run(&worker, original)?;
+        assert!(cached > first);
+        if name.is_some() {
+            worker.replace_input_assets(assets(modified))?;
+            assert!(run(&worker, modified)? < cached);
+            worker.replace_input_assets(BTreeMap::new())?;
+            assert!(
+                worker
+                    .execute_blocking(
+                        &persisted,
+                        AttemptId(Uuid::new_v4()),
+                        CancellationToken::default(),
+                        0,
+                        authority.authorize_workspace(limit)?
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(run(&executor()?, original)?, first);
+    }
+    let inputs = cases
+        .first()
+        .and_then(|case| case.get("inputs"))
+        .ok_or("missing inputs")?;
+    for name in [
+        "../model.obj",
+        "3d/../../a.obj",
+        "/3d/a.obj",
+        "3d//a.obj",
+        "3d/a.splat",
+        "3d/a.obj [temp]",
+        "3d/evil\\x.obj",
+        "D:/3d/a.obj",
+        "3d/a.obj\0",
+    ] {
+        let mut invalid = inputs.clone();
+        invalid["model_file"] = json!(name);
+        assert!(compile(&invalid, true, true).is_err(), "accepted {name}");
+    }
+    for (pointer, value) in [
+        ("/viewport_state/camera_info/near", json!(2000)),
+        ("/viewport_state/model_3d_info/0/quaternion/w", json!(0)),
+        ("/viewport_state/image", json!("../unsafe.png")),
+        ("/width", json!(4097)),
+        ("/height", json!(0)),
+    ] {
+        let mut invalid = inputs.clone();
+        *invalid.pointer_mut(pointer).ok_or("invalid fixture")? = value;
+        assert!(compile(&invalid, true, true).is_err(), "accepted {pointer}");
+    }
+    Ok(())
+}

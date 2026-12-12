@@ -1636,6 +1636,220 @@ impl NativeEncodedVideoPayload {
     }
 }
 
+fn scene_vector<const N: usize>(
+    value: &serde_json::Value,
+    names: [&str; N],
+) -> Result<[f32; N], NativeMediaPayloadError> {
+    if value.as_object().map(|object| object.len()) != Some(N) {
+        return Err(NativeMediaPayloadError::InvalidScene);
+    }
+    let mut vector = [0.; N];
+    for (field, component) in names.into_iter().zip(&mut vector) {
+        *component = value
+            .get(field)
+            .and_then(serde_json::Value::as_f64)
+            .ok_or(NativeMediaPayloadError::InvalidScene)? as f32;
+        if !component.is_finite() {
+            return Err(NativeMediaPayloadError::InvalidScene);
+        }
+    }
+    Ok(vector)
+}
+
+fn scene_orientation(value: &serde_json::Value) -> Result<[f32; 4], NativeMediaPayloadError> {
+    let rotation = scene_vector(value, ["w", "x", "y", "z"])?;
+    if (rotation
+        .iter()
+        .map(|component| component * component)
+        .sum::<f32>()
+        - 1.)
+        .abs()
+        > 1e-3
+    {
+        return Err(NativeMediaPayloadError::InvalidScene);
+    }
+    Ok(rotation)
+}
+
+fn validate_scene_models(value: &serde_json::Value) -> Result<(), NativeMediaPayloadError> {
+    let transforms = value
+        .as_array()
+        .filter(|list| list.len() <= MAX_ITEMS)
+        .ok_or(NativeMediaPayloadError::InvalidScene)?;
+    for transform in transforms {
+        let object = transform
+            .as_object()
+            .filter(|object| object.len() == 3)
+            .ok_or(NativeMediaPayloadError::InvalidScene)?;
+        let field = |name: &str| {
+            object
+                .get(name)
+                .ok_or(NativeMediaPayloadError::InvalidScene)
+        };
+        scene_vector(field("position")?, ["x", "y", "z"])?;
+        scene_vector(field("scale")?, ["x", "y", "z"])?;
+        scene_orientation(field("quaternion")?)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeSceneKind {
+    Viewport,
+    ModelInfo,
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeScenePayload {
+    kind: NativeSceneKind,
+    encoded: Box<str>,
+    semantic_digest_sha256: [u8; 32],
+    resident_bytes: u64,
+}
+
+impl NativeScenePayload {
+    pub fn checked(
+        kind: NativeSceneKind,
+        value: &serde_json::Value,
+    ) -> Result<Self, NativeMediaPayloadError> {
+        match kind {
+            NativeSceneKind::Viewport => {
+                let object = value
+                    .as_object()
+                    .ok_or(NativeMediaPayloadError::InvalidScene)?;
+                for (key, field) in object {
+                    match key.as_str() {
+                        "camera_info" => {}
+                        "model_3d_info" => validate_scene_models(field)?,
+                        "image" | "mask" | "normal" | "recording" => {
+                            let selector = field
+                                .as_str()
+                                .ok_or(NativeMediaPayloadError::InvalidScene)?;
+                            if !selector.is_empty() {
+                                scene_asset_selector(selector, key == "recording")?;
+                            }
+                        }
+                        _ => return Err(NativeMediaPayloadError::InvalidScene),
+                    }
+                }
+                let camera = object
+                    .get("camera_info")
+                    .ok_or(NativeMediaPayloadError::InvalidScene)?;
+                if !camera.is_null() {
+                    NativeCameraPayload::from_viewer_info(camera)?;
+                }
+            }
+            NativeSceneKind::ModelInfo => validate_scene_models(value)?,
+        }
+        let encoded = serde_json::to_string(value)?.into_boxed_str();
+        if encoded.len() > 4 * 1024 * 1024 {
+            return Err(NativeMediaPayloadError::InvalidScene);
+        }
+        let mut projection = Projection::new::<Self>(b"zed.sim.media.scene.v1")?;
+        projection.hasher.update([match kind {
+            NativeSceneKind::Viewport => 0,
+            NativeSceneKind::ModelInfo => 1,
+        }]);
+        projection.hash_text(&encoded)?;
+        let (semantic_digest_sha256, resident_bytes) = projection.finish();
+        Ok(Self {
+            kind,
+            encoded,
+            semantic_digest_sha256,
+            resident_bytes,
+        })
+    }
+
+    pub fn value(&self) -> Result<serde_json::Value, NativeMediaPayloadError> {
+        Ok(serde_json::from_str(&self.encoded)?)
+    }
+    pub fn encoded(&self) -> &str {
+        &self.encoded
+    }
+    pub const fn source_type_id(&self) -> &'static str {
+        match self.kind {
+            NativeSceneKind::Viewport => "LOAD_3D",
+            NativeSceneKind::ModelInfo => "LOAD3D_MODEL_INFO",
+        }
+    }
+    pub const fn semantic_digest_sha256(&self) -> &[u8; 32] {
+        &self.semantic_digest_sha256
+    }
+    pub const fn resident_bytes(&self) -> u64 {
+        self.resident_bytes
+    }
+    pub fn validate(&self) -> Result<(), NativeMediaPayloadError> {
+        let expected = Self::checked(self.kind, &self.value()?)?;
+        require_projection(
+            self.semantic_digest_sha256,
+            expected.semantic_digest_sha256,
+            self.resident_bytes,
+            expected.resident_bytes,
+        )
+    }
+}
+
+pub fn scene_asset_selector(
+    selector: &str,
+    recording: bool,
+) -> Result<(&'static str, &str), NativeMediaPayloadError> {
+    let (category, name) = if let Some(name) = selector.strip_suffix(" [temp]") {
+        ("temp", name)
+    } else {
+        (
+            "input",
+            selector.strip_suffix(" [input]").unwrap_or(selector),
+        )
+    };
+    if !safe_scene_path(name)
+        || category == "temp" && !name.starts_with("threed/")
+        || !name
+            .to_ascii_lowercase()
+            .ends_with(if recording { ".mp4" } else { ".png" })
+    {
+        return Err(NativeMediaPayloadError::InvalidScene);
+    }
+    Ok((category, name))
+}
+
+fn safe_scene_path(name: &str) -> bool {
+    name.len() <= MAX_TEXT_BYTES
+        && !name.contains(['\\', ':'])
+        && !name.chars().any(char::is_control)
+        && name
+            .split('/')
+            .all(|component| !matches!(component, "" | "." | ".."))
+}
+
+pub fn scene_model_format(
+    name: &str,
+    advanced: bool,
+) -> Result<Option<NativeFile3DFormat>, NativeMediaPayloadError> {
+    if matches!(name, "" | "none") {
+        return Ok(None);
+    }
+    if !name.starts_with("3d/") || !safe_scene_path(name) {
+        return Err(NativeMediaPayloadError::InvalidScene);
+    }
+    let extension = name
+        .rsplit_once('.')
+        .ok_or(NativeMediaPayloadError::InvalidScene)?
+        .1;
+    use NativeFile3DFormat::*;
+    Ok(Some(match extension.to_ascii_lowercase().as_str() {
+        "gltf" => Gltf,
+        "glb" => Glb,
+        "obj" => Obj,
+        "fbx" => Fbx,
+        "stl" => Stl,
+        "spz" if !advanced => Spz,
+        "splat" if !advanced => Splat,
+        "ply" if !advanced => Ply,
+        "ksplat" if !advanced => Ksplat,
+        _ => return Err(NativeMediaPayloadError::InvalidFile3DFormat),
+    }))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeCameraRole {
     CameraControl,
@@ -1675,6 +1889,7 @@ impl NativeCameraRole {
 
 #[derive(Clone, Debug)]
 pub struct NativeCameraPayload {
+    source_info: Option<Box<str>>,
     role: NativeCameraRole,
     position: [f32; 3],
     target: [f32; 3],
@@ -1688,6 +1903,89 @@ pub struct NativeCameraPayload {
 }
 
 impl NativeCameraPayload {
+    pub fn from_viewer_info(value: &serde_json::Value) -> Result<Self, NativeMediaPayloadError> {
+        let object = value
+            .as_object()
+            .ok_or(NativeMediaPayloadError::InvalidCamera)?;
+        let field = |name: &str| {
+            object
+                .get(name)
+                .ok_or(NativeMediaPayloadError::InvalidCamera)
+        };
+        let number = |name: &str| {
+            field(name)?
+                .as_f64()
+                .ok_or(NativeMediaPayloadError::InvalidCamera)
+        };
+        let position = scene_vector(field("position")?, ["x", "y", "z"])?;
+        let target = scene_vector(field("target")?, ["x", "y", "z"])?;
+        let rotation = match object.get("quaternion") {
+            Some(rotation) => scene_orientation(rotation)?,
+            None if position != target => crate::three_d::look_at_rotation(position, target, 0.),
+            None => return Err(NativeMediaPayloadError::InvalidCamera),
+        };
+        let orthographic = match field("cameraType")?.as_str() {
+            Some("perspective") => false,
+            Some("orthographic") => true,
+            _ => return Err(NativeMediaPayloadError::InvalidCamera),
+        };
+        let fov = if object.contains_key("fov") {
+            number("fov")?
+        } else {
+            35.
+        };
+        for (key, value) in object {
+            match key.as_str() {
+                "position" | "target" | "quaternion" | "cameraType" | "fov" | "zoom" => {}
+                "aspect" | "near" | "far" if number(key)? > 0. => {}
+                "frustum" => {
+                    let [left, right, bottom, top] =
+                        scene_vector(value, ["left", "right", "bottom", "top"])?;
+                    if left >= right || bottom >= top {
+                        return Err(NativeMediaPayloadError::InvalidCamera);
+                    }
+                }
+                _ => return Err(NativeMediaPayloadError::InvalidCamera),
+            }
+        }
+        if object.contains_key("near")
+            && object.contains_key("far")
+            && number("near")? >= number("far")?
+        {
+            return Err(NativeMediaPayloadError::InvalidCamera);
+        }
+        let mut camera = Self::viewer(
+            position,
+            target,
+            rotation,
+            number("zoom")?,
+            fov,
+            orthographic,
+        )?;
+        // The viewer also returns the exact source coordinates, lens and clipping planes to downstream nodes.
+        camera.source_info = Some(serde_json::to_string(value)?.into_boxed_str());
+        (camera.semantic_digest_sha256, camera.resident_bytes) = camera.project()?;
+        Ok(camera)
+    }
+
+    pub fn source_info(&self) -> Option<&str> {
+        self.source_info.as_deref()
+    }
+
+    fn project(&self) -> Result<([u8; 32], u64), NativeMediaPayloadError> {
+        project_camera::<Self>(
+            self.role,
+            &self.position,
+            &self.target,
+            self.zoom,
+            self.orientation_wxyz.as_ref(),
+            self.projection,
+            self.width,
+            self.height,
+            self.source_info.as_deref(),
+        )
+    }
+
     pub fn checked(
         role: NativeCameraRole,
         position: [f32; 3],
@@ -1766,8 +2064,10 @@ impl NativeCameraPayload {
             projection,
             width,
             height,
+            None,
         )?;
         Ok(Self {
+            source_info: None,
             role,
             position,
             target,
@@ -1831,16 +2131,7 @@ impl NativeCameraPayload {
             self.width,
             self.height,
         )?;
-        let (digest, resident_bytes) = project_camera::<Self>(
-            self.role,
-            &self.position,
-            &self.target,
-            self.zoom,
-            self.orientation_wxyz.as_ref(),
-            self.projection,
-            self.width,
-            self.height,
-        )?;
+        let (digest, resident_bytes) = self.project()?;
         require_projection(
             self.semantic_digest_sha256,
             digest,
@@ -2474,6 +2765,8 @@ pub enum NativeMediaPayloadError {
     InvalidVideo,
     #[error("camera fields or dimensions do not match the source contract")]
     InvalidCamera,
+    #[error("invalid 3D viewport, model transforms or asset selector")]
+    InvalidScene,
     #[error("SPLAT tensors do not match the canonical Gaussian layout")]
     InvalidSplat,
     #[error("MESH tensors do not match the canonical indexed-triangle layout")]
@@ -3363,6 +3656,7 @@ fn project_camera<Payload>(
     camera_projection: NativeCameraProjection,
     width: u32,
     height: u32,
+    source_info: Option<&str>,
 ) -> Result<([u8; 32], u64), NativeMediaPayloadError> {
     let mut projection = Projection::new::<Payload>(b"zed.sim.media.camera.v1")?;
     projection.hasher.update([camera_role_tag(role)]);
@@ -3419,6 +3713,9 @@ fn project_camera<Payload>(
     }
     projection.hasher.update(width.to_le_bytes());
     projection.hasher.update(height.to_le_bytes());
+    if let Some(info) = source_info {
+        projection.hash_text(info)?;
+    }
     Ok(projection.finish())
 }
 

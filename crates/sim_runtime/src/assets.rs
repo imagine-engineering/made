@@ -818,6 +818,119 @@ struct SourceAssetResolutionRecord {
     sha256: String,
 }
 
+pub(crate) struct WorkerAssetResolver {
+    identity: NativeNodeServiceIdentity,
+    assets: Vec<(String, NativeNamedAssetReference, Arc<[u8]>)>,
+}
+
+impl std::fmt::Debug for WorkerAssetResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkerAssetResolver")
+            .field("identity", &self.identity)
+            .field("count", &self.assets.len())
+            .finish()
+    }
+}
+
+impl WorkerAssetResolver {
+    pub(crate) fn new(identity: NativeNodeServiceIdentity) -> Self {
+        Self {
+            identity,
+            assets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn seal(
+        &mut self,
+        request: &NativeAssetNameResolutionRequest,
+        bytes: Arc<[u8]>,
+        cancellation: &CancellationToken,
+    ) -> Result<(), NativeAssetServiceError> {
+        let [name] = request.names() else {
+            return Err(NativeAssetServiceError::InvalidRequest);
+        };
+        let mut hash = Sha256::new();
+        for chunk in bytes.chunks(64 * 1024) {
+            cancellation
+                .check()
+                .map_err(|_| NativeAssetServiceError::Cancelled)?;
+            hash.update(chunk);
+        }
+        let reference = NativeAssetReference::checked(
+            self.identity.service_id(),
+            Uuid::new_v4(),
+            request.source_type_id(),
+            bytes.len() as u64,
+            format!("{:x}", hash.finalize()),
+        )?;
+        self.assets.push((
+            request.folder_category().to_owned(),
+            NativeNamedAssetReference::checked(name, reference)?,
+            bytes,
+        ));
+        Ok(())
+    }
+}
+
+impl NativeAssetResolver for WorkerAssetResolver {
+    fn identity(&self) -> &NativeNodeServiceIdentity {
+        &self.identity
+    }
+    fn list_names(
+        &self,
+        _request: &NativeAssetNameListRequest,
+        _cancellation: &CancellationToken,
+    ) -> Result<NativeAssetNameList, NativeAssetServiceError> {
+        Err(NativeAssetServiceError::PermissionDenied)
+    }
+    fn resolve_names(
+        &self,
+        request: &NativeAssetNameResolutionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<NativeAssetNameResolution, NativeAssetServiceError> {
+        cancellation
+            .check()
+            .map_err(|_| NativeAssetServiceError::Cancelled)?;
+        let [name] = request.names() else {
+            return Err(NativeAssetServiceError::InvalidRequest);
+        };
+        let (_, asset, _) = self
+            .assets
+            .iter()
+            .find(|(category, asset, _)| {
+                category == request.folder_category()
+                    && name == asset.name()
+                    && asset.reference().source_type_id() == request.source_type_id()
+            })
+            .ok_or(NativeAssetServiceError::Missing)?;
+        NativeAssetNameResolution::checked(request.folder_category(), vec![asset.clone()])
+    }
+    fn read_verified(
+        &self,
+        request: &NativeAssetReadRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<NativeResolvedAsset, NativeAssetServiceError> {
+        cancellation
+            .check()
+            .map_err(|_| NativeAssetServiceError::Cancelled)?;
+        let (_, asset, bytes) = self
+            .assets
+            .iter()
+            .find(|(_, asset, _)| asset.reference() == request.reference())
+            .ok_or(NativeAssetServiceError::InvalidReference)?;
+        let resolved = NativeResolvedAsset::checked(
+            asset.reference().clone(),
+            bytes.clone(),
+            asset.reference().sha256(),
+        )?;
+        cancellation
+            .check()
+            .map_err(|_| NativeAssetServiceError::Cancelled)?;
+        Ok(resolved)
+    }
+}
+
 pub struct NativeAssetResolverRegistry {
     assets: SharedAssetService,
     authorization: AuthorizedCapabilities,

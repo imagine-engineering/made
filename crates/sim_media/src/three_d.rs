@@ -176,6 +176,9 @@ impl NativeCameraPayload {
     }
 
     pub fn viewer_info(&self) -> Option<serde_json::Value> {
+        if let Some(info) = self.source_info() {
+            return serde_json::from_str(info).ok();
+        }
         let NativeCameraProjection::Viewer {
             fov_degrees,
             orthographic,

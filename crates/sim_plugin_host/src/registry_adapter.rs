@@ -1631,6 +1631,13 @@ fn plugin_value_from_stored(
             hex_digest(stored.semantic_digest_sha256()),
             registry,
         ),
+        NativeStoredPayload::Scene(stored) => artifact_plugin_value(
+            port,
+            stored.source_type_id(),
+            stored.encoded().len(),
+            hex_digest(stored.semantic_digest_sha256()),
+            registry,
+        ),
         NativeStoredPayload::Camera(stored) => artifact_plugin_value(
             port,
             stored.source_type_id(),

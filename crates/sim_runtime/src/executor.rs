@@ -3736,7 +3736,11 @@ fn prepared_effect_transaction_id(
     Uuid::from_bytes(bytes)
 }
 
-fn node_effect_service_id(prompt_id: PromptId, attempt_id: AttemptId, node_id: &NodeId) -> Uuid {
+pub(crate) fn node_effect_service_id(
+    prompt_id: PromptId,
+    attempt_id: AttemptId,
+    node_id: &NodeId,
+) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(b"zed.sim.node-effect-service.v1");
     hasher.update(prompt_id.0.as_bytes());
@@ -4108,6 +4112,7 @@ pub struct ExecutionEngine {
     webm_encode_service: Option<Arc<dyn NativeWebmEncodeService>>,
     component_h264_mp4_backing_service: Option<Arc<dyn NativeComponentH264Mp4BackingService>>,
     asset_resolvers: Option<Arc<NativeAssetResolverRegistry>>,
+    worker_assets: BTreeMap<NodeId, Arc<dyn sim_nodes::NativeAssetResolver>>,
     model_resource_services: Option<NativeModelResourceServiceFactory>,
     model_training_service: Option<Arc<dyn NativeModelTrainingService>>,
     precommit_validator: Option<Arc<ExecutionPrecommitValidator>>,
@@ -4176,6 +4181,7 @@ impl ExecutionEngine {
             webm_encode_service: None,
             component_h264_mp4_backing_service: None,
             asset_resolvers: None,
+            worker_assets: BTreeMap::new(),
             model_resource_services: None,
             model_training_service: None,
             precommit_validator: None,
@@ -4242,6 +4248,14 @@ impl ExecutionEngine {
         service: Arc<dyn NativeComponentH264Mp4BackingService>,
     ) -> Self {
         self.component_h264_mp4_backing_service = Some(service);
+        self
+    }
+
+    pub(crate) fn with_worker_assets(
+        mut self,
+        assets: BTreeMap<NodeId, Arc<dyn sim_nodes::NativeAssetResolver>>,
+    ) -> Self {
+        self.worker_assets = assets;
         self
     }
 
@@ -4644,10 +4658,11 @@ impl ExecutionEngine {
             node_id.clone(),
         )
         .map_err(|error| ExecutionError::Effect(error.to_string()))?;
-        let asset_resolver = self
-            .asset_resolvers
-            .as_ref()
-            .map(|registry| registry.node_service(service_identity.clone()));
+        let asset_resolver = self.worker_assets.get(node_id).cloned().or_else(|| {
+            self.asset_resolvers
+                .as_ref()
+                .map(|registry| registry.node_service(service_identity.clone()))
+        });
         let effect_service = self
             .effects
             .node_service(service_identity.clone(), plan.prompt_id)

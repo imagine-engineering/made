@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use sim_media::{
     NativeArtifactKind, NativeArtifactPayload, NativeAudioPayload, NativeCameraPayload,
     NativeCameraProjection, NativeCameraRole, NativeFile3DFormat, NativeFile3DPayload,
-    NativeFile3DRole, NativeVideoBitDepth, NativeVideoPayload,
+    NativeFile3DRole, NativeSceneKind, NativeScenePayload, NativeVideoBitDepth, NativeVideoPayload,
 };
 use sim_nodes::{NativeHandleKind, NativeHandleType, NativeNodeContext, NativeStoredPayload};
 use sim_plugin_sdk::{
@@ -295,6 +295,10 @@ enum ProviderNativePayload {
         fov_degrees: f64,
         orthographic: bool,
     },
+    Scene {
+        source_type_id: String,
+        encoded: String,
+    },
 }
 
 const fn default_video_bit_depth() -> u8 {
@@ -318,6 +322,31 @@ enum ProviderCameraProjection {
         near: f32,
         far: f32,
     },
+}
+
+fn materialize_scene(
+    source_type_id: &str,
+    encoded: &str,
+) -> Result<NativeStoredPayload, ProviderMaterializationError> {
+    let invalid = ProviderMaterializationError::InvalidNativePayload;
+    if encoded.len() > 4 * 1024 * 1024 {
+        return Err(invalid);
+    }
+    let value = serde_json::from_str(encoded)
+        .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
+    let kind = match source_type_id {
+        "LOAD3D_CAMERA" => {
+            return Ok(NativeStoredPayload::Camera(Arc::new(
+                NativeCameraPayload::from_viewer_info(&value).map_err(|_| invalid)?,
+            )));
+        }
+        "LOAD_3D" => NativeSceneKind::Viewport,
+        "LOAD3D_MODEL_INFO" => NativeSceneKind::ModelInfo,
+        _ => return Err(invalid),
+    };
+    Ok(NativeStoredPayload::Scene(Arc::new(
+        NativeScenePayload::checked(kind, &value).map_err(|_| invalid)?,
+    )))
 }
 
 impl ProviderNativePayload {
@@ -373,7 +402,17 @@ impl ProviderNativePayload {
                 format: payload.format().extension().to_owned(),
                 bytes: payload.bytes().to_vec(),
             },
+            NativeStoredPayload::Scene(payload) => Self::Scene {
+                source_type_id: payload.source_type_id().into(),
+                encoded: payload.encoded().into(),
+            },
             NativeStoredPayload::Camera(payload) => {
+                if let Some(info) = payload.source_info() {
+                    return Ok(Self::Scene {
+                        source_type_id: payload.source_type_id().into(),
+                        encoded: info.into(),
+                    });
+                }
                 let projection = match payload.projection() {
                     NativeCameraProjection::Viewer {
                         fov_degrees,
@@ -512,6 +551,12 @@ impl ProviderNativePayload {
                 if bytes.is_empty() || bytes.len() > MAX_PROVIDER_MATERIALIZATION_RESPONSE_BYTES {
                     return Err(ProviderMaterializationError::InvalidNativePayload);
                 }
+            }
+            Self::Scene {
+                source_type_id,
+                encoded,
+            } => {
+                materialize_scene(source_type_id, encoded)?;
             }
             Self::ViewerCamera {
                 position,
@@ -660,6 +705,13 @@ impl ProviderNativePayload {
                     )
                     .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?,
                 ))
+            }
+            Self::Scene {
+                source_type_id,
+                encoded,
+            } => {
+                require_expected_type(expected_type, NativeHandleKind::ThreeD, source_type_id)?;
+                materialize_scene(source_type_id, encoded)?
             }
             Self::ViewerCamera {
                 position,

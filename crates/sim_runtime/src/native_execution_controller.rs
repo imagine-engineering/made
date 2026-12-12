@@ -2739,7 +2739,8 @@ impl NativeImageWorkerPlan {
         let actual = self.input_assets.keys().cloned().collect();
         if expected != actual {
             return Err(NativeImageRuntimeError::Encoding(
-                "native worker input assets do not exactly match LoadImage dependencies".to_owned(),
+                "native worker input assets do not exactly match the plan's input dependencies"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -13512,6 +13513,12 @@ impl NativeImageExecutor {
             workspace,
             self.handle_store_generation.lock().clone(),
         )?
+        .with_worker_assets(worker_scene_assets(
+            plan,
+            attempt_id,
+            &self.input_assets.lock(),
+            &cancellation,
+        )?)
         .with_compute_backend(self.cpu_backend.clone())?
         .with_shader_executor(self.shader_executor.clone())
         .with_model_training_service(Arc::new(NativeRuntimeModelTrainingService::new(
@@ -14946,6 +14953,71 @@ fn native_output_transaction_id(
     Uuid::from_bytes(bytes)
 }
 
+fn worker_scene_requests(
+    plan: &CompiledPlan,
+) -> Result<BTreeMap<NodeId, Vec<NativeAssetNameResolutionRequest>>, NativeImageRuntimeError> {
+    let mut requests = BTreeMap::new();
+    for node in plan
+        .nodes
+        .values()
+        .filter(|node| node.class_type == "Load3DAdvanced")
+    {
+        let Some(InputBinding::Literal { value }) = node.inputs.get("model_file") else {
+            return Err(NativeImageRuntimeError::Encoding(
+                "Expected a literal 3D model selector".into(),
+            ));
+        };
+        let selected = sim_nodes::generated_three_d_01::selected_model_asset(value, true)
+            .map_err(|error| NativeImageRuntimeError::Encoding(error.message))?;
+        requests.insert(node.id.clone(), selected.into_iter().collect());
+    }
+    Ok(requests)
+}
+
+fn worker_scene_assets(
+    plan: &CompiledPlan,
+    attempt_id: AttemptId,
+    inputs: &BTreeMap<String, Vec<u8>>,
+    cancellation: &CancellationToken,
+) -> Result<BTreeMap<NodeId, Arc<dyn sim_nodes::NativeAssetResolver>>, NativeImageRuntimeError> {
+    let mut resolvers: BTreeMap<NodeId, Arc<dyn sim_nodes::NativeAssetResolver>> = BTreeMap::new();
+    let mut snapshots = BTreeMap::new();
+    for (node_id, requests) in worker_scene_requests(plan)? {
+        let identity = NativeNodeServiceIdentity::checked(
+            crate::executor::node_effect_service_id(plan.prompt_id, attempt_id, &node_id),
+            attempt_id,
+            node_id.clone(),
+        )
+        .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
+        let mut resolver = crate::assets::WorkerAssetResolver::new(identity);
+        for request in requests {
+            let key = scene_input_key(&request)?;
+            let bytes = inputs
+                .get(&key)
+                .ok_or_else(|| NativeImageRuntimeError::Asset("Missing 3D input".into()))?;
+            let snapshot = snapshots
+                .entry(key)
+                .or_insert_with(|| Arc::<[u8]>::from(bytes.as_slice()));
+            resolver
+                .seal(&request, snapshot.clone(), cancellation)
+                .map_err(|error| NativeImageRuntimeError::Asset(error.to_string()))?;
+        }
+        resolvers.insert(node_id, Arc::new(resolver));
+    }
+    Ok(resolvers)
+}
+
+fn scene_input_key(
+    request: &NativeAssetNameResolutionRequest,
+) -> Result<String, NativeImageRuntimeError> {
+    match (request.folder_category(), request.names()) {
+        ("input", [name]) => Ok(name.to_owned()),
+        _ => Err(NativeImageRuntimeError::Asset(
+            "Invalid scene file selection".into(),
+        )),
+    }
+}
+
 fn required_worker_input_ids(
     plan: &CompiledPlan,
 ) -> Result<BTreeSet<String>, NativeImageRuntimeError> {
@@ -14976,6 +15048,9 @@ fn required_worker_input_ids(
             ));
         }
         input_ids.insert(logical_id.to_owned());
+    }
+    for request in worker_scene_requests(plan)?.into_values().flatten() {
+        input_ids.insert(scene_input_key(&request)?);
     }
     Ok(input_ids)
 }
@@ -21499,6 +21574,70 @@ mod tests {
         assert_eq!(output.media_kind, OutputMediaKind::Video);
         assert_eq!(output.media_type, "video/webm");
         assert_eq!(output.name, "preview_00001_.webm");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_seals_only_the_selected_3d_model_for_its_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (directory, roots) = fixture_roots()?;
+        let registry = generated_native_node_registry_projection(None)?;
+        let plan=PromptCompiler::new(&registry).compile(serde_json::from_value(json!({"prompt":{
+            "1":{"class_type":"Load3DAdvanced","inputs":{"model_file":"3d/model.obj","viewport_state":{"camera_info":null},"width":256,"height":192}},
+            "2":{"class_type":"SaveGLB","inputs":{"mesh":["1",0],"filename_prefix":"sealed"}}
+        }}))?)?;
+        let input = directory.path().join("input/3d");
+        fs::create_dir(&input)?;
+        assert!(collect_fixture_worker_input_assets(&plan, &roots).is_err());
+        fs::write(input.join("model.obj"), b"v 1 2 3\n")?;
+        fs::write(input.join("other.obj"), b"v 3 2 1\n")?;
+        let assets = collect_fixture_worker_input_assets(&plan, &roots)?;
+        assert_eq!(
+            assets,
+            BTreeMap::from([("3d/model.obj".into(), b"v 1 2 3\n".to_vec())])
+        );
+        let mut extra = assets.clone();
+        extra.insert("3d/other.obj".into(), vec![1]);
+        assert!(NativeImageWorkerPlan::new(plan.clone(), extra, true, 0).is_err());
+        assert!(NativeImageWorkerPlan::new(plan.clone(), BTreeMap::new(), true, 0).is_err());
+        NativeImageWorkerPlan::new(plan.clone(), assets.clone(), true, 0)?.encode_for_worker()?;
+        let token = CancellationToken::default();
+        let bind = |attempt| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(
+                worker_scene_assets(&plan, AttemptId(Uuid::from_u128(attempt)), &assets, &token)?
+                    .remove(&NodeId("1".into()))
+                    .ok_or("scene resolver missing")?,
+            )
+        };
+        let resolver = bind(584)?;
+        let request = |name: &str| {
+            NativeAssetNameResolutionRequest::checked("input", vec![name.into()], "FILE_3D")
+        };
+        assert!(
+            resolver
+                .resolve_names(&request("3d/other.obj")?, &token)
+                .is_err()
+        );
+        let selection = resolver.resolve_names(&request("3d/model.obj")?, &token)?;
+        let reference = selection
+            .assets()
+            .first()
+            .ok_or("missing model")?
+            .reference();
+        let read = NativeAssetReadRequest::checked(reference.clone(), 1024)?;
+        assert!(bind(585)?.read_verified(&read, &token).is_err());
+        fs::write(input.join("model.obj"), b"v 9 8 7\n")?;
+        assert_eq!(
+            resolver.read_verified(&read, &token)?.bytes().as_ref(),
+            b"v 1 2 3\n"
+        );
+        assert_ne!(collect_fixture_worker_input_assets(&plan, &roots)?, assets);
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            resolver.read_verified(&read, &cancelled),
+            Err(sim_nodes::NativeAssetServiceError::Cancelled)
+        ));
         Ok(())
     }
 

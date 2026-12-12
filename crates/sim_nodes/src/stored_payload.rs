@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use sim_media::{
     NativeArtifactPayload, NativeAudioPayload, NativeBoundingBoxPayload, NativeCameraPayload,
     NativeFaceLandmarksPayload, NativeFile3DPayload, NativeMediaResidentParts, NativeMeshPayload,
-    NativePoseKeypointPayload, NativeSam3TrackDataPayload, NativeSplatPayload, NativeTracksPayload,
-    NativeVideoPayload, NativeVoxelPayload,
+    NativePoseKeypointPayload, NativeSam3TrackDataPayload, NativeScenePayload, NativeSplatPayload,
+    NativeTracksPayload, NativeVideoPayload, NativeVoxelPayload,
 };
 use sim_model::{
     AudioEncoderOutput, IcLoraParameters, LossMap, NativeModelBackingKind, NativeModelPayload,
@@ -572,6 +572,7 @@ pub enum NativeStoredPayload {
     Video(Arc<NativeVideoPayload>),
     Artifact(Arc<NativeArtifactPayload>),
     File3D(Arc<NativeFile3DPayload>),
+    Scene(Arc<NativeScenePayload>),
     Camera(Arc<NativeCameraPayload>),
     Splat(Arc<NativeSplatPayload>),
     Mesh(Arc<NativeMeshPayload>),
@@ -600,6 +601,7 @@ pub enum NativeResidentPayloadKind {
     Video,
     Artifact,
     File3D,
+    Scene,
     Camera,
     Splat,
     Mesh,
@@ -756,6 +758,7 @@ impl NativeStoredPayload {
             Self::Video(payload) => payload.validate()?,
             Self::Artifact(payload) => payload.validate()?,
             Self::File3D(payload) => payload.validate()?,
+            Self::Scene(payload) => payload.validate()?,
             Self::Camera(payload) => payload.validate()?,
             Self::Splat(payload) => payload.validate()?,
             Self::Mesh(payload) => payload.validate()?,
@@ -793,6 +796,7 @@ impl NativeStoredPayload {
             Self::Video(_) => NativeVideoPayload::SOURCE_TYPE_ID,
             Self::Artifact(payload) => payload.source_type_id(),
             Self::File3D(payload) => payload.source_type_id(),
+            Self::Scene(payload) => payload.source_type_id(),
             Self::Camera(payload) => payload.source_type_id(),
             Self::Splat(_) => NativeSplatPayload::SOURCE_TYPE_ID,
             Self::Mesh(_) => NativeMeshPayload::SOURCE_TYPE_ID,
@@ -827,6 +831,7 @@ impl NativeStoredPayload {
             Self::Video(payload) => hex_sha256(payload.semantic_digest_sha256()),
             Self::Artifact(payload) => hex_sha256(payload.semantic_digest_sha256()),
             Self::File3D(payload) => hex_sha256(payload.semantic_digest_sha256()),
+            Self::Scene(payload) => hex_sha256(payload.semantic_digest_sha256()),
             Self::Camera(payload) => hex_sha256(payload.semantic_digest_sha256()),
             Self::Splat(payload) => hex_sha256(payload.semantic_digest_sha256()),
             Self::Mesh(payload) => hex_sha256(payload.semantic_digest_sha256()),
@@ -876,6 +881,8 @@ impl NativeStoredPayload {
             Self::Artifact(payload) => usize::try_from(payload.resident_bytes())
                 .map_err(|_| NativeStoredPayloadError::ResidentBytesOverflow),
             Self::File3D(payload) => usize::try_from(payload.resident_bytes())
+                .map_err(|_| NativeStoredPayloadError::ResidentBytesOverflow),
+            Self::Scene(payload) => usize::try_from(payload.resident_bytes())
                 .map_err(|_| NativeStoredPayloadError::ResidentBytesOverflow),
             Self::Camera(payload) => usize::try_from(payload.resident_bytes())
                 .map_err(|_| NativeStoredPayloadError::ResidentBytesOverflow),
@@ -989,6 +996,11 @@ impl NativeStoredPayload {
             )?,
             Self::File3D(payload) => single_arc_residency(
                 NativeResidentPayloadKind::File3D,
+                payload,
+                payload.resident_bytes(),
+            )?,
+            Self::Scene(payload) => single_arc_residency(
+                NativeResidentPayloadKind::Scene,
                 payload,
                 payload.resident_bytes(),
             )?,

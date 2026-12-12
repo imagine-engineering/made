@@ -489,6 +489,11 @@ pub fn native_value_types_for_input_schema(
                 schema.default.as_ref(),
                 "COMBO",
             ));
+        } else if source_type == "LOAD_3D" {
+            value_types.insert(NativeValueType::NamedPreservedUnknown(
+                source_type.to_owned(),
+            ));
+            value_types.insert(native_source_type_projection(source_type)?.value_type()?);
         } else if source_type == "COMFY_DYNAMICCOMBO_V3" {
             value_types.insert(NativeValueType::NamedPreservedUnknown(
                 source_type.to_owned(),

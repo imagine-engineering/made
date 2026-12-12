@@ -596,6 +596,19 @@ pub fn native_value_matches_source_input_schema(
     source_schema: &NativeDescriptorSchemaMetadata,
     input_schema: &NativeInputSchemaMetadata,
 ) -> bool {
+    if matches!(class_type, "Load3D" | "Load3DAdvanced") && input_schema.name == "model_file" {
+        return matches!(value,NativeValue::PreservedUnknown{type_name,value:serde_json::Value::String(name)} if type_name=="COMBO" && sim_media::scene_model_format(name,class_type=="Load3DAdvanced").is_ok());
+    }
+    if input_schema.source_type_names == ["LOAD_3D"] {
+        return match value {
+            NativeValue::PreservedUnknown { type_name, value } if type_name == "LOAD_3D" => {
+                sim_media::NativeScenePayload::checked(sim_media::NativeSceneKind::Viewport, value)
+                    .is_ok()
+            }
+            NativeValue::Handle { value } => value.handle_type().type_id == "LOAD_3D",
+            _ => false,
+        };
+    }
     if class_type != "LoadLatent" || input_schema.name != "latent" {
         return native_value_matches_input_schema(value, input_schema);
     }
@@ -3860,9 +3873,17 @@ impl NativeNodeContext {
         second: NativeStoredPayload,
         failure: impl Fn(String) -> NativeNodeFailure,
     ) -> Result<Vec<NativeValue>, NativeNodeFailure> {
-        let mut handles = Vec::with_capacity(2);
+        self.publish_many([first, second], failure)
+    }
+
+    pub(crate) fn publish_many(
+        &self,
+        payloads: impl IntoIterator<Item = NativeStoredPayload>,
+        failure: impl Fn(String) -> NativeNodeFailure,
+    ) -> Result<Vec<NativeValue>, NativeNodeFailure> {
+        let mut handles = Vec::new();
         let publish = || {
-            for payload in [first, second] {
+            for payload in payloads {
                 handles.push(
                     self.handle_store()
                         .publish(payload, &self.cancellation)
@@ -3892,6 +3913,41 @@ impl NativeNodeContext {
 
     pub fn handle_store(&self) -> &dyn NativeHandleStore {
         self.handle_store.as_ref()
+    }
+
+    pub(crate) fn read_asset(
+        &self,
+        category: &str,
+        name: &str,
+        source_type_id: &str,
+        maximum_bytes: u64,
+    ) -> Result<NativeResolvedAsset, NativeAssetServiceError> {
+        let resolver = self.asset_resolver()?;
+        let request = NativeAssetNameResolutionRequest::checked(
+            category,
+            vec![name.to_owned()],
+            source_type_id,
+        )?;
+        let resolution = resolver.resolve_names(&request, &self.cancellation)?;
+        let asset = resolution
+            .assets()
+            .first()
+            .filter(|asset| asset.name() == name)
+            .ok_or(NativeAssetServiceError::InvalidReference)?;
+        if resolution.folder_category() != request.folder_category()
+            || resolution.assets().len() != 1
+            || asset.reference().service_id() != resolver.identity().service_id()
+            || asset.reference().source_type_id() != request.source_type_id()
+        {
+            return Err(NativeAssetServiceError::InvalidReference);
+        }
+        let read = NativeAssetReadRequest::checked(asset.reference().clone(), maximum_bytes)?;
+        let resolved = resolver.read_verified(&read, &self.cancellation)?;
+        if resolved.reference() != read.reference() || resolved.byte_length() > read.maximum_bytes()
+        {
+            return Err(NativeAssetServiceError::InvalidReference);
+        }
+        Ok(resolved)
     }
 
     pub fn asset_resolver(&self) -> Result<&dyn NativeAssetResolver, NativeAssetServiceError> {

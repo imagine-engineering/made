@@ -485,6 +485,16 @@ fn preview_any(
                     crate::text_format::preview_float_tensor(tensor.tensor(), &context.cancellation)
                         .map_err(format_error)?
                 }
+                NativeStoredPayload::Scene(scene)
+                    if scene.source_type_id() == "LOAD3D_MODEL_INFO" =>
+                {
+                    crate::generated_text_01::dump_json(
+                        &scene.value().map_err(|error| invalid(error.to_string()))?,
+                        4,
+                        &context.cancellation,
+                        "PreviewAny",
+                    )?
+                }
                 NativeStoredPayload::Camera(camera) => {
                     let info = camera
                         .viewer_info()
