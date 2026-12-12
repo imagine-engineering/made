@@ -15,7 +15,7 @@ use sim_runtime::{
     GraphPoint, GraphRect, GraphSize, GraphSlotDirection, GraphWidget, GraphWidgetKind,
     LayoutOperation, SelectionMode, SubgraphDefinition, SubgraphPort, WidgetValidation,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ui::prelude::*;
 use ui::{GraphWireStroke, graph_wire_layer};
 
@@ -146,6 +146,21 @@ pub(crate) fn render_graph_item(
         .cloned()
     {
         let hidden_nodes = collapsed_group_nodes(&graph);
+        // Prompt projection skips a widget when a link supplies its input, even
+        // when the wires are hidden. Keep the saved fallback for disconnection.
+        let mut linked_inputs = BTreeMap::new();
+        for link in graph.links.values() {
+            if let Some(port) = graph
+                .nodes
+                .get(&link.target_node)
+                .and_then(|node| node.inputs.get(link.target_slot))
+            {
+                linked_inputs
+                    .entry(&link.target_node)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(port.name.as_str());
+            }
+        }
         let breadcrumbs = item
             .model
             .document()
@@ -353,6 +368,7 @@ pub(crate) fn render_graph_item(
                     render_node(
                         node.clone(),
                         &graph,
+                        linked_inputs.get(&node.identifier),
                         item.drag_delta,
                         item.native_node_renderer_enabled(cx),
                         active_execution_for_nodes,
@@ -2183,6 +2199,7 @@ fn selection_box(item: &GraphWorkspaceItem) -> Option<GraphRect> {
 fn render_node(
     node: GraphNode,
     graph: &GraphLevel,
+    linked_inputs: Option<&BTreeSet<&str>>,
     drag_delta: GraphPoint,
     detailed_native_renderer: bool,
     execution: Option<&sim_runtime::AttemptPresentation>,
@@ -2275,6 +2292,7 @@ fn render_node(
         .get("show_advanced")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_linked = |name: &str| linked_inputs.is_some_and(|names| names.contains(name));
     let input_elements = node
         .inputs
         .iter()
@@ -2299,9 +2317,14 @@ fn render_node(
                 .tab_stop(true)
                 .role(Role::Button)
                 .aria_label(format!(
-                    "Input {} of type {}",
+                    "Input {} of type {}{}",
                     port.name,
-                    port.port_type.display_name()
+                    port.port_type.display_name(),
+                    if is_linked(&port.name) {
+                        ", linked"
+                    } else {
+                        ""
+                    }
                 ))
                 .absolute()
                 .left(px(-9.0))
@@ -2396,7 +2419,7 @@ fn render_node(
         v_flex()
             .gap(px(4.0 * node_scale))
             .px(px(8.0 * node_scale))
-            .py(px(8.0 * node_scale))
+            .py(px(4.0 * node_scale))
             .text_size(px((12.0 * node_scale).max(4.0)))
             .child(
                 h_flex()
@@ -2418,6 +2441,7 @@ fn render_node(
                     .iter()
                     .filter(|widget| {
                         widget.visible
+                            && !is_linked(&widget.identifier)
                             && (show_advanced_widgets
                                 || !widget
                                     .unknown
@@ -2857,7 +2881,7 @@ fn render_widget(
         })
         .bg(rgb(0x20242c))
         .px(px(8.0 * scale))
-        .py(px(4.0 * scale))
+        .py(px(2.0 * scale))
         .text_size(px((12.0 * scale).max(4.0)))
         .child(format!("{}: {display_value}", widget.identifier))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {

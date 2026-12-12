@@ -2073,6 +2073,85 @@ async fn val_gpui_004(cx: &mut TestAppContext) {
     .expect("write VAL-GPUI-004 artifact");
 }
 
+#[gpui::test]
+fn linked_inputs_hide_only_the_overridden_widget_until_disconnected(cx: &mut TestAppContext) {
+    let mut model = fixture_model().expect("create graph fixture");
+    let mut node = fixture_node(
+        "resize",
+        GraphPoint { x: 120.0, y: 420.0 },
+        Some(GraphPortType::Concrete("IMAGE".to_owned())),
+        None,
+    );
+    node.widgets
+        .push(GraphWidget::preserved("input", json!("fallback.png")));
+    node.widgets.push(fixture_widget());
+    model
+        .apply(GraphCommand::AddNode {
+            node,
+            source: sim_runtime::NodeCreationSource::Library,
+        })
+        .expect("add target with a fallback");
+    let mut viewport = model.document().expect("document").root.viewport.clone();
+    viewport.links_visible = false;
+    model
+        .apply(GraphCommand::SetViewport { viewport })
+        .expect("hide wires");
+    let link = sim_runtime::GraphLink {
+        identifier: GraphIdentifier::from("image-link"),
+        origin_node: GraphIdentifier::from("source"),
+        origin_slot: 0,
+        target_node: GraphIdentifier::from("resize"),
+        target_slot: 0,
+        type_name: "IMAGE".to_owned(),
+        parent_reroute: None,
+        source: Value::Null,
+    };
+    let (item, cx) =
+        cx.add_window_view(|_, cx| GraphWorkspaceItem::new(model, WeakEntity::new_invalid(), cx));
+    let fallback = "SIM-WIDGET-resize-input";
+    assert!(cx.debug_bounds(fallback).is_some());
+    item.update(cx, |item, cx| {
+        assert!(item.apply_graph_command(
+            GraphCommand::Connect {
+                link: link.clone(),
+                replace_existing: false,
+            },
+            cx
+        ));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(fallback).is_none());
+    assert!(cx.debug_bounds("SIM-WIDGET-resize-steps").is_some());
+    assert!(cx.debug_bounds("SIM-INPUT-resize-0").is_some());
+    item.update(cx, |item, cx| {
+        let document = item.model.document().expect("linked document");
+        let bytes = document.to_workflow_bytes().expect("save linked graph");
+        let restored = GraphDocument::from_workflow_bytes(&bytes).expect("reopen linked graph");
+        let widget = restored
+            .root
+            .nodes
+            .get(&link.target_node)
+            .and_then(|node| node.widgets.first())
+            .expect("saved fallback");
+        assert_eq!(widget.value, json!("fallback.png"));
+        assert!(widget.visible);
+        assert!(item.apply_graph_command(
+            GraphCommand::RemoveLink {
+                identifier: link.identifier
+            },
+            cx
+        ));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(fallback).is_some());
+    item.update(cx, |item, cx| {
+        assert!(item.model.undo().expect("undo disconnect"));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(fallback).is_none());
+}
+
 #[gpui::test(seed = 16005)]
 fn native_widgets_are_operable_and_preserve_prompt_values(cx: &mut TestAppContext) {
     let (item, cx) = cx.add_window_view(|_, cx| {
