@@ -515,14 +515,13 @@ one of those results opens its Usages pane.
 
 ### Ordered offline operations {#ordered-offline-operations}
 
-For a current task, phase, or goal, choose **Run offline through Tasks** from
-its row menu to run it in the Task terminal. While that operation is active,
+Select a task, phase, or goal and use the ellipsis at the end of its row.
+Choose **Run offline through Tasks** to run it in the Task terminal. While that operation is active,
 use the stop button on its row or choose **Cancel build operation** from that
 row's menu. Use **Add to Queue** from the same menu. Open **Ordered operations**
 from the panel menu or use the ordered-operations control in the diagram or
-analyzer toolbar. The queue
-row's menu offers commands to remove the last operation, clear the queue,
-and run the current order offline. The queue stays available when you switch between Dependencies,
+analyzer toolbar. Select the queue row and use its ellipsis to remove the
+last operation, clear the queue, or run the current order offline. The queue stays available when you switch between Dependencies,
 Maven, and Gradle. Groovy clears it when its project data becomes stale.
 Saved run configurations appear in the queue row's context menu when
 available. To stop a running queue, use **Cancel** beside its status,

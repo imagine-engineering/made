@@ -10684,7 +10684,27 @@ impl DependenciesPanel {
             })
     }
 
-    fn graph_actions_button(
+    fn selected_row_actions(&self, cx: &App) -> Option<(LanguageToolNodeId, String)> {
+        let id = self.host.selected()?;
+        let row = self.host.visible_rows().get(self.host.selected_index()?)?;
+        let label = if id == &ordered_operation_root_id() && !self.ordered_operations.is_empty() {
+            format!("Queue actions ({})", self.ordered_operations.len())
+        } else if let Some(receipt) = self.operation_selections.get(id) {
+            if Self::cancellable_operation(&self.running_operations, id).is_some()
+                || !self.operation_host_is_available(receipt, cx)
+            {
+                return None;
+            }
+            format!("Build actions for {}", row.label)
+        } else if self.can_collect_selected_graph(cx) {
+            format!("Graph actions for {}", row.label)
+        } else {
+            return None;
+        };
+        Some((id.clone(), label))
+    }
+
+    fn row_actions_button(
         panel: gpui::WeakEntity<Self>,
         id: LanguageToolNodeId,
         label: String,
@@ -10694,7 +10714,7 @@ impl DependenciesPanel {
             .flex_shrink_0()
             .pr_1()
             .child(
-                IconButton::new("groovy-selected-graph-actions", IconName::Ellipsis)
+                IconButton::new("groovy-selected-row-actions", IconName::Ellipsis)
                     .shape(ui::IconButtonShape::Square)
                     .size(ButtonSize::Compact)
                     .icon_size(IconSize::Small)
@@ -10705,8 +10725,9 @@ impl DependenciesPanel {
                         cx.stop_propagation();
                         let Some(panel) = panel.upgrade() else { return };
                         panel.update(cx, |panel, cx| {
-                            if panel.host.selected() == Some(&id)
-                                && panel.can_collect_selected_graph(cx)
+                            if panel
+                                .selected_row_actions(cx)
+                                .is_some_and(|(current, _)| current == id)
                                 && let Some(position) =
                                     crate::selected_dependency_row_menu_position(&panel.host)
                             {
@@ -10894,10 +10915,8 @@ impl Render for DependenciesPanel {
         let click_panel = cx.weak_entity();
         let toggle_panel = cx.weak_entity();
         let menu_panel = cx.weak_entity();
-        let graph_actions_row = selected
-            .clone()
-            .filter(|_| self.can_collect_selected_graph(cx));
-        let graph_panel = cx.weak_entity();
+        let selected_actions = self.selected_row_actions(cx);
+        let actions_panel = cx.weak_entity();
         let running_operations = self.running_operations.clone();
         let tree_focus = self.focus_handle.clone();
         v_flex()
@@ -11111,11 +11130,13 @@ impl Render for DependenciesPanel {
                 rows,
                 selected,
                 LanguageToolTreeOptions::with_row_end(None, move |row| {
-                    if graph_actions_row.as_ref() == Some(&row.id) {
-                        return Some(Self::graph_actions_button(
-                            graph_panel.clone(),
-                            row.id.clone(),
-                            format!("Graph actions for {}", row.label),
+                    if let Some((id, label)) = &selected_actions
+                        && id == &row.id
+                    {
+                        return Some(Self::row_actions_button(
+                            actions_panel.clone(),
+                            id.clone(),
+                            label.clone(),
                         ).into_any_element());
                     }
                     let handle = Self::cancellable_operation(&running_operations, &row.id)?.clone();
@@ -17238,7 +17259,25 @@ mod tests {
                         panel.host.select(id.clone());
                         cx.notify();
                     });
-                    invoke_selected_row_command(&panel, cx, "Add to Queue");
+                    if index == 0 {
+                        let label = panel.update(cx, |panel, cx| {
+                            panel.host.reveal_selection(ScrollStrategy::Center);
+                            cx.notify();
+                            let index = panel.host.selected_index().expect("selected operation");
+                            let row = panel
+                                .host
+                                .visible_rows()
+                                .get(index)
+                                .expect("visible operation");
+                            format!("Build actions for {}", row.label)
+                        });
+                        focus_tree_control(cx, &label);
+                        press_tree_key(cx, "enter");
+                        settle_tool_menu(cx);
+                        confirm_open_menu_item(cx, "Add to Queue");
+                    } else {
+                        invoke_selected_row_command(&panel, cx, "Add to Queue");
+                    }
                 }
             };
             panel.update_in(cx, |panel, window, cx| {
@@ -17294,6 +17333,11 @@ mod tests {
                     assert!(panel.read(cx).focus_handle.contains_focused(window, cx));
                 });
                 invoke_panel_menu_command(&mut detached, "Return to Dock");
+                // The workspace restores focus in the original window on the next frame.
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
                 assert_eq!(cx.read(|cx| cx.windows()), workspace_windows);
             }
             panel.read_with(cx, |panel, cx| {
@@ -17408,7 +17452,11 @@ mod tests {
                 events.lock().expect("events").is_empty(),
                 "composition is input state, not execution"
             );
-            invoke_selected_row_command(&panel, cx, "Remove Last Ordered Operation");
+            focus_tree_control(cx, "Queue actions (3)");
+            press_tree_key(cx, "space");
+            settle_tool_menu(cx);
+            assert!(panel.read_with(cx, |panel, _| panel.graph_context_menu.is_some()));
+            confirm_open_menu_item(cx, "Remove Last Ordered Operation");
             assert_eq!(
                 panel.read_with(cx, |panel, _| panel.ordered_operations.len()),
                 2
