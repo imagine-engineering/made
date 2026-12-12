@@ -3734,6 +3734,48 @@ impl NativeNodeServices {
     }
 }
 
+pub const MAX_PROGRESS_TEXT_BYTES: usize = 4096;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct NativeProgressText(String);
+
+impl TryFrom<String> for NativeProgressText {
+    type Error = NativeNodeContractError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::validate(&text)?;
+        Ok(Self(text))
+    }
+}
+
+impl NativeProgressText {
+    pub fn validate(text: &str) -> Result<(), NativeNodeContractError> {
+        if text.len() > MAX_PROGRESS_TEXT_BYTES {
+            return Err(NativeNodeContractError::InvalidText {
+                field: "progress text",
+            });
+        }
+        validate_workflow_text("progress text", text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn validate_node_id(node_id: &str) -> Result<(), NativeNodeContractError> {
+        validate_identifier("progress node", node_id)
+    }
+}
+
+pub trait NativeProgressSink: fmt::Debug + Send + Sync {
+    fn publish(
+        &self,
+        context: &NativeNodeContext,
+        text: NativeProgressText,
+    ) -> Result<(), NativeNodeFailure>;
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeNodeContext {
     pub prompt_id: PromptId,
@@ -3743,6 +3785,7 @@ pub struct NativeNodeContext {
     pub scratch: ScratchReservation,
     handle_store: Arc<dyn NativeHandleStore>,
     services: NativeNodeServices,
+    progress: Option<Arc<dyn NativeProgressSink>>,
 }
 
 impl NativeNodeContext {
@@ -3782,9 +3825,28 @@ impl NativeNodeContext {
             scratch,
             handle_store,
             services,
+            progress: None,
         };
         context.validate()?;
         Ok(context)
+    }
+
+    pub fn with_progress_sink(mut self, sink: Arc<dyn NativeProgressSink>) -> Self {
+        self.progress = Some(sink);
+        self
+    }
+
+    pub fn send_progress_text(&self, text: String) -> Result<(), NativeNodeFailure> {
+        let text = NativeProgressText::try_from(text).map_err(|error| NativeNodeFailure {
+            kind: NativeNodeFailureKind::Failure,
+            code: "invalid_progress_text".into(),
+            message: error.to_string(),
+            retryable: false,
+        })?;
+        if let Some(progress) = &self.progress {
+            progress.publish(self, text)?;
+        }
+        Ok(())
     }
 
     pub fn handle_store(&self) -> &dyn NativeHandleStore {

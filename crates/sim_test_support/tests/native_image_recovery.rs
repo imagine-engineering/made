@@ -734,10 +734,10 @@ fn record_progress(
                 .ok_or("worker progress referenced an unknown attempt")?;
             (state == AttemptState::Queued).then_some(AttemptEventKind::Started)
         }
-        NativeImageWorkerProgressKind::Progress { completed, total }
-        | NativeImageWorkerProgressKind::ImageSize {
-            completed, total, ..
-        } => {
+        NativeImageWorkerProgressKind::ProgressText { text } => {
+            Some(AttemptEventKind::ProgressText { text: text.clone() })
+        }
+        NativeImageWorkerProgressKind::Progress { completed, total } => {
             if let Some(node_id) = &progress.node_id {
                 match node_id.0.as_str() {
                     "1" => evidence.load_image_completed = true,

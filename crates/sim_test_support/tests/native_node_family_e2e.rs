@@ -10627,13 +10627,19 @@ fn task597_size_and_task614_scales_survive_replay_and_restart() -> Result<(), Bo
             .events
             .iter()
             .filter_map(|event| {
-                Some((
-                    event.node_id.as_ref()?,
-                    event.data.as_ref()?.get("image_size")?,
-                ))
+                let sim_runtime::AttemptEventKind::ProgressText { text } = &event.kind else {
+                    return None;
+                };
+                Some((event.node_id.as_ref()?, text.as_str()))
             })
             .collect::<Vec<_>>();
-        assert_eq!(progress, vec![(&NodeId::from("5"), &json!([304, 208, 1]))]);
+        assert_eq!(
+            progress,
+            vec![(
+                &NodeId::from("5"),
+                "width: 304, height: 208\n batch size: 1"
+            )]
+        );
         assert_eq!(
             result.report.ui_outputs.get(&NodeId::from("6")),
             Some(&json!({"text":["304"]}))
@@ -10691,14 +10697,26 @@ fn task597_size_and_task614_scales_survive_replay_and_restart() -> Result<(), Bo
             result.report.ui_outputs.get(&NodeId::from("6")),
             Some(&json!([{"text":["304"]},{"text":["256"]}]))
         );
-        assert_eq!(
-            result
-                .report
-                .events
-                .iter()
-                .find_map(|event| event.data.as_ref()?.get("image_size")),
-            Some(&json!([256, 256, 1]))
-        );
+        let texts = result
+            .report
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                sim_runtime::AttemptEventKind::ProgressText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if attempt == 0x59713 {
+            assert_eq!(
+                texts,
+                [
+                    "width: 304, height: 208\n batch size: 1",
+                    "width: 256, height: 256\n batch size: 1"
+                ]
+            );
+        } else {
+            assert_eq!(texts, ["width: 256, height: 256\n batch size: 1"]);
+        }
     }
     Ok(())
 }

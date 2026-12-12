@@ -90,6 +90,8 @@ pub struct AttemptPresentation {
     pub outputs: Vec<ExecutionOutput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub text_outputs: BTreeMap<NodeId, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub progress_text: BTreeMap<NodeId, sim_nodes::NativeProgressText>,
     pub failure: Option<ExecutionFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_reason: Option<String>,
@@ -120,6 +122,7 @@ impl AttemptPresentation {
             previews: Vec::new(),
             outputs: Vec::new(),
             text_outputs: BTreeMap::new(),
+            progress_text: BTreeMap::new(),
             failure: None,
             interrupted_reason: None,
             recovery_interruption_reason: None,
@@ -147,17 +150,17 @@ impl AttemptPresentation {
                 };
                 if let Some(node_id) = &event.node_id {
                     self.node_progress.insert(node_id.clone(), progress.clone());
-                    if let Some(size) = event.data.as_ref().and_then(|data| data.get("image_size"))
-                        && let Ok([width, height, batch]) =
-                            serde_json::from_value::<[u64; 3]>(size.clone())
-                    {
-                        self.text_outputs.insert(
-                            node_id.clone(),
-                            format!("width: {width}, height: {height}\n batch size: {batch}"),
-                        );
-                    }
                 }
                 self.progress = Some(progress);
+            }
+            AttemptEventKind::ProgressText { text } => {
+                if let Some(node_id) = &event.node_id {
+                    if text.as_str().is_empty() {
+                        self.progress_text.remove(node_id);
+                    } else {
+                        self.progress_text.insert(node_id.clone(), text.clone());
+                    }
+                }
             }
             AttemptEventKind::Preview { preview } => {
                 if let Some(existing) = self.previews.iter_mut().find(|current| {
@@ -243,6 +246,9 @@ impl AttemptPresentation {
             | AttemptEventKind::CancelRequested { .. }
             | AttemptEventKind::Cancelled => {}
         }
+        if !matches!(self.state, AttemptState::Running | AttemptState::Succeeded) {
+            self.progress_text.clear();
+        }
         self.apply_output_availability_overrides(record);
         if record.state.is_terminal() {
             self.acknowledged_state = None;
@@ -262,6 +268,7 @@ impl AttemptPresentation {
     fn acknowledge_cancelled(&mut self, record: &AttemptRecord) {
         self.acknowledged_state = None;
         self.state = AttemptState::Cancelled;
+        self.progress_text.clear();
         self.finished_at = record.finished_at;
         self.clear_transient_projection();
     }
@@ -500,6 +507,22 @@ struct ProfileExecutionState {
     source: ExecutionDataSource,
     status: ExecutionSnapshotStatus,
     recent_command_results: VecDeque<ExecutionCommandAck>,
+}
+
+fn validate_progress_node(
+    event: &AttemptEvent,
+    plan: Option<&CompiledPlan>,
+) -> Result<(), AttemptTransitionError> {
+    if matches!(event.kind, AttemptEventKind::ProgressText { .. })
+        && let Some(plan) = plan
+        && !event
+            .node_id
+            .as_ref()
+            .is_some_and(|id| plan.nodes.contains_key(id))
+    {
+        return Err(AttemptTransitionError::NodeMismatch);
+    }
+    Ok(())
 }
 
 impl ProfileExecutionState {
@@ -1543,6 +1566,7 @@ impl ExecutionPresentationService {
             .profiles
             .get(&event.profile_id)
             .ok_or(ExecutionPresentationError::UnknownProfile(event.profile_id))?;
+        validate_progress_node(event, profile.plans.get(&event.attempt_id))?;
         let mut history = profile.history.clone();
         history.apply(event.clone())?;
         Ok(())
@@ -1972,6 +1996,7 @@ impl ExecutionPresentationService {
             });
         }
         let profile = self.profile_mut(event.profile_id)?;
+        validate_progress_node(&event, profile.plans.get(&event.attempt_id))?;
         profile.history.apply(event.clone())?;
         if matches!(&event.kind, AttemptEventKind::Started) {
             profile
@@ -2276,6 +2301,9 @@ impl ExecutionPresentationService {
         }
         let mut history = ExecutionHistory::new(self.history_capacity)?;
         for record in merged_records {
+            for event in &record.events {
+                validate_progress_node(event, merged_plans.get(&record.attempt_id))?;
+            }
             history.insert(record)?;
         }
         let mut presentations = HashMap::new();
@@ -3472,54 +3500,82 @@ mod tests {
     }
 
     #[test]
-    fn image_size_progress_is_bounded_scoped_and_replayable()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn progress_text_is_bounded_scoped_and_replayable() -> Result<(), Box<dyn std::error::Error>> {
         let profile_id = profile(1);
-        let prompt_id = PromptId(Uuid::from_u128(597));
-        let attempt_id = AttemptId(Uuid::from_u128(598));
+        let prompt_id = PromptId(Uuid::from_u128(575));
+        let attempt_id = AttemptId(Uuid::from_u128(576));
         let mut record = AttemptRecord::queued(profile_id, prompt_id, attempt_id);
-        record.apply(event(
-            profile_id,
-            prompt_id,
-            attempt_id,
-            0,
-            None,
-            AttemptEventKind::Started,
-        ))?;
-        for (sequence, node, size) in [
-            (1, "size", serde_json::json!([3, 5, 2])),
-            (2, "unrelated", serde_json::json!([7, 8, "9"])),
-            (3, "malformed", serde_json::json!([1, 2, 3, 4])),
-        ] {
-            let mut progress = event(
-                profile_id,
-                prompt_id,
-                attempt_id,
-                sequence,
-                Some(NodeId::from(node)),
-                AttemptEventKind::Progress {
-                    completed: sequence,
-                    total: 3,
-                },
-            );
-            progress.data = Some(serde_json::json!({"image_size":size}));
-            record.apply(progress)?;
-        }
+        let make_event =
+            |sequence, kind| event(profile_id, prompt_id, attempt_id, sequence, None, kind);
+        let progress =
+            |sequence, node: &str, text: &str| -> Result<_, sim_nodes::NativeNodeContractError> {
+                let mut event = make_event(
+                    sequence,
+                    AttemptEventKind::ProgressText {
+                        text: text.to_owned().try_into()?,
+                    },
+                );
+                event.node_id = Some(NodeId::from(node));
+                Ok(event)
+            };
+        let boundary = "🟢".repeat(sim_nodes::MAX_PROGRESS_TEXT_BYTES / 4);
+        assert!(progress(1, "a", &format!("{boundary}!")).is_err());
+        assert!(progress(1, "a", "bad\0").is_err());
+        assert!(
+            serde_json::from_value::<AttemptEventKind>(
+                serde_json::json!({"kind":"progress_text","text":"bad\u{001b}"})
+            )
+            .is_err()
+        );
+        assert!(record.apply(progress(0, "a", "early")?).is_err());
+        record.apply(make_event(0, AttemptEventKind::Started))?;
+        record.apply(progress(1, "a", &boundary)?)?;
+        record.apply(progress(2, "b", "一")?)?;
+        record.apply(progress(3, "a", "準備中\n🐈")?)?;
+        record.apply(progress(4, "b", "")?)?;
+        assert_eq!(record.events.len(), 3);
         let expected = BTreeMap::from([(
-            NodeId::from("size"),
-            "width: 3, height: 5\n batch size: 2".to_owned(),
+            NodeId::from("a"),
+            sim_nodes::NativeProgressText::try_from("準備中\n🐈".to_owned())?,
         )]);
-        assert_eq!(reduce_record(&record).text_outputs, expected);
-        record.apply(event(
-            profile_id,
-            prompt_id,
-            attempt_id,
-            4,
-            None,
-            AttemptEventKind::Succeeded,
-        ))?;
+        assert_eq!(reduce_record(&record).progress_text, expected);
+        let before = record.clone();
+        let mut missing = progress(5, "a", "x")?;
+        missing.node_id = None;
+        let mut crossed = progress(5, "a", "x")?;
+        crossed.attempt_id = AttemptId(Uuid::from_u128(577));
+        for invalid in [
+            missing,
+            crossed,
+            progress(5, "bad\nnode", "x")?,
+            progress(4, "b", "x")?,
+            progress(6, "a", "x")?,
+        ] {
+            assert!(record.apply(invalid).is_err());
+            assert_eq!(record, before);
+        }
+        for end in [
+            AttemptEventKind::CancelRequested {
+                reason: "stop".into(),
+                interrupt: true,
+            },
+            AttemptEventKind::Interrupted {
+                reason: "worker lost".into(),
+            },
+        ] {
+            let mut stopped = record.clone();
+            stopped.apply(make_event(5, end))?;
+            assert!(reduce_record(&stopped).progress_text.is_empty());
+            assert!(stopped.apply(progress(6, "a", "late")?).is_err());
+        }
+        record.apply(make_event(5, AttemptEventKind::Succeeded))?;
+        assert!(record.apply(progress(6, "a", "late")?).is_err());
         let restored: AttemptRecord = serde_json::from_slice(&serde_json::to_vec(&record)?)?;
-        assert_eq!(reduce_record(&restored).text_outputs, expected);
+        assert_eq!(reduce_record(&restored).progress_text, expected);
+        let mut retry =
+            AttemptRecord::queued(profile_id, prompt_id, AttemptId(Uuid::from_u128(577)));
+        assert!(retry.apply(progress(0, "a", "late")?).is_err());
+        assert!(reduce_record(&retry).progress_text.is_empty());
         Ok(())
     }
 

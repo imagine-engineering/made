@@ -594,6 +594,8 @@ impl CacheKey {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CacheEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_text: Option<sim_nodes::NativeProgressText>,
     pub outputs: Vec<NativeValue>,
     pub ui: Option<Value>,
 }
@@ -881,6 +883,7 @@ pub(crate) mod tests {
         cache.insert(
             first.clone(),
             CacheEntry {
+                progress_text: None,
                 outputs: vec![native(json!(1))],
                 ui: None,
             },
@@ -888,6 +891,7 @@ pub(crate) mod tests {
         cache.insert(
             second.clone(),
             CacheEntry {
+                progress_text: None,
                 outputs: vec![native(json!(2))],
                 ui: None,
             },
@@ -896,6 +900,7 @@ pub(crate) mod tests {
         cache.insert(
             third.clone(),
             CacheEntry {
+                progress_text: None,
                 outputs: vec![native(json!(3))],
                 ui: None,
             },
@@ -1033,6 +1038,7 @@ pub(crate) mod tests {
 
         let mut cache = NativeCache::new(1)?;
         let first_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![native(json!("first"))],
             ui: None,
         };
@@ -1041,6 +1047,7 @@ pub(crate) mod tests {
         assert!(cache.insert(
             changed.clone(),
             CacheEntry {
+                progress_text: None,
                 outputs: vec![native(json!("changed"))],
                 ui: None,
             },

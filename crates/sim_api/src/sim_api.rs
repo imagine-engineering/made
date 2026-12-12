@@ -448,6 +448,7 @@ fn native_reconnect_projection(
         .try_into()
         .map_err(|_| NativeApiHostError::Runtime("queue size cannot fit the wire schema".into()))?;
     let mut current_execution = Vec::new();
+    let mut progress_text = Vec::new();
     let mut history_reconciliation = Vec::new();
     for attempt in snapshot
         .attempts
@@ -488,6 +489,14 @@ fn native_reconnect_projection(
                     }),
                     association: association(Some(node_id.clone())),
                 });
+            }
+            if attempt.state == sim_runtime::AttemptState::Running {
+                progress_text.extend(attempt.progress_text.iter().map(|(node, text)| {
+                    ReconnectProgressText {
+                        association: association(Some(node.0.clone())),
+                        text: text.clone(),
+                    }
+                }));
             }
             let nodes = attempt
                 .node_progress
@@ -593,6 +602,7 @@ fn native_reconnect_projection(
     Ok(ReconnectProjection {
         queue_remaining,
         current_execution,
+        progress_text,
         history_reconciliation,
     })
 }
@@ -1421,6 +1431,28 @@ where
                 "execution_start",
                 json!({"prompt_id": prompt_id, "timestamp": timestamp}),
             ),
+            sim_runtime::AttemptEventKind::ProgressText { text } => {
+                let Some(target) = client_target else {
+                    return Ok(Vec::new());
+                };
+                let node = node_id.ok_or_else(|| {
+                    NativeApiHostError::WebSocket(
+                        "progress text requires a canonical node identity".into(),
+                    )
+                })?;
+                self.websocket
+                    .lock()
+                    .map_err(|_| NativeApiHostError::StateUnavailable)?
+                    .publish_text(
+                        wire_sequence,
+                        &node,
+                        text.as_str().as_bytes(),
+                        target,
+                        association,
+                    )
+                    .map(|report| vec![report])
+                    .map_err(NativeApiHostError::from_websocket)
+            }
             sim_runtime::AttemptEventKind::Progress { completed, total } => {
                 let Some(target) = client_target.clone() else {
                     return Ok(Vec::new());
@@ -2743,8 +2775,50 @@ pub(crate) mod tests {
             bridged,
             "runtime event was not bridged to the native WebSocket client"
         );
+        let progress = |value: &str| -> Result<_, Box<dyn Error>> {
+            let events = smol::block_on(presentation.apply_actuator_event_batch_durable(
+                profile_id,
+                prompt_id,
+                attempt_id,
+                &[sim_runtime::ExecutionActuatorEventInput {
+                    node_id: Some(sim_types::NodeId::from("1")),
+                    kind: sim_runtime::AttemptEventKind::ProgressText {
+                        text: value.to_owned().try_into()?,
+                    },
+                    data: None,
+                    at,
+                }],
+            ))?;
+            for event in events {
+                event_bus.publish(event)?;
+            }
+            Ok(())
+        };
+        progress("first")?;
+        progress("二 🟢")?;
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            received.extend(
+                host.drain_websocket(&client_id)?
+                    .into_iter()
+                    .filter(|message| message.event_type == "TEXT"),
+            );
+            if received.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let [first, last] = received.as_slice() else {
+            return Err("expected two live text frames".into());
+        };
+        assert_eq!(first.payload, b"\x00\x00\x00\x03\x00\x00\x00\x011first");
+        assert_eq!(
+            last.payload,
+            encode_text_message("1", "二 🟢".as_bytes(), 1024)?
+        );
+        assert_eq!(last.association.attempt_id, Some(attempt_id.0.to_string()));
         let snapshot = presentation.snapshot(profile_id)?;
-        assert_eq!(snapshot.attempts[0].canonical_event_count, 1);
+        assert_eq!(snapshot.attempts[0].canonical_event_count, 3);
         assert!(host.disconnect_websocket(&client_id)?);
         let reconnect_projection = runtime
             .server_config("127.0.0.1:0".parse()?)
@@ -2764,6 +2838,16 @@ pub(crate) mod tests {
                 .any(|message| message.event_type == "execution_start"),
             "reconnect did not project the client's in-flight execution"
         );
+        let texts = reconciled
+            .iter()
+            .filter(|message| message.event_type == "TEXT")
+            .collect::<Vec<_>>();
+        let [replayed] = texts.as_slice() else {
+            return Err("reconnect must include only the latest text".into());
+        };
+        assert_eq!(replayed.payload, last.payload);
+        assert_eq!(replayed.association, last.association);
+        assert_eq!(replayed.source_sequence, None);
         let unrelated_requested_client_id = ClientId::new("other-native-client")?;
         let unrelated_client_id = host.connect_websocket_projected(
             unrelated_requested_client_id,
@@ -2778,6 +2862,12 @@ pub(crate) mod tests {
                 .map(|message| message.event_type.as_str())
                 .collect::<Vec<_>>(),
             vec!["status"]
+        );
+        progress("")?;
+        assert!(
+            native_reconnect_projection(&presentation, profile_id, &client_id)?
+                .progress_text
+                .is_empty()
         );
         assert!(host.disconnect_websocket(&reconnected_client_id)?);
         assert!(host.disconnect_websocket(&unrelated_client_id)?);

@@ -2413,13 +2413,18 @@ fn render_node(
                 )
         })
         .collect::<Vec<_>>();
-    let text_output = execution
-        .filter(|_| matches!(node.type_identifier.as_str(), "PreviewAny" | "GetImageSize"))
-        .and_then(|attempt| {
-            attempt
-                .text_outputs
-                .get(&sim_types::NodeId(node.identifier.text()))
-        });
+    let text_output = execution.and_then(|attempt| {
+        let node_id = sim_types::NodeId(node.identifier.text());
+        if node.type_identifier == "PreviewAny"
+            && let Some(text) = attempt.text_outputs.get(&node_id)
+        {
+            return Some(text.as_str());
+        }
+        attempt
+            .progress_text
+            .get(&node_id)
+            .map(sim_runtime::NativeProgressText::as_str)
+    });
     let body = if node.collapsed {
         div().into_any_element()
     } else {
@@ -2485,8 +2490,10 @@ fn render_node(
                         .role(Role::Status)
                         .aria_label(if node.type_identifier == "GetImageSize" {
                             format!("Image size: {text}")
-                        } else {
+                        } else if node.type_identifier == "PreviewAny" {
                             format!("Preview as Text: {text}")
+                        } else {
+                            format!("Progress: {text}")
                         })
                         .bg(rgb(0x20242c))
                         .rounded_sm()
@@ -2500,7 +2507,7 @@ fn render_node(
                                     let identifier = node.identifier.text();
                                     move || format!("SIM-TEXT-CONTENT-{identifier}")
                                 })
-                                .child(text.clone()),
+                                .child(text.to_owned()),
                         ),
                 )
             })

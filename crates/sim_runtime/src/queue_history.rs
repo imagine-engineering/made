@@ -513,6 +513,9 @@ impl ExecutionFailure {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttemptEventKind {
     Started,
+    ProgressText {
+        text: sim_nodes::NativeProgressText,
+    },
     Progress {
         completed: u64,
         total: u64,
@@ -875,7 +878,9 @@ impl AttemptRecord {
             let compactable = self.events.iter().position(|current| {
                 matches!(
                     &current.kind,
-                    AttemptEventKind::Progress { .. } | AttemptEventKind::CacheHit
+                    AttemptEventKind::Progress { .. }
+                        | AttemptEventKind::ProgressText { .. }
+                        | AttemptEventKind::CacheHit
                 )
             });
             if let Some(index) = compactable {
@@ -897,7 +902,8 @@ fn preview_identity(preview: &ExecutionPreview) -> (&NodeId, Option<u64>, Option
 
 fn events_share_projection(current: &AttemptEvent, incoming: &AttemptEvent) -> bool {
     match (&current.kind, &incoming.kind) {
-        (AttemptEventKind::Progress { .. }, AttemptEventKind::Progress { .. }) => {
+        (AttemptEventKind::ProgressText { .. }, AttemptEventKind::ProgressText { .. })
+        | (AttemptEventKind::Progress { .. }, AttemptEventKind::Progress { .. }) => {
             current.node_id == incoming.node_id
         }
         (
@@ -915,6 +921,14 @@ fn events_share_projection(current: &AttemptEvent, incoming: &AttemptEvent) -> b
 
 fn validate_event_payload(event: &AttemptEvent) -> Result<(), AttemptTransitionError> {
     match &event.kind {
+        AttemptEventKind::ProgressText { .. } => {
+            let node = event
+                .node_id
+                .as_ref()
+                .ok_or(AttemptTransitionError::NodeMismatch)?;
+            sim_nodes::NativeProgressText::validate_node_id(&node.0)
+                .map_err(|_| AttemptTransitionError::NodeMismatch)?;
+        }
         AttemptEventKind::Progress { completed, total } => {
             if *total == 0 || completed > total {
                 return Err(AttemptTransitionError::InvalidProgress {
@@ -970,7 +984,8 @@ fn next_state(
         (AttemptState::Queued, AttemptEventKind::RecoveryInterrupted { .. }) => {
             AttemptState::Interrupted
         }
-        (AttemptState::Running, AttemptEventKind::Progress { .. })
+        (AttemptState::Running, AttemptEventKind::ProgressText { .. })
+        | (AttemptState::Running, AttemptEventKind::Progress { .. })
         | (AttemptState::Running, AttemptEventKind::Preview { .. })
         | (AttemptState::Running, AttemptEventKind::CacheHit)
         | (AttemptState::Running, AttemptEventKind::OutputPrepared { .. })
@@ -1010,6 +1025,7 @@ fn next_state(
 fn event_name(event: &AttemptEventKind) -> &'static str {
     match event {
         AttemptEventKind::Started => "started",
+        AttemptEventKind::ProgressText { .. } => "progress_text",
         AttemptEventKind::Progress { .. } => "progress",
         AttemptEventKind::Preview { .. } => "preview",
         AttemptEventKind::CacheHit => "cache_hit",
@@ -1943,6 +1959,7 @@ mod tests {
         cache.insert(
             key.clone(),
             CacheEntry {
+                progress_text: None,
                 outputs: vec![NativeValue::Primitive {
                     value: sim_nodes::NativePrimitive::Integer(3),
                 }],

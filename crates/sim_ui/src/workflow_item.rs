@@ -310,6 +310,7 @@ impl GraphWorkspaceItem {
                         attempt.progress = None;
                         attempt.node_progress.clear();
                         attempt.text_outputs.clear();
+                        attempt.progress_text.clear();
                         attempt.preview = None;
                         attempt.previews.clear();
                     }

@@ -2389,14 +2389,31 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
             ExecutionSnapshotStatus::Ready,
         )
         .expect("preview profile");
-    acknowledge_queue(
-        &mut service,
-        profile_id,
-        prompt_id,
-        attempt_id,
-        request(679),
-    )
-    .expect("queue preview");
+    let submission=serde_json::from_value(json!({
+        "prompt_id":prompt_id,
+        "prompt":{
+            "image":{"class_type":"EmptyImage","inputs":{"width":304,"height":208,"batch_size":1,"color":0}},
+            "size":{"class_type":"GetImageSize","inputs":{"image":["image",0]}},
+            "preview":{"class_type":"PreviewAny","inputs":{"source":["size",0]}}
+        }
+    })).expect("preview prompt");
+    let plan =
+        sim_runtime::compile_generated_native_prompt(submission, None).expect("preview plan");
+    service
+        .dispatch(
+            ExecutionControlCommand {
+                request_id: request(679),
+                profile_id,
+                expected_revision: None,
+                kind: ExecutionControlCommandKind::Queue {
+                    plan,
+                    priority: 0,
+                    front: false,
+                },
+            },
+            &AcceptingExecutionActuator,
+        )
+        .expect("queue preview");
     service
         .apply_event(event(
             profile_id,
@@ -2407,18 +2424,22 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
             AttemptEventKind::Started,
         ))
         .expect("start preview");
-    let mut size_progress = event(
+    let size_progress = event(
         profile_id,
         prompt_id,
         attempt_id,
         1,
         Some(NodeId::from("size")),
-        AttemptEventKind::Progress {
-            completed: 1,
-            total: 2,
+        AttemptEventKind::ProgressText {
+            text: "width: 304, height: 208\n batch size: 1"
+                .to_owned()
+                .try_into()
+                .expect("bounded size"),
         },
     );
-    size_progress.data = Some(json!({"image_size":[304,208,1]}));
+    let mut unknown = size_progress.clone();
+    unknown.node_id = Some(NodeId::from("unknown"));
+    assert!(service.apply_event(unknown).is_err());
     service
         .apply_event(size_progress)
         .expect("image size progress");

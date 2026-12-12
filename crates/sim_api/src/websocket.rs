@@ -699,8 +699,15 @@ pub struct ReconnectJsonEvent {
     pub association: EventAssociation,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReconnectProgressText {
+    pub association: EventAssociation,
+    pub text: sim_runtime::NativeProgressText,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconnectProjection {
+    pub progress_text: Vec<ReconnectProgressText>,
     pub queue_remaining: u64,
     pub current_execution: Vec<ReconnectJsonEvent>,
     pub history_reconciliation: Vec<ReconnectJsonEvent>,
@@ -1130,6 +1137,31 @@ impl NativeWebSocketEventBus {
                     event.association,
                 )?)?;
             }
+            for event in projection.progress_text {
+                let node = event
+                    .association
+                    .node_id
+                    .as_deref()
+                    .ok_or(WebSocketContractError::AssociationMismatch)?;
+                validate_text_association(&event.association, node)?;
+                let payload = encode_text_message(
+                    node,
+                    event.text.as_str().as_bytes(),
+                    self.limits.max_message_bytes,
+                )?;
+                let delivery_sequence = self.take_delivery_sequence();
+                require_reconnect_queue_space(self.enqueue_for_client(
+                    &client_id,
+                    OutboundMessage {
+                        delivery_sequence,
+                        source_sequence: None,
+                        event_type: "TEXT".into(),
+                        wire_kind: OutboundWireKind::Binary,
+                        payload,
+                        association: event.association,
+                    },
+                )?)?;
+            }
             Ok(())
         })();
         if let Err(error) = connection_result {
@@ -1420,9 +1452,7 @@ impl NativeWebSocketEventBus {
         association: EventAssociation,
     ) -> Result<PublishReport, WebSocketContractError> {
         self.ensure_publishing(sequence)?;
-        if association.node_id.as_deref() != Some(node_id) {
-            return Err(WebSocketContractError::AssociationMismatch);
-        }
+        validate_text_association(&association, node_id)?;
         let sequence_scope = SourceSequenceScope::new(NativeEventSource::Runtime, &association);
         let disposition = self.sequence_disposition(&sequence_scope, sequence);
         if disposition != PublishDisposition::Published {
@@ -1881,7 +1911,7 @@ fn validate_event_target(
 fn is_coalescible(event_type: &str) -> bool {
     matches!(
         event_type,
-        "status" | "executing" | "progress" | "progress_state" | "assets.seed.progress"
+        "status" | "executing" | "progress" | "progress_state" | "TEXT" | "assets.seed.progress"
     )
 }
 
@@ -2310,14 +2340,34 @@ pub fn encode_preview_with_metadata(
     Ok(message)
 }
 
+fn validate_text_association(
+    association: &EventAssociation,
+    node_id: &str,
+) -> Result<(), WebSocketContractError> {
+    if association.node_id.as_deref() != Some(node_id)
+        || association.prompt_id.as_deref().is_none_or(str::is_empty)
+        || association.attempt_id.as_deref().is_none_or(str::is_empty)
+    {
+        return Err(WebSocketContractError::AssociationMismatch);
+    }
+    Ok(())
+}
+
+fn validate_progress_text(node_id: &str, bytes: &[u8]) -> Result<(), WebSocketContractError> {
+    sim_runtime::NativeProgressText::validate_node_id(node_id)
+        .map_err(|_| invalid_payload("TEXT", "invalid node identity"))?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_payload("TEXT", "progress text is not UTF-8"))?;
+    sim_runtime::NativeProgressText::validate(text)
+        .map_err(|_| invalid_payload("TEXT", "invalid or oversized progress text"))
+}
+
 pub fn encode_text_message(
     node_id: &str,
     text: &[u8],
     max_message_bytes: usize,
 ) -> Result<Vec<u8>, WebSocketContractError> {
-    if node_id.is_empty() {
-        return Err(invalid_payload("TEXT", "node_id cannot be empty"));
-    }
+    validate_progress_text(node_id, text)?;
     let node_id_length = u32::try_from(node_id.len())
         .map_err(|_| WebSocketContractError::MalformedBinary("node_id is too large".into()))?;
     let message_length = 8usize
@@ -2399,6 +2449,7 @@ fn decode_text(bytes: &[u8]) -> Result<DecodedBinaryMessage, WebSocketContractEr
             "node id cannot be empty".into(),
         ));
     }
+    validate_progress_text(node_id, &bytes[text_start..])?;
     Ok(DecodedBinaryMessage::Text {
         node_id: node_id.into(),
         text: bytes[text_start..].to_vec(),
@@ -3356,6 +3407,10 @@ pub(crate) mod tests {
             client.clone(),
             ReconnectProjection {
                 queue_remaining: 2,
+                progress_text: vec![ReconnectProgressText {
+                    association: association("p", "4"),
+                    text: "準備中".to_owned().try_into().expect("bounded text"),
+                }],
                 current_execution: vec![ReconnectJsonEvent {
                     event_type: "executing".into(),
                     data: json!({"node":"4","display_node":"4","prompt_id":"p"}),
@@ -3375,7 +3430,13 @@ pub(crate) mod tests {
                 .iter()
                 .map(|message| message.event_type.as_str())
                 .collect::<Vec<_>>(),
-            ["status", "executing", "executed"]
+            ["status", "executing", "executed", "TEXT"]
+        );
+        let last = messages.last().expect("progress");
+        assert_eq!(last.source_sequence, None);
+        assert_eq!(
+            last.payload,
+            encode_text_message("4", "準備中".as_bytes(), 1024).expect("encode")
         );
         let stale = bus
             .publish_json(NativeJsonEvent {
@@ -3573,6 +3634,74 @@ pub(crate) mod tests {
         ]
         .concat();
         assert!(decode_binary_message(&mismatch, 1024).is_err());
+    }
+
+    #[test]
+    fn text_progress_validates_before_sequencing_and_coalesces_by_attempt_and_node()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut bus = NativeWebSocketEventBus::new(WebSocketLimits {
+            max_queued_messages_per_client: 2,
+            ..WebSocketLimits::default()
+        })?;
+        let client = test_client("text");
+        bus.connect(client.clone(), ReconnectProjection::default())?;
+        bus.drain_client(&client)?;
+        let target = EventTarget::Client(client.clone());
+        let publish = |bus: &mut NativeWebSocketEventBus, sequence, node: &str, text: &[u8]| {
+            bus.publish_text(sequence, node, text, target.clone(), association("p", node))
+        };
+        for invalid in [
+            b"x\0".as_slice(),
+            &[0xff],
+            &vec![b'x'; sim_runtime::MAX_PROGRESS_TEXT_BYTES + 1],
+        ] {
+            assert!(publish(&mut bus, 1, "a", invalid).is_err());
+        }
+        assert!(
+            bus.publish_text(1, "a", b"x", target.clone(), association("p", "b"))
+                .is_err()
+        );
+        assert_eq!(publish(&mut bus, 1, "a", b"hello")?.delivered_clients, 1);
+        assert_eq!(publish(&mut bus, 2, "節", b"other")?.delivered_clients, 1);
+        assert_eq!(publish(&mut bus, 3, "a", b"")?.delivered_clients, 1);
+        assert_eq!(
+            publish(&mut bus, 3, "a", b"duplicate")?.disposition,
+            PublishDisposition::Duplicate
+        );
+        let messages = bus.drain_client(&client)?;
+        let [other, clear] = messages.as_slice() else {
+            return Err("expected separate nodes".into());
+        };
+        assert_eq!(
+            other.payload,
+            [
+                3u32.to_be_bytes().as_slice(),
+                &3u32.to_be_bytes(),
+                "節other".as_bytes()
+            ]
+            .concat()
+        );
+        assert_eq!(clear.payload, encode_text_message("a", b"", 64)?);
+        bus.publish_json(NativeJsonEvent {
+            sequence: 4,
+            event_type: "execution_success".into(),
+            data: json!({"prompt_id":"p","timestamp":1}),
+            target: target.clone(),
+            source: NativeEventSource::Runtime,
+            association: association("p", "a"),
+        })?;
+        assert_eq!(
+            publish(&mut bus, 5, "a", b"late")?.disposition,
+            PublishDisposition::Stale
+        );
+        let mut retry = association("p", "a");
+        retry.attempt_id = Some("attempt-2".into());
+        assert_eq!(
+            bus.publish_text(1, "a", b"retry", target, retry)?
+                .delivered_clients,
+            1
+        );
+        Ok(())
     }
 
     #[test]

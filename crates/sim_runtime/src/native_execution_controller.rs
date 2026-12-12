@@ -3196,19 +3196,10 @@ pub struct NativeImageWorkerProgress {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum NativeImageWorkerProgressKind {
     Started,
-    Progress {
-        completed: u64,
-        total: u64,
-    },
+    Progress { completed: u64, total: u64 },
     CacheHit,
-    OutputPrepared {
-        transaction_id: Uuid,
-    },
-    ImageSize {
-        completed: u64,
-        total: u64,
-        dimensions: [u64; 3],
-    },
+    OutputPrepared { transaction_id: Uuid },
+    ProgressText { text: sim_nodes::NativeProgressText },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15968,6 +15959,7 @@ struct ActiveNativeExecution {
     model_training_reconstruction: BTreeMap<NodeId, PersistedNativeModelTrainingEvidence>,
     native_audio_reconstruction: BTreeMap<NodeId, crate::persistence::PersistedNativeAudioEvidence>,
     output_proposals: BTreeMap<Uuid, NativeImageOutputProposal>,
+    last_worker_sequence: Option<u64>,
     output_proposal_bytes: usize,
 }
 
@@ -18163,6 +18155,7 @@ impl NativeControllerState {
                 model_training_reconstruction,
                 native_audio_reconstruction,
                 output_proposals: BTreeMap::new(),
+                last_worker_sequence: None,
                 output_proposal_bytes: 0,
             });
             if let Err(error) = self.publish_kind(
@@ -18442,6 +18435,17 @@ impl NativeControllerState {
         };
         match decode_native_image_worker_event(&event)? {
             NativeImageWorkerEvent::Progress { progress } => {
+                if matches!(
+                    progress.kind,
+                    NativeImageWorkerProgressKind::ProgressText { .. }
+                ) && (envelope.profile_id != progress.profile_id
+                    || envelope.attempt_id != Some(progress.attempt_id)
+                    || envelope.prompt_id != Some(progress.prompt_id))
+                {
+                    return Err(NativeImageRuntimeError::WorkerEvent(
+                        "progress text belongs to another worker execution".into(),
+                    ));
+                }
                 self.publish_worker_progress(progress)?;
             }
             NativeImageWorkerEvent::Completed { result } => {
@@ -18975,20 +18979,25 @@ impl NativeControllerState {
             if progress.profile_id != active.profile_id
                 || progress.prompt_id != active.prompt_id
                 || progress.attempt_id != active.attempt_id
+                || active
+                    .last_worker_sequence
+                    .is_some_and(|last| progress.sequence <= last)
+                || (matches!(
+                    progress.kind,
+                    NativeImageWorkerProgressKind::ProgressText { .. }
+                ) && (active.cancellation.is_cancelled()
+                    || !progress
+                        .node_id
+                        .as_ref()
+                        .is_some_and(|id| active.node_ids.contains(&id.0))))
             {
                 return Ok(());
             }
             (active.profile_id, active.prompt_id, active.attempt_id)
         };
-        let mut data = None;
         let kind = match progress.kind {
-            NativeImageWorkerProgressKind::ImageSize {
-                completed,
-                total,
-                dimensions,
-            } => {
-                data = Some(json!({"image_size": dimensions}));
-                AttemptEventKind::Progress { completed, total }
+            NativeImageWorkerProgressKind::ProgressText { text } => {
+                AttemptEventKind::ProgressText { text }
             }
             NativeImageWorkerProgressKind::Started => AttemptEventKind::Started,
             NativeImageWorkerProgressKind::Progress { completed, total } => {
@@ -18999,17 +19008,20 @@ impl NativeControllerState {
                 AttemptEventKind::OutputPrepared { transaction_id }
             }
         };
-        if matches!(kind, AttemptEventKind::Started) {
-            return Ok(());
+        if !matches!(kind, AttemptEventKind::Started) {
+            self.publish_kind(
+                profile_id,
+                prompt_id,
+                attempt_id,
+                progress.node_id,
+                kind,
+                None,
+            )?;
         }
-        self.publish_kind(
-            profile_id,
-            prompt_id,
-            attempt_id,
-            progress.node_id,
-            kind,
-            data,
-        )
+        if let Some(active) = self.active.as_mut() {
+            active.last_worker_sequence = Some(progress.sequence);
+        }
+        Ok(())
     }
 
     async fn recover_worker(
@@ -20021,6 +20033,7 @@ mod tests {
             conditioning_control_reconstruction: BTreeMap::new(),
             native_audio_reconstruction: BTreeMap::new(),
             output_proposals: BTreeMap::new(),
+            last_worker_sequence: None,
             output_proposal_bytes: 0,
         };
         let context = sim_types::WorkerModelSourceContext {
@@ -20288,6 +20301,7 @@ mod tests {
             conditioning_control_reconstruction: BTreeMap::new(),
             native_audio_reconstruction: BTreeMap::new(),
             output_proposals: BTreeMap::new(),
+            last_worker_sequence: None,
             output_proposal_bytes: 0,
         };
         let cancellation = CancellationToken::default();
@@ -21812,6 +21826,7 @@ mod tests {
         cache.insert(
             canonical.clone(),
             crate::CacheEntry {
+                progress_text: None,
                 outputs: vec![native(json!("latent"))],
                 ui: None,
             },
@@ -25590,7 +25605,7 @@ mod tests {
                 cancellation: lease.cancellation,
                 compiled_plan_sha256: "0".repeat(64),
                 provider_nodes: BTreeMap::new(),
-                node_ids: BTreeSet::new(),
+                node_ids: plan.nodes.keys().map(|node| node.0.clone()).collect(),
                 model_source_binding: fixture_model_source_binding(),
                 model_resource_reconstruction: BTreeMap::new(),
                 model_transform_reconstruction: BTreeMap::new(),
@@ -25598,6 +25613,7 @@ mod tests {
                 conditioning_control_reconstruction: BTreeMap::new(),
                 native_audio_reconstruction: BTreeMap::new(),
                 output_proposals: BTreeMap::new(),
+                last_worker_sequence: None,
                 output_proposal_bytes: 0,
             }),
             output_committer,
@@ -25613,13 +25629,60 @@ mod tests {
             previous_handle_store_identity: None,
         };
 
+        let text: sim_nodes::NativeProgressText = "100 🟩".to_owned().try_into()?;
+        let progress = NativeImageWorkerProgress {
+            profile_id,
+            prompt_id: plan.prompt_id,
+            attempt_id,
+            sequence: 1,
+            node_id: Some(NodeId::from("1")),
+            kind: NativeImageWorkerProgressKind::ProgressText { text: text.clone() },
+        };
+        let encoded = postcard::to_stdvec(&NativeImageWorkerEvent::Progress { progress })?;
+        let NativeImageWorkerEvent::Progress { progress } =
+            decode_native_image_worker_event(&encoded)?
+        else {
+            return Err("expected progress".into());
+        };
+        state.publish_worker_progress(NativeImageWorkerProgress {
+            attempt_id: AttemptId(Uuid::from_u128(575)),
+            ..progress.clone()
+        })?;
+        state.publish_worker_progress(NativeImageWorkerProgress {
+            node_id: Some(NodeId::from("unknown")),
+            ..progress.clone()
+        })?;
+        assert!(events.try_recv().is_err());
+        state.publish_worker_progress(progress.clone())?;
+        assert_eq!(
+            events.try_recv()?.kind,
+            AttemptEventKind::ProgressText { text: text.clone() }
+        );
+        state.publish_worker_progress(progress.clone())?;
+        state.publish_worker_progress(NativeImageWorkerProgress {
+            sequence: 0,
+            ..progress.clone()
+        })?;
+        assert!(events.try_recv().is_err());
+        let snapshot = presentation.snapshot(profile_id)?;
+        assert_eq!(
+            snapshot
+                .attempts
+                .first()
+                .and_then(|attempt| attempt.progress_text.get(&NodeId::from("1"))),
+            Some(&text)
+        );
         smol::block_on(state.recover_worker(RuntimeSupervisorError::ChannelClosed))?;
+        state.publish_worker_progress(NativeImageWorkerProgress {
+            sequence: 2,
+            ..progress
+        })?;
         assert!(state.active.is_none());
         let event = events.try_recv()?;
         assert_eq!(event.profile_id, profile_id);
         assert_eq!(event.prompt_id, plan.prompt_id);
         assert_eq!(event.attempt_id, attempt_id);
-        assert_eq!(event.sequence, 1);
+        assert_eq!(event.sequence, 2);
         assert_eq!(
             event.kind,
             AttemptEventKind::RecoveryInterrupted {
@@ -25638,8 +25701,9 @@ mod tests {
             .find(|attempt| attempt.attempt_id == attempt_id)
             .ok_or("shared presentation omitted interrupted attempt")?;
         assert_eq!(attempt.state, AttemptState::Interrupted);
-        assert_eq!(attempt.last_sequence, Some(1));
-        assert_eq!(attempt.canonical_event_count, 2);
+        assert_eq!(attempt.last_sequence, Some(2));
+        assert_eq!(attempt.canonical_event_count, 3);
+        assert!(attempt.progress_text.is_empty());
         assert_eq!(
             attempt.recovery_interruption_reason,
             Some(crate::ExecutionRecoveryInterruptionReason::RuntimeRestart)
@@ -25731,6 +25795,7 @@ mod tests {
                 conditioning_control_reconstruction: BTreeMap::new(),
                 native_audio_reconstruction: BTreeMap::new(),
                 output_proposals: BTreeMap::new(),
+                last_worker_sequence: None,
                 output_proposal_bytes: 0,
             }),
             input_authorization: authorize_native_input_reader(&roots.profile_id)?,
@@ -25908,6 +25973,7 @@ mod tests {
                 conditioning_control_reconstruction: BTreeMap::new(),
                 native_audio_reconstruction: BTreeMap::new(),
                 output_proposals: BTreeMap::from([(proposal_id, proposal)]),
+                last_worker_sequence: None,
                 output_proposal_bytes: 1,
             }),
             input_authorization: authorize_native_input_reader(&roots.profile_id)?,
@@ -26038,6 +26104,7 @@ mod tests {
                 conditioning_control_reconstruction: BTreeMap::new(),
                 native_audio_reconstruction: BTreeMap::new(),
                 output_proposals: BTreeMap::new(),
+                last_worker_sequence: None,
                 output_proposal_bytes: 0,
             }),
             provider_streams: ProviderRuntimeStreamService::new(),

@@ -169,6 +169,9 @@ impl NativeNode for ImageNode {
                     let (batch, height, width, _) = image
                         .dimensions()
                         .map_err(|error| invalid_inputs(error.to_string()))?;
+                    context.send_progress_text(format!(
+                        "width: {width}, height: {height}\n batch size: {batch}"
+                    ))?;
                     Ok(NativeNodeOutcome::Values {
                         outputs: [width, height, batch]
                             .into_iter()

@@ -4516,7 +4516,7 @@ impl ExecutionEngine {
                 state: AttemptState::Succeeded,
                 outputs: state.outputs,
                 ui_outputs: state.ui_outputs,
-                events: state.events,
+                events: std::mem::take(&mut state.events.lock().events),
                 cache_hits: state.cache_hits,
                 error: (!state.diagnostics.is_empty()).then(|| state.diagnostics.join("; ")),
                 handle_lease: report_handle_lease,
@@ -4560,7 +4560,7 @@ impl ExecutionEngine {
                     state: terminal_state,
                     outputs: BTreeMap::new(),
                     ui_outputs: BTreeMap::new(),
-                    events: state.events,
+                    events: std::mem::take(&mut state.events.lock().events),
                     cache_hits: state.cache_hits,
                     error: Some(error_message),
                     handle_lease: None,
@@ -4858,6 +4858,13 @@ impl ExecutionEngine {
                         Some(node_id.clone()),
                         AttemptEventKind::CacheHit,
                     )?;
+                    if let Some(text) = entry.progress_text {
+                        state.emit(
+                            self.event_bus.as_ref(),
+                            Some(node_id.clone()),
+                            AttemptEventKind::ProgressText { text },
+                        )?;
+                    }
                     state.outputs.insert(node_id.clone(), entry.outputs.clone());
                     if let Some(ui) = entry.ui {
                         state.ui_outputs.insert(node_id.clone(), ui);
@@ -4963,6 +4970,7 @@ impl ExecutionEngine {
             state.pending_cache_entries.push((
                 cache_key,
                 CacheEntry {
+                    progress_text: state.events.lock().latest.get(node_id).cloned(),
                     outputs: outputs.clone(),
                     ui: ui.clone(),
                 },
@@ -5116,7 +5124,17 @@ impl ExecutionEngine {
         }
         let node_id = context.node_id.clone();
         let handle_checkpoint = state.handle_store.checkpoint();
+        let scope = ProgressScope(Arc::new(ScopedProgress {
+            node_id: node_id.clone(),
+            cancellation: state.cancellation.clone(),
+            active: Mutex::new(Some(ProgressTarget {
+                events: state.events.clone(),
+                bus: self.event_bus.clone(),
+            })),
+        }));
+        let context = context.with_progress_sink(scope.0.clone());
         let outcome = implementation.execute(context, inputs).await;
+        drop(scope);
         if state.cancellation.is_cancelled() {
             state.handle_store.rollback_from(handle_checkpoint);
             return Err(ExecutionError::Cancelled);
@@ -5198,27 +5216,6 @@ impl ExecutionEngine {
     }
 }
 
-fn image_size_progress(outputs: &[NativeValue]) -> Option<Value> {
-    fn dimension(output: &NativeValue) -> Option<u64> {
-        // A mapped invocation replaces the previous message on the same node.
-        let value = match native_list_values(output) {
-            Some(values) => values.last()?,
-            None => output,
-        };
-        match value {
-            NativeValue::Primitive {
-                value: sim_nodes::NativePrimitive::UnsignedInteger(value),
-            } => Some(*value),
-            _ => None,
-        }
-    }
-    let [width, height, batch] = outputs else {
-        return None;
-    };
-    let dimensions = [dimension(width)?, dimension(height)?, dimension(batch)?];
-    Some(serde_json::json!({"image_size": dimensions}))
-}
-
 fn emit_progress(
     plan: &CompiledPlan,
     state: &mut RunState,
@@ -5234,17 +5231,10 @@ fn emit_progress(
     .map_err(|_| ExecutionError::ProgressOverflow)?;
     let total = u64::try_from(plan.static_required_nodes.len())
         .map_err(|_| ExecutionError::ProgressOverflow)?;
-    let data = plan
-        .nodes
-        .get(&node_id)
-        .filter(|node| node.class_type == "GetImageSize")
-        .and_then(|_| state.outputs.get(&node_id))
-        .and_then(|outputs| image_size_progress(outputs));
-    state.emit_with_data(
+    state.emit(
         event_bus,
         Some(node_id),
         AttemptEventKind::Progress { completed, total },
-        data,
     )
 }
 
@@ -5612,7 +5602,6 @@ fn namespace_expansion(
 }
 
 struct RunState {
-    profile_id: ProfileId,
     prompt_id: PromptId,
     attempt_id: AttemptId,
     cancellation: CancellationToken,
@@ -5621,8 +5610,7 @@ struct RunState {
     cache_identities: BTreeMap<NodeId, String>,
     visiting: BTreeSet<NodeId>,
     prepared_effects: Vec<PreparedEffect>,
-    events: Vec<AttemptEvent>,
-    next_sequence: u64,
+    events: Arc<Mutex<AttemptEvents>>,
     next_expansion_scope: u64,
     cache_hits: usize,
     diagnostics: Vec<String>,
@@ -5640,7 +5628,6 @@ impl RunState {
         handle_store: Arc<RuntimeNativeHandleStoreSession>,
     ) -> Self {
         Self {
-            profile_id,
             prompt_id,
             attempt_id,
             cancellation,
@@ -5649,8 +5636,13 @@ impl RunState {
             cache_identities: BTreeMap::new(),
             visiting: BTreeSet::new(),
             prepared_effects: Vec::new(),
-            events: Vec::new(),
-            next_sequence: 0,
+            events: Arc::new(Mutex::new(AttemptEvents {
+                profile_id,
+                prompt_id,
+                attempt_id,
+                events: Vec::new(),
+                latest: BTreeMap::new(),
+            })),
             next_expansion_scope: 0,
             cache_hits: 0,
             diagnostics: Vec::new(),
@@ -5666,37 +5658,118 @@ impl RunState {
         node_id: Option<NodeId>,
         kind: AttemptEventKind,
     ) -> Result<(), ExecutionError> {
-        self.emit_with_data(event_bus, node_id, kind, None)
+        self.events.lock().emit(event_bus, node_id, kind)
     }
+}
 
-    fn emit_with_data(
+struct AttemptEvents {
+    profile_id: ProfileId,
+    prompt_id: PromptId,
+    attempt_id: AttemptId,
+    events: Vec<AttemptEvent>,
+    latest: BTreeMap<NodeId, sim_nodes::NativeProgressText>,
+}
+
+impl AttemptEvents {
+    fn emit(
         &mut self,
         event_bus: Option<&ExecutionEventBus>,
         node_id: Option<NodeId>,
         kind: AttemptEventKind,
-        data: Option<Value>,
     ) -> Result<(), ExecutionError> {
+        let sequence =
+            u64::try_from(self.events.len()).map_err(|_| ExecutionError::SequenceExhausted)?;
+        if let (Some(node), AttemptEventKind::ProgressText { text }) = (&node_id, &kind) {
+            if self.events.len() >= crate::queue_history::MAX_RETAINED_ATTEMPT_EVENTS {
+                return Err(ExecutionError::ProgressOverflow);
+            }
+            if text.as_str().is_empty() {
+                self.latest.remove(node);
+            } else {
+                self.latest.insert(node.clone(), text.clone());
+            }
+        }
         let event = AttemptEvent {
             profile_id: self.profile_id,
             prompt_id: self.prompt_id,
             attempt_id: self.attempt_id,
-            sequence: self.next_sequence,
+            sequence,
             node_id,
             at: Utc::now(),
             kind,
-            data,
+            data: None,
         };
-        self.next_sequence = self
-            .next_sequence
-            .checked_add(1)
-            .ok_or(ExecutionError::SequenceExhausted)?;
         self.events.push(event.clone());
         if let Some(event_bus) = event_bus {
-            event_bus
-                .publish(event)
-                .map_err(|error| ExecutionError::EventBus(error.to_string()))?;
+            event_bus.publish(event)?;
         }
         Ok(())
+    }
+}
+
+struct ProgressTarget {
+    events: Arc<Mutex<AttemptEvents>>,
+    bus: Option<ExecutionEventBus>,
+}
+
+struct ScopedProgress {
+    node_id: NodeId,
+    cancellation: CancellationToken,
+    active: Mutex<Option<ProgressTarget>>,
+}
+
+impl std::fmt::Debug for ScopedProgress {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScopedProgress")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ProgressScope(Arc<ScopedProgress>);
+
+impl Drop for ProgressScope {
+    fn drop(&mut self) {
+        // A node may retain a context clone even when its execution future is dropped.
+        *self.0.active.lock() = None;
+    }
+}
+
+impl sim_nodes::NativeProgressSink for ScopedProgress {
+    fn publish(
+        &self,
+        context: &NodeContext,
+        text: sim_nodes::NativeProgressText,
+    ) -> Result<(), NodeFailure> {
+        let stale = || NodeFailure {
+            kind: NodeFailureKind::Interrupted,
+            code: "inactive_progress_scope".into(),
+            message: "Progress does not belong to an active node invocation".into(),
+            retryable: false,
+        };
+        let active = self.active.lock();
+        let target = active.as_ref().ok_or_else(stale)?;
+        let mut events = target.events.lock();
+        if context.node_id != self.node_id
+            || context.prompt_id != events.prompt_id
+            || context.attempt_id != events.attempt_id
+            || self.cancellation.is_cancelled()
+        {
+            return Err(stale());
+        }
+        events
+            .emit(
+                target.bus.as_ref(),
+                Some(self.node_id.clone()),
+                AttemptEventKind::ProgressText { text },
+            )
+            .map_err(|error| NodeFailure {
+                kind: NodeFailureKind::Failure,
+                code: "progress_delivery".into(),
+                message: error.to_string(),
+                retryable: true,
+            })
     }
 }
 
@@ -5976,6 +6049,75 @@ pub(crate) mod tests {
     struct FixtureNode {
         class_type: String,
         calls: Arc<AtomicUsize>,
+    }
+
+    #[test]
+    fn progress_context_is_live_only_for_the_bound_invocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_, authority) = CpuWorkspaceAuthority::create_backend(1 << 20)?;
+        let prompt_id = PromptId(Uuid::from_u128(575));
+        let attempt_id = AttemptId(Uuid::from_u128(576));
+        let node_id = NodeId::from("1:4");
+        let cancellation = CancellationToken::default();
+        let generation = NativeHandleStoreGeneration::new()?;
+        let bus = ExecutionEventBus::new(8)?;
+        let receiver = bus.subscribe();
+        let events = Arc::new(Mutex::new(AttemptEvents {
+            profile_id: ProfileId(Uuid::from_u128(577)),
+            prompt_id,
+            attempt_id,
+            events: Vec::new(),
+            latest: BTreeMap::new(),
+        }));
+        events
+            .lock()
+            .emit(Some(&bus), None, AttemptEventKind::Started)?;
+        let scope = ProgressScope(Arc::new(ScopedProgress {
+            node_id: node_id.clone(),
+            cancellation: cancellation.clone(),
+            active: Mutex::new(Some(ProgressTarget {
+                events: events.clone(),
+                bus: Some(bus),
+            })),
+        }));
+        let context = NodeContext::new(
+            prompt_id,
+            attempt_id,
+            node_id.clone(),
+            cancellation,
+            authority.authorize_workspace(1 << 20)?,
+            generation.handle_store_for_attempt(attempt_id),
+        )?
+        .with_progress_sink(scope.0.clone());
+        assert_eq!(receiver.try_recv()?.sequence, 0);
+        let mut other = context.clone();
+        other.node_id = NodeId::from("4");
+        assert!(other.send_progress_text("wrong node".into()).is_err());
+        other.node_id = node_id.clone();
+        other.attempt_id = AttemptId(Uuid::from_u128(578));
+        assert!(other.send_progress_text("stale".into()).is_err());
+        assert!(
+            context
+                .send_progress_text("x".repeat(sim_nodes::MAX_PROGRESS_TEXT_BYTES + 1))
+                .is_err()
+        );
+        context.send_progress_text("live".into())?;
+        let message = receiver.try_recv()?;
+        assert_eq!(message.sequence, 1);
+        assert_eq!(message.node_id, Some(node_id));
+        assert_eq!(
+            message.kind,
+            AttemptEventKind::ProgressText {
+                text: "live".to_owned().try_into()?
+            }
+        );
+        context.send_progress_text(String::new())?;
+        assert_eq!(receiver.try_recv()?.sequence, 2);
+        assert!(events.lock().latest.is_empty());
+        drop(scope);
+        assert!(context.send_progress_text("after return".into()).is_err());
+        assert!(receiver.try_recv().is_err());
+        Ok(())
     }
 
     #[test]
@@ -7662,6 +7804,7 @@ pub(crate) mod tests {
         let second = session.publish(second_payload, &CancellationToken::default())?;
         session.commit();
         let first_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![
                 NativeValue::Handle {
                     value: first.clone(),
@@ -7682,6 +7825,7 @@ pub(crate) mod tests {
             ui: None,
         };
         let second_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: second.clone(),
             }],
@@ -7758,12 +7902,14 @@ pub(crate) mod tests {
         let resolved =
             reader.resolve(&first, first.handle_type(), &CancellationToken::default())?;
         let first_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: first.clone(),
             }],
             ui: None,
         };
         let second_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: second.clone(),
             }],
@@ -7813,12 +7959,14 @@ pub(crate) mod tests {
 
         let key = test_cache_key("Replacement")?;
         let first_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: first.clone(),
             }],
             ui: None,
         };
         let second_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: second.clone(),
             }],
@@ -7872,12 +8020,14 @@ pub(crate) mod tests {
         session.commit();
         let key = test_cache_key("AtomicReplacement")?;
         let first_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: first.clone(),
             }],
             ui: None,
         };
         let second_entry = CacheEntry {
+            progress_text: None,
             outputs: vec![NativeValue::Handle {
                 value: second.clone(),
             }],
