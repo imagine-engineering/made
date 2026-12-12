@@ -1427,6 +1427,14 @@
     },
   },
   {
+    "context": "SimOutputWindow",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-w": "workspace::CloseWindow",
+      "escape": "workspace::CloseWindow",
+    },
+  },
+  {
     "context": "SettingsWindow",
     "use_key_equivalents": true,
     "bindings": {

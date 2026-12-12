@@ -31,6 +31,7 @@ mod properties_panel;
 mod properties_panel_tests;
 mod queue_panel;
 mod shell;
+mod three_d_content;
 mod workflow_item;
 
 use anyhow::{Context as _, anyhow};

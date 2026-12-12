@@ -2015,7 +2015,7 @@ impl ExecutionPanel {
                     self.selected_attempt_id(cx)
                         .ok_or(crate::ExecutionUiModelError::NoSelectedAttempt)
                         .and_then(|attempt_id| {
-                            crate::output_view::open_native_output_image(
+                            crate::output_view::open_native_output(
                                 self.model.clone(),
                                 attempt_id,
                                 output_id,

@@ -1446,7 +1446,7 @@ fn parse_isobmff_keys(
     Ok(keys)
 }
 
-fn parse_glb(bytes: &[u8], limits: &MetadataLimits) -> Result<Vec<MetadataEntry>, String> {
+pub(crate) fn glb_json_chunk(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if !bytes.starts_with(b"glTF") || bytes.len() < 20 {
         return Err("invalid GLB header".to_owned());
     }
@@ -1466,6 +1466,14 @@ fn parse_glb(bytes: &[u8], limits: &MetadataLimits) -> Result<Vec<MetadataEntry>
     let json = bytes
         .get(20..20usize.saturating_add(json_length))
         .ok_or_else(|| "truncated GLB JSON chunk".to_owned())?;
+    let rest = bytes
+        .get(20 + json_length..total)
+        .ok_or_else(|| "invalid GLB total length".to_owned())?;
+    Ok((json, rest))
+}
+
+fn parse_glb(bytes: &[u8], limits: &MetadataLimits) -> Result<Vec<MetadataEntry>, String> {
+    let (json, _) = glb_json_chunk(bytes)?;
     let (normalized, _) = normalize_json_non_finite(json);
     let value: Value = serde_json::from_slice(&normalized)
         .map_err(|error| format!("invalid GLB JSON chunk: {error}"))?;

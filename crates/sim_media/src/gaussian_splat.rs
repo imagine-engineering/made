@@ -4,7 +4,7 @@ use sim_types::CancellationToken;
 use std::io::{Read, Write};
 use thiserror::Error;
 
-const SH_DC: f32 = 0.282_094_8;
+pub(crate) const SH_DC: f32 = 0.282_094_8;
 const KSPLAT_HEADER_BYTES: usize = 4096;
 const KSPLAT_SECTION_HEADER_BYTES: usize = 1024;
 const KSPLAT_RECORD_BYTES: usize = 44;

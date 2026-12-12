@@ -13086,6 +13086,23 @@ fn task584_save_glb_matches_source_and_rolls_back_incomplete_batches() -> Result
             assert_eq!(request.filename_prefix(), prefix);
             let bytes = request.content().as_ref();
             let (actual, binary) = split_glb(bytes)?;
+            let geometry = sim_media::SceneGeometry::decode(
+                bytes,
+                sim_media::NativeFile3DFormat::Glb,
+                &CancellationToken::default(),
+            )?;
+            assert_eq!(geometry.vertices().len(), 4);
+            assert_eq!(geometry.edges().len(), 6);
+            assert!(
+                sim_media::SceneGeometry::decode(
+                    bytes
+                        .get(..bytes.len().saturating_sub(1))
+                        .ok_or("empty GLB")?,
+                    sim_media::NativeFile3DFormat::Glb,
+                    &CancellationToken::default()
+                )
+                .is_err()
+            );
             let (source, expected_binary) = split_glb(&expected)?;
             assert_eq!(actual, source);
             assert_eq!(binary, expected_binary);

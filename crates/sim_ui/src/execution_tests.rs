@@ -8188,7 +8188,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
     let window_count = cx.windows().len();
     cx.update(|cx| {
         assert!(
-            crate::output_view::open_native_output_image(
+            crate::output_view::open_native_output(
                 model.clone(),
                 attempt_id,
                 output_id,
@@ -8201,7 +8201,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
     assert_eq!(cx.windows().len(), window_count);
     let main_windows = cx.windows();
     cx.update(|cx| {
-        crate::output_view::open_native_output_image(
+        crate::output_view::open_native_output(
             model.clone(),
             attempt_id,
             output_id,
@@ -8326,6 +8326,42 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         sentinel
     );
 
+    let previous_windows = cx.windows();
+    cx.update(|cx| {
+        crate::output_view::open_native_output(
+            model.clone(),
+            attempt_id,
+            scene_id,
+            scene_reference.clone(),
+            cx,
+        )
+        .expect("open a saved scene");
+    });
+    let scene_window = cx
+        .windows()
+        .into_iter()
+        .find(|window| !previous_windows.contains(window))
+        .expect("3D viewer window");
+    let mut scene_viewer = gpui::VisualTestContext::from_window(scene_window, cx);
+    scene_viewer.run_until_parked();
+    let initial = scene_viewer
+        .debug_bounds("SIM-SCENE-100-37")
+        .expect("fitted scene");
+    assert!(initial.size.width > px(0.) && initial.size.height > px(0.));
+    scene_viewer.simulate_keystrokes("= right");
+    scene_viewer.run_until_parked();
+    assert_eq!(scene_viewer.debug_bounds("SIM-SCENE-200-49"), Some(initial));
+    let start = initial.center();
+    let end = start + gpui::point(px(20.), px(10.));
+    scene_viewer.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+    scene_viewer.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::default());
+    scene_viewer.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
+    scene_viewer.run_until_parked();
+    assert_eq!(scene_viewer.debug_bounds("SIM-SCENE-200-60"), Some(initial));
+    scene_viewer.simulate_keystrokes("0");
+    scene_viewer.run_until_parked();
+    assert_eq!(scene_viewer.debug_bounds("SIM-SCENE-100-37"), Some(initial));
+
     let download_scene = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             crate::output_view::download_native_output(
@@ -8381,6 +8417,16 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
     cx.simulate_new_path_selection(|_| Some(stale_destination.clone()));
     assert!(stale_download.await.is_err());
     assert!(filesystem.load_bytes(&stale_destination).await.is_err());
+    scene_viewer.run_until_parked();
+    assert!(scene_viewer.debug_bounds("SIM-SCENE-100-37").is_none());
+    assert!(
+        scene_viewer
+            .debug_bounds("SIM-NATIVE-PREVIEW-STATUS")
+            .is_some()
+    );
+    scene_viewer.dispatch_action(workspace::CloseWindow);
+    scene_viewer.run_until_parked();
+    assert!(!cx.windows().contains(&scene_window));
     viewer.run_until_parked();
     assert!(viewer.debug_bounds("SIM-NATIVE-PREVIEW-IMAGE").is_none());
     assert!(viewer.debug_bounds("SIM-NATIVE-PREVIEW-STATUS").is_some());

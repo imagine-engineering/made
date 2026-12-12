@@ -1,4 +1,5 @@
 use crate::execution_surfaces::short_attempt_label;
+use crate::three_d_content;
 use crate::{
     ExecutionOutputReferenceAction, ExecutionUiModel, ExecutionUiModelError,
     NativeImageImportBinding, NativeOutputReader, native_asset_services,
@@ -379,6 +380,9 @@ fn render_attempt_output(
                 .iter()
                 .find(|output| Some(output.output_id) == selected_output_id),
             |this, output| {
+                if output.media_kind != OutputMediaKind::Image {
+                    return this;
+                }
                 let image = selected_native_image_state(
                     NativePreviewScope {
                         profile_id: attempt.profile_id,
@@ -450,7 +454,7 @@ pub(super) struct NativePreviewScope {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct NativeOutputKey {
+pub(super) struct NativeOutputKey {
     output_id: Uuid,
     reference: String,
     byte_length: u64,
@@ -460,7 +464,7 @@ struct NativeOutputKey {
 }
 
 impl NativeOutputKey {
-    fn read(
+    pub(super) fn read(
         &self,
         reader: &dyn NativeOutputReader,
         cancellation: &CancellationToken,
@@ -561,7 +565,8 @@ fn native_output_reference_available(
 ) -> bool {
     let png = output.media_kind == OutputMediaKind::Image && output.media_type == "image/png";
     if !png
-        && (action == ExecutionOutputReferenceAction::View
+        && ((action == ExecutionOutputReferenceAction::View
+            && three_d_content::format(output).is_none())
             || !output
                 .metadata
                 .get("sha256")
@@ -599,7 +604,7 @@ fn declared_output_reference(
     }
 }
 
-pub(super) fn open_native_output_image(
+pub(super) fn open_native_output(
     model: Entity<ExecutionUiModel>,
     attempt_id: AttemptId,
     output_id: Uuid,
@@ -619,7 +624,7 @@ pub(super) fn open_native_output_image(
         move |window, cx| {
             window.set_window_title(&title);
             cx.new(|cx| {
-                cx.observe(&target.model, |_: &mut NativeOutputImageWindow, _, cx| {
+                cx.observe(&target.model, |_: &mut NativeOutputWindow, _, cx| {
                     cx.notify();
                 })
                 .detach();
@@ -629,12 +634,13 @@ pub(super) fn open_native_output_image(
                 .detach();
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
-                NativeOutputImageWindow {
+                NativeOutputWindow {
                     target,
                     focus,
                     channel: PngDisplayChannel::Original,
                     zoom: None,
                     scroll: gpui::ScrollHandle::new(),
+                    scene: None,
                 }
             })
         },
@@ -646,12 +652,13 @@ pub(super) fn open_native_output_image(
     Ok(())
 }
 
-struct NativeOutputImageWindow {
+struct NativeOutputWindow {
     target: NativeOutputTarget,
     focus: FocusHandle,
     channel: PngDisplayChannel,
     zoom: Option<f32>,
     scroll: gpui::ScrollHandle,
+    scene: Option<Entity<three_d_content::SceneView>>,
 }
 
 struct NativeOutputTarget {
@@ -735,17 +742,11 @@ impl Drop for NativeDownloadCancellation {
     }
 }
 
-pub(super) fn download_native_output(
-    model: Entity<ExecutionUiModel>,
-    attempt_id: AttemptId,
-    output_id: Uuid,
-    reference: String,
-    directory: &Path,
-    cx: &mut App,
-) -> anyhow::Result<Task<anyhow::Result<Option<PathBuf>>>> {
-    let target = NativeOutputTarget::new(model, attempt_id, output_id, reference, cx)?;
-    let action = ExecutionOutputReferenceAction::Download;
-    let (_, revision, output) = target.current_output(action, cx)?;
+fn output_source(
+    output: &ExecutionOutput,
+    revision: u64,
+    cx: &App,
+) -> anyhow::Result<(NativeOutputKey, Arc<dyn NativeOutputReader>)> {
     let ExecutionOutputAvailability::Ready {
         reference,
         byte_length,
@@ -767,13 +768,28 @@ pub(super) fn download_native_output(
         })
         .transpose()?;
     let key = NativeOutputKey {
-        output_id,
+        output_id: output.output_id,
         reference: reference.clone(),
         byte_length: *byte_length,
         sha256,
         snapshot_revision: revision,
         binding: reader.binding(),
     };
+    Ok((key, reader))
+}
+
+pub(super) fn download_native_output(
+    model: Entity<ExecutionUiModel>,
+    attempt_id: AttemptId,
+    output_id: Uuid,
+    reference: String,
+    directory: &Path,
+    cx: &mut App,
+) -> anyhow::Result<Task<anyhow::Result<Option<PathBuf>>>> {
+    let target = NativeOutputTarget::new(model, attempt_id, output_id, reference, cx)?;
+    let action = ExecutionOutputReferenceAction::Download;
+    let (_, revision, output) = target.current_output(action, cx)?;
+    let (key, reader) = output_source(&output, revision, cx)?;
     let initial_name = Path::new(&output.name)
         .file_name()
         .and_then(|name| name.to_str());
@@ -825,7 +841,7 @@ pub(super) fn download_native_output(
     }))
 }
 
-impl NativeOutputImageWindow {
+impl NativeOutputWindow {
     fn set_zoom(
         &mut self,
         zoom: Option<f32>,
@@ -857,14 +873,44 @@ impl NativeOutputImageWindow {
         cx.notify();
     }
 
-    fn content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let status_view = |content: AnyElement| {
+            div()
+                .track_focus(&self.focus)
+                .size_full()
+                .child(content)
+                .into_any_element()
+        };
         let (scope, revision, output) = match self
             .target
             .current_output(ExecutionOutputReferenceAction::View, cx)
         {
             Ok(current) => current,
-            Err(error) => return native_preview_status(error.to_string()),
+            Err(error) => {
+                self.scene = None;
+                return status_view(native_preview_status(error.to_string()));
+            }
         };
+        if let Some(format) = three_d_content::format(&output) {
+            let (key, reader) = match output_source(&output, revision, cx) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.scene = None;
+                    return status_view(native_preview_status(error.to_string()));
+                }
+            };
+            if let Some(scene) = &self.scene
+                && scene.read(cx).matches(&key, format)
+            {
+                return scene.clone().into_any_element();
+            }
+            let scene = cx.new(|cx| {
+                three_d_content::SceneView::load(key, format, reader, self.focus.clone(), cx)
+            });
+            self.scene = Some(scene.clone());
+            return scene.into_any_element();
+        }
+        self.scene = None;
         let state = match selected_native_image_state(
             scope,
             revision,
@@ -875,10 +921,10 @@ impl NativeOutputImageWindow {
             cx,
         ) {
             Ok(state) => state,
-            Err(status) => return status,
+            Err(status) => return status_view(status),
         };
         let Some(Ok(image)) = state.read(cx).result.as_ref() else {
-            return render_native_image_state(state, None, cx);
+            return status_view(render_native_image_state(state, None, cx));
         };
         let toolbar_height = px(36.);
         let viewport = window.viewport_size();
@@ -1033,10 +1079,15 @@ impl NativeOutputImageWindow {
     }
 }
 
-impl Render for NativeOutputImageWindow {
+impl Render for NativeOutputWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("sim-output-image-viewer")
+            .id("sim-output-viewer")
+            .key_context("SimOutputWindow")
+            .on_action(|_: &workspace::CloseWindow, window, cx| {
+                window.remove_window();
+                cx.stop_propagation();
+            })
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .text_color(cx.theme().colors().text)
@@ -1455,7 +1506,7 @@ impl NativePreviewState {
     }
 }
 
-fn native_preview_status(message: impl Into<SharedString>) -> AnyElement {
+pub(super) fn native_preview_status(message: impl Into<SharedString>) -> AnyElement {
     let message = message.into();
     div()
         .id("sim-output-native-preview-status")
