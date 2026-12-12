@@ -29,6 +29,8 @@ futures.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 getrandom.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

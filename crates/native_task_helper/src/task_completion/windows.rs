@@ -2,6 +2,7 @@ use super::{
     MAX_TASK_BUILD_INVOCATION_BYTES, TASK_COMPLETION_TOKEN_ENV, TaskBuildInvocation,
     run_coverage_workload,
 };
+use crate::task_artifact::{CoverageTaskReportReservation, SealedCoverageTaskReport};
 use std::{
     fs::File,
     io::{self, Read as _, Write as _},
@@ -301,6 +302,22 @@ impl WindowsCoverageTaskCompletion {
     }
 
     pub async fn observe(
+        self,
+        child: &mut Child,
+        invocation: &TaskBuildInvocation,
+        report: CoverageTaskReportReservation,
+    ) -> io::Result<(ExitStatus, Option<SealedCoverageTaskReport>)> {
+        report.validate_invocation(invocation)?;
+        let status = self.wait_for_exit(child, invocation).await?;
+        let output = if status.success() {
+            Some(smol::unblock(move || report.seal()).await?)
+        } else {
+            None
+        };
+        Ok((status, output))
+    }
+
+    async fn wait_for_exit(
         mut self,
         child: &mut Child,
         invocation: &TaskBuildInvocation,
@@ -426,10 +443,14 @@ mod tests {
                 std::env::var("PRIVATE_VALUE").expect("literal value"),
                 "%PATH% & café"
             );
-            let args = std::env::args()
+            let mut args = std::env::args()
                 .skip_while(|a| a != "--")
                 .skip(1)
                 .collect::<Vec<_>>();
+            if args.len() == 5 {
+                let path = args.pop().expect("report path");
+                std::fs::write(path, b"{}").expect("report bytes");
+            }
             assert_eq!(args, ["", "a b", "%PATH% & café", "a\"b\\"]);
             if std::env::var_os("HOLD_CHILD").is_some() {
                 let guard = File::create_new("held").expect("create workload lock");
@@ -558,6 +579,114 @@ mod tests {
         }
     }
 
+    fn assert_report_removed(path: &Path) {
+        assert!(!path.try_exists().expect("report cleanup"));
+        assert!(
+            !path
+                .parent()
+                .expect("directory")
+                .try_exists()
+                .expect("directory cleanup")
+        );
+    }
+
+    #[test]
+    fn coverage_task_completion_only_admits_the_reserved_report_on_success() {
+        for (code, limit) in [(0, 2), (7, 2), (0, 1)] {
+            let directory = tempfile::tempdir().expect("selected cwd");
+            let session = WindowsCoverageTaskCompletion::bind().expect("bind");
+            let report = CoverageTaskReportReservation::new(limit).expect("reserve");
+            let path = report.path();
+            let mut request = invocation(directory.path(), code);
+            request
+                .arguments
+                .push(path.to_str().expect("report path").to_owned());
+            let mut child = helper(&session, "helper");
+            let result = smol::block_on(session.observe(&mut child, &request, report));
+            let actual = child.wait().expect("reap helper");
+            assert_eq!(actual.code(), Some(code));
+            if limit == 1 {
+                assert!(result.is_err());
+            } else {
+                let (status, output) = result.expect("coverage receipt");
+                assert_eq!(actual, status);
+                assert_eq!(
+                    output.map(|report| report.read().expect("verified bytes")),
+                    (code == 0).then(|| b"{}".to_vec())
+                );
+            }
+            assert_report_removed(&path);
+        }
+    }
+
+    #[test]
+    fn coverage_task_completion_denies_wrong_or_nonempty_output_before_launch() {
+        for count in [0, 1, 2] {
+            let directory = tempfile::tempdir().expect("selected cwd");
+            let session = WindowsCoverageTaskCompletion::bind().expect("bind");
+            let report = CoverageTaskReportReservation::new(128).expect("reserve");
+            let path = report.path();
+            let mut request = invocation(directory.path(), 0);
+            for _ in 0..count {
+                request
+                    .arguments
+                    .push(path.to_str().expect("report path").to_owned());
+            }
+            if count == 1 {
+                std::fs::write(&path, b"already present").expect("prepopulate");
+            }
+            let mut child = helper(&session, "helper");
+            let result = smol::block_on(session.observe(&mut child, &request, report));
+            assert_eq!(child.wait().expect("helper exit").code(), Some(91));
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+            assert!(
+                !directory
+                    .path()
+                    .join("started")
+                    .try_exists()
+                    .expect("workload marker")
+            );
+            assert_report_removed(&path);
+        }
+    }
+
+    #[test]
+    fn coverage_task_completion_rejects_writers_links_and_changed_sealed_bytes() {
+        assert!(CoverageTaskReportReservation::new(0).is_err());
+        assert!(CoverageTaskReportReservation::new(32 * 1024 * 1024 + 1).is_err());
+        let empty = CoverageTaskReportReservation::new(128).expect("reserve");
+        assert!(empty.seal().is_err());
+        let report = CoverageTaskReportReservation::new(128).expect("reserve");
+        let path = report.path();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert!(std::fs::rename(&path, path.with_extension("other")).is_err());
+        std::fs::write(&path, b"{}").expect("collector output");
+        let writer = File::options()
+            .write(true)
+            .open(&path)
+            .expect("held writer");
+        assert!(report.seal().is_err());
+        drop(writer);
+        assert_report_removed(&path);
+        let report = CoverageTaskReportReservation::new(128).expect("reserve");
+        let path = report.path();
+        std::fs::write(&path, b"{}").expect("collector output");
+        let alias = path.with_extension("link");
+        match std::fs::hard_link(&path, &alias) {
+            Ok(()) => assert!(report.seal().is_err()),
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => drop(report),
+            Err(error) => panic!("unexpected link error: {error}"),
+        }
+        assert_report_removed(&path);
+        let report = CoverageTaskReportReservation::new(128).expect("reserve");
+        let path = report.path();
+        std::fs::write(&path, b"{}").expect("collector output");
+        let sealed = report.seal().expect("seal");
+        std::fs::write(&path, b"[]").expect("same-size replacement");
+        assert!(sealed.read().is_err());
+        assert_report_removed(&path);
+    }
+
     #[test]
     fn coverage_task_completion_transfers_a_request_larger_than_the_pipe() {
         let directory = tempfile::tempdir().expect("selected cwd");
@@ -573,7 +702,7 @@ mod tests {
                 > PIPE_BUFFER_BYTES as usize
         );
         let mut child = helper(&session, "helper");
-        let result = smol::block_on(session.observe(&mut child, &request));
+        let result = smol::block_on(session.wait_for_exit(&mut child, &request));
         let actual = child.wait().expect("helper exit");
         assert!(result.expect("complete request").success());
         assert!(actual.success());
@@ -598,7 +727,8 @@ mod tests {
         std::fs::copy(std::env::current_exe().expect("image"), &copy).expect("copy fixture image");
         let session = WindowsCoverageTaskCompletion::bind().expect("bind");
         let mut child = spawn_image(&copy, &session, "helper");
-        let result = smol::block_on(session.observe(&mut child, &invocation(directory.path(), 0)));
+        let result =
+            smol::block_on(session.wait_for_exit(&mut child, &invocation(directory.path(), 0)));
         assert_eq!(child.wait().expect("helper exit").code(), Some(91));
         assert!(result.is_err());
         assert!(!directory.path().join("started").exists());
@@ -611,6 +741,11 @@ mod tests {
         let mut child = helper(&session, "helper");
         let mut request = invocation(directory.path(), 0);
         request.environment.insert("HOLD_CHILD".into(), "1".into());
+        let report = CoverageTaskReportReservation::new(128).expect("reserve");
+        let path = report.path();
+        request
+            .arguments
+            .push(path.to_str().expect("report path").to_owned());
         let guard = smol::block_on(async {
             let deadline = Instant::now() + REGISTRATION_LIMIT;
             let watch = async {
@@ -623,6 +758,7 @@ mod tests {
                     poll_again(deadline).await.expect("workload start");
                 }
                 let file = File::open(directory.path().join("held")).expect("child resource");
+                assert_eq!(std::fs::read(&path).expect("in-flight report"), b"{}");
                 assert!(matches!(
                     file.try_lock(),
                     Err(std::fs::TryLockError::WouldBlock)
@@ -630,7 +766,10 @@ mod tests {
                 file
             };
             let observe = async {
-                let result = session.observe(&mut child, &request).await;
+                let result = session
+                    .observe(&mut child, &request, report)
+                    .await
+                    .map(|(status, _)| status);
                 panic!("workload returned before observer drop: {result:?}");
             };
             futures_lite::future::race(watch, observe).await
@@ -645,6 +784,7 @@ mod tests {
         };
         assert_eq!(status.code(), Some(91));
         guard.try_lock().expect("workload released its lock");
+        assert_report_removed(&path);
     }
 
     #[test]
@@ -653,8 +793,9 @@ mod tests {
             let directory = tempfile::tempdir().expect("selected cwd");
             let session = WindowsCoverageTaskCompletion::bind().expect("bind");
             let mut child = helper(&session, "helper");
-            let result =
-                smol::block_on(session.observe(&mut child, &invocation(directory.path(), code)));
+            let result = smol::block_on(
+                session.wait_for_exit(&mut child, &invocation(directory.path(), code)),
+            );
             let actual = child.wait().expect("reap helper");
             assert_eq!(result.expect("actual coverage receipt"), actual);
             assert_eq!(actual.code(), Some(code));
@@ -675,7 +816,7 @@ mod tests {
             let session = WindowsCoverageTaskCompletion::bind().expect("bind");
             let mut child = helper(&session, role);
             let result =
-                smol::block_on(session.observe(&mut child, &invocation(directory.path(), 0)));
+                smol::block_on(session.wait_for_exit(&mut child, &invocation(directory.path(), 0)));
             let actual = child.wait().expect("reap helper");
             assert_eq!(
                 result.expect_err(role).kind(),
@@ -703,7 +844,7 @@ mod tests {
         let mut expected = helper(&other, "helper");
         let mut wrong = helper(&session, "helper");
         let result =
-            smol::block_on(session.observe(&mut expected, &invocation(directory.path(), 0)));
+            smol::block_on(session.wait_for_exit(&mut expected, &invocation(directory.path(), 0)));
         drop(other);
         assert_eq!(wrong.wait().expect("wrong child exit").code(), Some(91));
         assert_eq!(

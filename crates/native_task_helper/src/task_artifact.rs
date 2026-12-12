@@ -1,19 +1,29 @@
 use crate::task_completion::TaskBuildInvocation;
 use sha2::{Digest as _, Sha256};
 use std::{
-    fs::{self, File, Metadata},
     io,
-    os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use std::{
+    fs::{self, File, Metadata},
+    os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{TaskArtifactDirectory, TaskArtifactFile};
+
 const MAX_COVERAGE_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(unix)]
 pub(crate) struct TaskArtifactDirectory {
     directory: tempfile::TempDir,
     identity: Metadata,
 }
 
+#[cfg(unix)]
 impl TaskArtifactDirectory {
     pub(crate) fn new(prefix: &str) -> io::Result<Self> {
         let directory = tempfile::Builder::new().prefix(prefix).tempdir_in("/tmp")?;
@@ -42,6 +52,7 @@ impl TaskArtifactDirectory {
     }
 }
 
+#[cfg(unix)]
 pub(crate) struct TaskArtifactFile {
     file: File,
     pub(crate) name: &'static str,
@@ -49,6 +60,7 @@ pub(crate) struct TaskArtifactFile {
     byte_limit: usize,
 }
 
+#[cfg(unix)]
 impl TaskArtifactFile {
     pub(crate) fn reserve(
         directory: &TaskArtifactDirectory,
@@ -110,6 +122,7 @@ impl TaskArtifactFile {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn same_artifact_version(left: &Metadata, right: &Metadata) -> bool {
     left.dev() == right.dev()
         && left.ino() == right.ino()
@@ -121,8 +134,9 @@ pub(crate) fn same_artifact_version(left: &Metadata, right: &Metadata) -> bool {
 }
 
 pub struct CoverageTaskReportReservation {
-    directory: TaskArtifactDirectory,
+    // Windows pins both names until their handles close, before TempDir cleanup.
     report: TaskArtifactFile,
+    directory: TaskArtifactDirectory,
 }
 
 impl CoverageTaskReportReservation {
