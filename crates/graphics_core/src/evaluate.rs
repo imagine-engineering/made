@@ -300,6 +300,8 @@ fn evaluate_source_node<'node, Output, Evaluation: Future<Output = Output>>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringOperation {
+    Map,
+    Read,
     FormatNumber,
     Capitalization,
     Split,
@@ -332,6 +334,11 @@ impl StringOperation {
             return None;
         };
         [
+            (graphite_std::text_nodes::map_string::IDENTIFIER, Self::Map),
+            (
+                graphite_std::text_nodes::read_string::IDENTIFIER,
+                Self::Read,
+            ),
             (
                 graphite_std::text_nodes::format_number::IDENTIFIER,
                 Self::FormatNumber,
@@ -367,11 +374,19 @@ impl StringOperation {
         .find_map(|(source, operation)| (&source == identifier).then_some(operation))
     }
 
-    fn check_context(self, node: &DocumentNode) -> Result<(), &'static str> {
+    pub(crate) fn check_context(self, node: &DocumentNode) -> Result<(), &'static str> {
+        let required = if self == Self::Read {
+            graphite_core_types::ContextDependencies {
+                extract: graphite_core_types::ContextFeatures::VARARGS,
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        };
         if Self::from_node(node) != Some(self)
             || !node.visible
             || node.call_argument != graphite_core_types::concrete!(Context<'static>)
-            || node.context_features != Default::default()
+            || node.context_features != required
         {
             return Err("This node needs its original visible Graphite string context.");
         }
@@ -408,6 +423,59 @@ impl StringOperation {
             return Err("The split produced too many entries.");
         }
         Ok(list)
+    }
+
+    pub(crate) async fn map(
+        node: &DocumentNode,
+        split: &DocumentNode,
+        reader: Option<&DocumentNode>,
+        limit: usize,
+    ) -> Result<List<String>, &'static str> {
+        use graphite_std::text_nodes::{MapStringNode, ReadStringNode};
+        Self::Map.check_context(node)?;
+        let [
+            NodeInput::Node {
+                output_index: 0, ..
+            },
+            mapped,
+        ] = node.inputs.as_slice()
+        else {
+            return Err("Connect String Split to the Strings input.");
+        };
+        match (mapped, reader) {
+            (
+                NodeInput::Node {
+                    output_index: 0, ..
+                },
+                Some(source),
+            ) => {
+                Self::Read.check_context(source)?;
+                if !source.inputs.is_empty() {
+                    return Err("Read String must have no inputs.");
+                }
+                let strings = Self::split(split, limit).await?;
+                let map = MapStringNode::new(Input(strings), ReadStringNode::new());
+                Ok(map.eval(Context::default()).await)
+            }
+            (NodeInput::Value { .. }, None) => {
+                let Some(TaggedValue::String(value)) = mapped.as_value() else {
+                    return Err("Mapped must be text or a Read String output.");
+                };
+                let remaining = limit
+                    .checked_sub(value.len())
+                    .ok_or("The text exceeds the preview budget.")?;
+                let strings = Self::split(split, remaining).await?;
+                if strings.len().saturating_mul(value.len()) > limit.saturating_mul(4) {
+                    return Err("The mapped output exceeds the string preview limit.");
+                }
+                let map = MapStringNode::new(
+                    Input(strings),
+                    Input(Item::new_from_element(value.clone())),
+                );
+                Ok(map.eval(Context::default()).await)
+            }
+            _ => Err("Connect Read String or enter a literal for Mapped."),
+        }
     }
 
     pub(crate) async fn join(
@@ -508,6 +576,12 @@ impl StringOperation {
             Ok(Input(Item::new_from_element(*value)))
         };
         let result = match (self, node.inputs.as_slice()) {
+            (Self::Read, []) => {
+                let reader = graphite_std::text_nodes::ReadStringNode::new();
+                Ok(TaggedValue::String(
+                    reader.eval(Context::default()).await.into_element(),
+                ))
+            }
             (
                 Self::FormatNumber,
                 [

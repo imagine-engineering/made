@@ -339,6 +339,103 @@ fn mix_color_gamma_srgb_boundary_matches_original_channels_and_mode_opacity() {
 }
 
 #[test]
+fn at_gra_node_036_176_nc23_reads_each_mapped_string_in_context() {
+    use crate::evaluate::StringOperation;
+    use graphite_graph_craft::document::{
+        DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+    };
+    use graphite_std::text_nodes::{map_string, read_string, string_split};
+    futures::executor::block_on(async {
+        let text = |s: &str| NodeInput::value(TaggedValue::String(s.into()), false);
+        let split = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(string_split::IDENTIFIER),
+            inputs: vec![
+                text("α,,👩‍💻,"),
+                text(","),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ],
+            ..Default::default()
+        };
+        let reader = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(read_string::IDENTIFIER),
+            context_features: graphite_core_types::ContextDependencies {
+                extract: graphite_core_types::ContextFeatures::VARARGS,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let map = |input| DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(map_string::IDENTIFIER),
+            inputs: vec![NodeInput::node(NodeId(1), 0), input],
+            ..Default::default()
+        };
+        let wired = map(NodeInput::node(NodeId(2), 0));
+        let strings = StringOperation::map(&wired, &split, Some(&reader), 64)
+            .await
+            .expect("map reader");
+        assert_eq!(
+            strings
+                .iter_element_values()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["α", "", "👩‍💻", ""]
+        );
+        let constant = map(text("界"));
+        let strings = StringOperation::map(&constant, &split, None, 64)
+            .await
+            .expect("map constant");
+        assert_eq!(
+            strings
+                .iter_element_values()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["界"; 4]
+        );
+        assert_eq!(
+            StringOperation::Read.evaluate(&reader, 64).await,
+            Ok(TaggedValue::String(String::new()))
+        );
+        assert!(
+            StringOperation::map(&wired, &split, None, 64)
+                .await
+                .is_err()
+        );
+        assert!(
+            StringOperation::map(&wired, &split, Some(&split), 64)
+                .await
+                .is_err()
+        );
+        assert!(
+            StringOperation::map(&constant, &split, Some(&reader), 64)
+                .await
+                .is_err()
+        );
+        let missing_context = DocumentNode {
+            context_features: Default::default(),
+            ..reader
+        };
+        assert!(
+            StringOperation::map(&wired, &split, Some(&missing_context), 64)
+                .await
+                .is_err()
+        );
+        let many = DocumentNode {
+            inputs: vec![
+                text(",,,,,,,,,,,,,,,"),
+                text(","),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ],
+            ..split
+        };
+        assert!(
+            StringOperation::map(&map(text(&"x".repeat(32))), &many, None, 64)
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[test]
 fn at_gra_node_182_190_nc23_split_and_join_list_boundaries() {
     use crate::evaluate::StringOperation;
     use graphite_graph_craft::document::{

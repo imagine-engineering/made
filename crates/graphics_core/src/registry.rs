@@ -2344,6 +2344,64 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_036_176_1_checks_map_and_read_contexts() {
+        use graphite_core_types::ContextFeature;
+        use graphite_std::text_nodes::{map_string, read_string};
+        assert_eq!(map_string::IDENTIFIER.as_str(), "text_nodes::MapStringNode");
+        assert_eq!(
+            read_string::IDENTIFIER.as_str(),
+            "text_nodes::ReadStringNode"
+        );
+        let reader = registered_node(read_string::IDENTIFIER.as_str()).expect("Read String");
+        assert_eq!(
+            reader.metadata.context_features,
+            [ContextFeature::ExtractVarArgs]
+        );
+        assert!(
+            reader.metadata.properties.is_none()
+                && !reader.metadata.memoize
+                && !reader.metadata.inject_scope
+        );
+        check_registered_proto_node(
+            read_string::IDENTIFIER,
+            "Read String",
+            "Context",
+            &[],
+            &[ranked_signature([], concrete!(Item<String>))],
+            &[],
+        );
+        let map = registered_node(map_string::IDENTIFIER.as_str()).expect("Map String");
+        assert!(
+            map.metadata.context_features.is_empty()
+                && map.metadata.properties.is_none()
+                && !map.metadata.memoize
+                && !map.metadata.inject_scope
+        );
+        for (index, field) in map.metadata.fields.iter().enumerate() {
+            assert_eq!(field.exposed, index == 1);
+            assert!(
+                !field.hidden
+                    && !field.multiline
+                    && matches!(field.widget_override, RegistryWidgetOverride::None)
+            );
+        }
+        check_registered_proto_node(
+            map_string::IDENTIFIER,
+            "Map String",
+            "Text",
+            &["Strings", "Mapped"],
+            &[ranked_signature(
+                [list!(String), item!(String)],
+                concrete!(List<String>),
+            )],
+            &[
+                NodeInput::type_default(list!(String), true),
+                NodeInput::value(TaggedValue::String(String::new()), true),
+            ],
+        );
+    }
+
+    #[test]
     fn at_gra_node_175_177_1_checks_number_and_capitalization_properties() {
         use graphite_std::text_nodes::{
             StringCapitalization, format_number, string_capitalization,

@@ -2583,6 +2583,7 @@ impl StringDraft {
                 GddStringValue::Number(value) => value.to_string(),
                 GddStringValue::DefaultText => String::new(),
                 GddStringValue::StringList(_)
+                | GddStringValue::Reader(_)
                 | GddStringValue::Capitalization(_)
                 | GddStringValue::Flag(_) => continue,
             };
@@ -2690,6 +2691,7 @@ impl StringDraft {
                     GddStringValue::DefaultText | GddStringValue::Text(_) => {
                         GddStringValue::Text(text)
                     }
+                    GddStringValue::Reader(_) => continue,
                     GddStringValue::Capitalization(_) => {
                         return Err("Choose a capitalization style.".to_owned());
                     }
@@ -21714,21 +21716,28 @@ canvas.resize_armed = !canvas.resize_armed;
         form: &NodeCopyForm,
         node: &GddGraphNode,
         draft: &StringDraft,
+        port: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let reader = port == 1;
         let source = draft
             .inputs
-            .first()
-            .and_then(|input| node.string_list_source(&input.value, &form.nodes));
+            .get(port)
+            .and_then(|input| node.string_input_source(&input.value, &form.nodes));
         let panel = v_flex().gap_1().when_some(source, |panel, source| {
-            panel.child(Label::new(format!("Strings from {}", source.label())))
+            panel.child(Label::new(format!(
+                "{} from {}",
+                if reader { "Mapped" } else { "Strings" },
+                source.label()
+            )))
         });
         if self.copy_task.is_some()
-            || !matches!(
-                node.string_inputs().first().map(|input| &input.value),
-                Some(GddStringValue::StringList(None))
-            )
+            || !(node.can_choose_reader() && reader
+                || matches!(
+                    node.string_inputs().get(port).map(|input| &input.value),
+                    Some(GddStringValue::StringList(None))
+                ))
         {
             return panel;
         }
@@ -21737,14 +21746,20 @@ canvas.resize_armed = !canvas.resize_armed;
             .iter()
             .enumerate()
             .filter_map(|(index, source)| {
-                node.split_source_value(source)
-                    .map(|value| (index, source.label().to_owned(), value))
+                (if reader {
+                    node.reader_source_value(source)
+                } else {
+                    node.split_source_value(source)
+                })
+                .map(|value| (index, source.label().to_owned(), value))
             })
             .peekable();
         if choices.peek().is_none() {
-            return panel.child(Label::new(
-                "Add a String Split in this network to supply Strings.",
-            ));
+            return panel.child(Label::new(if reader {
+                "Enter a literal or add Read String to use the current row."
+            } else {
+                "Add a String Split in this network to supply Strings."
+            }));
         }
         let item = cx.entity().downgrade();
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
@@ -21754,7 +21769,13 @@ canvas.resize_armed = !canvas.resize_armed;
                 menu = menu.custom_entry(
                     move |_, _| {
                         div()
-                            .debug_selector(move || format!("GRAPHITE-GDD-STRING-SOURCE-{index}"))
+                            .debug_selector(move || {
+                                if reader {
+                                    format!("GRAPHITE-GDD-STRING-READER-{index}")
+                                } else {
+                                    format!("GRAPHITE-GDD-STRING-SOURCE-{index}")
+                                }
+                            })
                             .p_2()
                             .child(Label::new(label.clone()))
                             .into_any_element()
@@ -21763,9 +21784,10 @@ canvas.resize_armed = !canvas.resize_armed;
                         if let Some(item) = item.upgrade() {
                             item.update(cx, |item, cx| {
                                 if let Some(draft) = item.active_string_draft(&identity)
-                                    && let Some(input) = draft.inputs.first_mut()
+                                    && let Some(input) = draft.inputs.get_mut(port)
                                 {
                                     input.value = value.clone();
+                                    input.exposed = true;
                                     cx.notify();
                                 }
                             });
@@ -21775,15 +21797,31 @@ canvas.resize_armed = !canvas.resize_armed;
             }
             menu
         });
-        let label = if source.is_some() {
+        let label = if reader {
+            "Choose Read String"
+        } else if source.is_some() {
             "Change Split Source"
         } else {
             "Choose String Split"
         };
         panel.child(
             div()
-                .debug_selector(|| "GRAPHITE-GDD-STRING-SOURCES".into())
-                .child(DropdownMenu::new("graphite-string-sources", label, menu)),
+                .debug_selector(move || {
+                    if reader {
+                        "GRAPHITE-GDD-STRING-READERS".into()
+                    } else {
+                        "GRAPHITE-GDD-STRING-SOURCES".into()
+                    }
+                })
+                .child(DropdownMenu::new(
+                    if reader {
+                        "graphite-string-readers"
+                    } else {
+                        "graphite-string-sources"
+                    },
+                    label,
+                    menu,
+                )),
         )
     }
 
@@ -21799,9 +21837,16 @@ canvas.resize_armed = !canvas.resize_armed;
         let identity = draft.identity.clone();
         let mut panel = v_flex().gap_2();
         for (index, input) in draft.inputs.iter().enumerate() {
-            if matches!(input.value, GddStringValue::StringList(_)) {
-                panel = panel.child(self.render_string_source(form, node, draft, window, cx));
-                continue;
+            let connected = matches!(
+                input.value,
+                GddStringValue::StringList(_) | GddStringValue::Reader(_)
+            );
+            if connected || (index == 1 && node.can_choose_reader()) {
+                panel =
+                    panel.child(self.render_string_source(form, node, draft, index, window, cx));
+                if connected {
+                    continue;
+                }
             }
             let inactive = draft.disabled(node, index, cx);
             let toggle =
@@ -21868,7 +21913,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         );
                     }
                 }
-                GddStringValue::StringList(_) => continue,
+                GddStringValue::StringList(_) | GddStringValue::Reader(_) => continue,
                 GddStringValue::Flag(value) => {
                     panel = panel.child(toggle(false, *value, input.name.into(), cx))
                 }
@@ -27560,6 +27605,119 @@ pub(crate) mod tests {
                 panic!("repeat output")
             };
             assert_eq!(text, r#""π\nπ\nπ""#);
+            assert!(item.is_dirty(cx));
+        });
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_036_176_workspace_maps_a_split_with_read_string(cx: &mut TestAppContext) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::text_nodes::{map_string, read_string, string_split};
+        let text = |s: &str| NodeInput::value(TaggedValue::String(s.into()), false);
+        let split = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(string_split::IDENTIFIER),
+            inputs: vec![
+                text("π::β"),
+                text(":"),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ],
+            ..Default::default()
+        };
+        let map = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(map_string::IDENTIFIER),
+            inputs: vec![
+                NodeInput::type_default(graphite_core_types::list!(String), true),
+                NodeInput::value(TaggedValue::String(String::new()), true),
+            ],
+            ..Default::default()
+        };
+        let read = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(read_string::IDENTIFIER),
+            context_features: graphite_core_types::ContextDependencies {
+                extract: graphite_core_types::ContextFeatures::VARARGS,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let original =
+            string_nodes_archive([(NodeId(1), map), (NodeId(2), split), (NodeId(3), read)]).await;
+        let path = PathBuf::from("/project/map-strings.gdd.zip");
+        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let (map, split, reader) = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let (index, map) = form
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, node)| node.can_choose_reader())
+                .expect("Map String");
+            let split = form
+                .nodes
+                .iter()
+                .position(|node| map.split_source_value(node).is_some())
+                .expect("Split");
+            let reader = form
+                .nodes
+                .iter()
+                .position(|node| map.reader_source_value(node).is_some())
+                .expect("Read String");
+            (index, split, reader)
+        });
+        click(window, "GRAPHITE-GDD-NODE-COPY-CHOOSE");
+        paint(window);
+        click(
+            window,
+            match map {
+                0 => "GRAPHITE-GDD-NODE-COPY-ITEM-0",
+                1 => "GRAPHITE-GDD-NODE-COPY-ITEM-1",
+                _ => "GRAPHITE-GDD-NODE-COPY-ITEM-2",
+            },
+        );
+        paint(window);
+        click(window, "GRAPHITE-GDD-STRING-SOURCES");
+        paint(window);
+        click(
+            window,
+            match split {
+                0 => "GRAPHITE-GDD-STRING-SOURCE-0",
+                1 => "GRAPHITE-GDD-STRING-SOURCE-1",
+                _ => "GRAPHITE-GDD-STRING-SOURCE-2",
+            },
+        );
+        paint(window);
+        click(window, "GRAPHITE-GDD-STRING-READERS");
+        paint(window);
+        click(
+            window,
+            match reader {
+                0 => "GRAPHITE-GDD-STRING-READER-0",
+                1 => "GRAPHITE-GDD-STRING-READER-1",
+                _ => "GRAPHITE-GDD-STRING-READER-2",
+            },
+        );
+        paint(window);
+        assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
+        click(window, "GRAPHITE-GDD-APPLY-STRING");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
+                panic!("Map preview")
+            };
+            assert_eq!(text, r#"["π","","β"]"#);
             assert!(item.is_dirty(cx));
         });
         assert_eq!(
