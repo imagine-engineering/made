@@ -18,6 +18,7 @@ serde_json.workspace = true
 futures.workspace = true
 graphics_core.workspace = true
 graphite-core-types.workspace = true
+graphite-document-graph-storage.workspace = true
 graphite-editor.workspace = true
 graphite-std.workspace = true
 graphite-resource.workspace = true
@@ -40,7 +41,6 @@ vello_encoding = "=0.10.0"
 [dev-dependencies]
 graphite-document-container.workspace = true
 graphite-document-format.workspace = true
-graphite-document-graph-storage.workspace = true
 png.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }

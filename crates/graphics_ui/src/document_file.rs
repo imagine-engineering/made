@@ -111,8 +111,9 @@ use workspace::{
 use crate::canvas::{
     ArtboardDragSnap, ArtboardDraw, ArtboardMove, ArtboardOverlay, ArtboardResize,
     CANVAS_OVERLAY_OPTIONS, CANVAS_OVERLAYS_ALL, CANVAS_SNAP_ENABLED, CanvasOverlayFlag,
-    CanvasSnapFlag, DocumentNavigation, artboard_auto_pan_delta, artboard_outline,
-    canvas_snap_groups, logical_vector, paint_artboard_outline, set_artboard_snap_camera,
+    CanvasRulers, CanvasScrollbar, CanvasSnapFlag, DocumentNavigation, SCROLLBAR_WIDTH,
+    artboard_auto_pan_delta, artboard_outline, canvas_snap_groups, logical_vector,
+    paint_artboard_outline, set_artboard_snap_camera,
 };
 use crate::canvas_grid::{CanvasGrid, GridOptionsForm};
 use crate::canvas_overlay::{
@@ -206,6 +207,8 @@ actions!(
         ToggleCanvasSnapping,
         /// Toggles the document grid for the active Graphite Canvas.
         ToggleCanvasGrid,
+        /// Toggles document-coordinate rulers for the active Graphite Canvas.
+        ToggleCanvasRulers,
         /// Toggles all overlays for the active Graphite Canvas.
         ToggleCanvasOverlays,
         /// Opens or closes the node graph over the active Graphite Canvas.
@@ -573,6 +576,7 @@ pub(crate) struct GraphiteDocumentProjectItem {
     snapping_preferences: Option<Arc<SnappingState>>,
     overlay_preferences: Option<OverlaysVisibilitySettings>,
     grid_visible: Option<bool>,
+    rulers_visible: Option<bool>,
     grid_options_edited: bool,
 }
 
@@ -777,6 +781,7 @@ impl project::ProjectItem for GraphiteDocumentProjectItem {
                 snapping_preferences: None,
                 overlay_preferences: None,
                 grid_visible: None,
+                rulers_visible: None,
                 grid_options_edited: false,
             }))
         }))
@@ -1028,6 +1033,7 @@ async fn open_folder_item(
             snapping_preferences: None,
             overlay_preferences: None,
             grid_visible: None,
+            rulers_visible: None,
             grid_options_edited: false,
         });
         let item = workspace.open_project_item::<GraphiteDocumentItem>(
@@ -1735,6 +1741,8 @@ enum SavedScenePick {
 }
 
 enum CameraGesture {
+    Scrollbar(CanvasScrollbar),
+    Page,
     Pan,
     Tilt,
     Zoom {
@@ -3835,6 +3843,104 @@ impl GraphiteDocumentItem {
         }
     }
 
+    fn toggle_scene_rulers(
+        &self,
+        instance: &Arc<()>,
+        revision: &Arc<()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = self.scene_canvas.as_ref().filter(|canvas| {
+            Arc::ptr_eq(instance, &canvas.instance)
+                && Arc::ptr_eq(revision, &canvas.revision)
+                && canvas.graph_overlay.is_none()
+        }) else {
+            return false;
+        };
+        let model = self.model.read(cx);
+        let Some(document) = canvas.snapping_document.as_ref() else {
+            return false;
+        };
+        if !Arc::ptr_eq(revision, &model.revision) {
+            return false;
+        }
+        let visible = model.rulers_visible.unwrap_or(document.rulers_visible);
+        self.model.update(cx, |model, cx| {
+            model.rulers_visible = Some(!visible);
+            cx.notify();
+        });
+        true
+    }
+
+    fn scene_rulers(&self, canvas: &SavedSceneCanvas, cx: &App) -> Option<CanvasRulers> {
+        use graphite_document_graph_storage::NodeMetadataSource;
+        use graphite_editor::messages::portfolio::document::utility_types::network_interface::storage_metadata::StorageMetadataView;
+        let model = self.model.read(cx);
+        let document = canvas.artboard_overlay_document()?;
+        if canvas.graph_overlay.is_some()
+            || !Arc::ptr_eq(&model.revision, &canvas.revision)
+            || !model.rulers_visible.unwrap_or(document.rulers_visible)
+        {
+            return None;
+        }
+        let size = canvas.target?.logical_size();
+        let navigation = canvas
+            .artboard_view
+            .as_ref()
+            .map(|view| view.navigation)
+            .or(canvas.navigation)
+            .or_else(|| canvas.drawing_navigation())?;
+        let storage = StorageMetadataView::new(&document.network_interface);
+        let selection = match &self.node_copy {
+            NodeCopyPanel::Ready(form)
+                if Arc::ptr_eq(&form.revision, &canvas.revision)
+                    && form.pending_canvas_source.is_none() =>
+            {
+                let selected = form
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        form.selected == Some(*index) || form.node_selection.contains(index)
+                    })
+                    .map(|(_, node)| node.storage_id())
+                    .collect::<std::collections::HashSet<_>>();
+                if selected.is_empty() {
+                    None
+                } else {
+                    document
+                        .metadata()
+                        .all_layers()
+                        .filter_map(|layer| {
+                            let id = storage.storage_node_id(&[], layer.to_node())?;
+                            selected
+                                .contains(&id)
+                                .then(|| document.metadata().bounding_box_document(layer))
+                                .flatten()
+                        })
+                        .reduce(|[left, right], [min, max]| [left.min(min), right.max(max)])
+                }
+            }
+            _ => None,
+        }
+        .or_else(|| {
+            let (_, board) = self.scene_overlay_artboard(canvas)?;
+            document
+                .metadata()
+                .bounding_box_document(board.source_layer())
+        });
+        let colors = cx.theme().colors();
+        CanvasRulers::new(
+            navigation,
+            size,
+            selection,
+            [
+                colors.panel_background.into(),
+                colors.text_muted.into(),
+                colors.text_accent.into(),
+            ],
+        )
+    }
+
     fn toggle_scene_grid(
         &self,
         instance: &Arc<()>,
@@ -4349,6 +4455,7 @@ impl GraphiteDocumentItem {
         instance: &Arc<()>,
         pane: gpui::Bounds<gpui::Pixels>,
         event: &gpui::MouseDownEvent,
+        scrollbar: Option<CanvasScrollbar>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4364,7 +4471,7 @@ impl GraphiteDocumentItem {
         if !Arc::ptr_eq(instance, &canvas.instance)
             || !Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
             || SavedSceneTarget::measure(pane.size, window.scale_factor()) != canvas.target
-            || !pane.contains(&event.position)
+            || (scrollbar.is_none() && !pane.contains(&event.position))
             || (event.modifiers.alt && event.button != gpui::MouseButton::Left)
             || event.modifiers.control
             || canvas.graph_overlay.is_some()
@@ -4379,7 +4486,19 @@ impl GraphiteDocumentItem {
         canvas.gradient_drag = None;
         canvas.gradient_stop_selection = None;
         canvas.gradient_stop_form = None;
-        let gesture = if event.button == gpui::MouseButton::Middle || canvas.navigate_space {
+        let page = scrollbar.and_then(|bar| {
+            bar.page(
+                logical_vector(event.position - pane.origin),
+                canvas.target?.logical_size(),
+            )
+        });
+        let gesture = if let Some(bar) = scrollbar {
+            if page.is_some() {
+                CameraGesture::Page
+            } else {
+                CameraGesture::Scrollbar(bar)
+            }
+        } else if event.button == gpui::MouseButton::Middle || canvas.navigate_space {
             CameraGesture::Pan
         } else if event.modifiers.alt {
             CameraGesture::Tilt
@@ -4397,6 +4516,15 @@ impl GraphiteDocumentItem {
             original_camera: navigation,
             original_override: canvas.camera_override,
         });
+        if let Some((delta, target)) = page.zip(canvas.target)
+            && let Some(camera) = navigation.pan_by(target.logical_size(), delta)
+        {
+            canvas.camera_override = Some(camera);
+            if let Some(view) = &mut canvas.navigation {
+                view.camera = camera;
+            }
+            self.update_scene_canvas(Some(target), true, window, cx);
+        }
         self.focus_handle.focus(window, cx);
         cx.stop_propagation();
         cx.notify();
@@ -4427,6 +4555,11 @@ impl GraphiteDocumentItem {
         let viewport = target.logical_size();
         let navigation = pan.original_camera;
         let camera = match &mut pan.gesture {
+            CameraGesture::Page => None,
+            CameraGesture::Scrollbar(bar) => navigation.pan_by(
+                viewport,
+                bar.pan_delta(logical_vector(event.position - pan.start)),
+            ),
             CameraGesture::Pan => navigation.pan(viewport, event.position - pan.start),
             CameraGesture::Tilt => navigation.tilt(
                 viewport,
@@ -9758,6 +9891,17 @@ impl GraphiteDocumentItem {
                 CanvasPathTarget::CircleRadius(gesture) => gesture
                     .finish(motion.pointer_at(drag.start))
                     .map(|edit| edit.map(CanvasPathEdit::CircleRadius)),
+                // Snapping can move the generator's origin away from the press even
+                // when the pointer never moved, leaving a valid but accidental grid.
+                CanvasPathTarget::Drawing(_)
+                    if delta == DVec2::ZERO
+                        && matches!(
+                            canvas.path_tool.as_ref().and_then(|tool| tool.drawing_tool),
+                            Some(GddCanvasDrawingTool::Shape(_))
+                        ) =>
+                {
+                    Ok(None)
+                }
                 CanvasPathTarget::Drawing(gesture) => {
                     let edit = gesture.finish(motion.pointer_at(drag.start));
                     self.stage_scene_drawing_edit(archive, revision, edit, window, cx);
@@ -12187,6 +12331,7 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let rulers_visible = self.model.read(cx).rulers_visible;
         let item = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
             for (label, flag) in CANVAS_OVERLAY_OPTIONS {
@@ -12205,6 +12350,24 @@ impl GraphiteDocumentItem {
                             log::debug!(
                                 "Graphite Canvas closed before changing overlays: {error:#}"
                             );
+                        }
+                    },
+                );
+            }
+            if let Some(document) = canvas.snapping_document.as_ref() {
+                let instance = canvas.instance.clone();
+                let revision = canvas.revision.clone();
+                let item = item.clone();
+                menu = menu.toggleable_entry(
+                    "Rulers",
+                    rulers_visible.unwrap_or(document.rulers_visible),
+                    IconPosition::Start,
+                    Some(Box::new(ToggleCanvasRulers)),
+                    move |_, cx| {
+                        if let Err(error) = item.update(cx, |item, cx| {
+                            item.toggle_scene_rulers(&instance, &revision, cx);
+                        }) {
+                            log::debug!("Graphite Canvas closed before changing rulers: {error:#}");
                         }
                     },
                 );
@@ -13684,6 +13847,69 @@ impl GraphiteDocumentItem {
             })
     }
 
+    fn render_scene_scrollbar(
+        &self,
+        canvas: &SavedSceneCanvas,
+        bar: CanvasScrollbar,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let instance = canvas.instance.clone();
+        let revision = canvas.revision.clone();
+        let width = px(SCROLLBAR_WIDTH as f32);
+        let offset = px(bar.start as f32);
+        let length = px(bar.length as f32);
+        let colors = cx.theme().colors();
+        let thumb = div().absolute().rounded_sm().bg(colors.text_muted);
+        let track = div().absolute().occlude().bg(colors.panel_background);
+        let track = if bar.vertical {
+            track
+                .top_0()
+                .right_0()
+                .bottom(width)
+                .w(width)
+                .debug_selector(|| "GRAPHITE-GDD-SCROLL-Y".into())
+                .child(
+                    thumb
+                        .top(offset)
+                        .h(length)
+                        .left(px(2.))
+                        .right(px(2.))
+                        .debug_selector(|| "GRAPHITE-GDD-THUMB-Y".into()),
+                )
+        } else {
+            track
+                .left_0()
+                .bottom_0()
+                .right(width)
+                .h(width)
+                .debug_selector(|| "GRAPHITE-GDD-SCROLL-X".into())
+                .child(
+                    thumb
+                        .left(offset)
+                        .w(length)
+                        .top(px(2.))
+                        .bottom(px(2.))
+                        .debug_selector(|| "GRAPHITE-GDD-THUMB-X".into()),
+                )
+        };
+        track.on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |item, event, window, cx| {
+                cx.stop_propagation();
+                let Some(canvas) = item.scene_canvas.as_ref() else {
+                    return;
+                };
+                let Some(pane) = canvas.pane_bounds.get() else {
+                    return;
+                };
+                if !Arc::ptr_eq(&revision, &canvas.revision) || canvas.pan.is_some() {
+                    return;
+                }
+                item.start_scene_pan(&instance, pane, event, Some(bar), window, cx);
+            }),
+        )
+    }
+
     fn render_scene_canvas(
         &self,
         canvas: &SavedSceneCanvas,
@@ -13880,6 +14106,18 @@ impl GraphiteDocumentItem {
                 .or(canvas.brush_error.as_ref())
                 .map(|error| (error.clone(), Color::Error)),
         };
+        let scrollbars = if show_artwork_overlays && canvas.navigation.is_some() {
+            canvas
+                .artboard_overlay_document()
+                .zip(target)
+                .and_then(|(document, target)| {
+                    CanvasScrollbar::pair(document, target.logical_size())
+                })
+                .map(|bars| bars.map(|bar| self.render_scene_scrollbar(canvas, bar, cx)))
+        } else {
+            None
+        };
+        let rulers = self.scene_rulers(canvas, cx);
         let view_controls = self.render_scene_view_controls(canvas, window, cx);
         let overlay_control = visibility
             .map(|visibility| self.render_scene_overlays_control(canvas, visibility, window, cx));
@@ -14399,11 +14637,14 @@ canvas.resize_armed = !canvas.resize_armed;
                     ),
             )
             .child(
+                div().relative().flex_1().min_h_0().child(
                 div()
                     .id("graphite-gdd-document-canvas")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right(px(SCROLLBAR_WIDTH as f32))
+                    .bottom(px(SCROLLBAR_WIDTH as f32))
                     .overflow_hidden()
                     .bg(cx.theme().colors().editor_background)
                     .aria_label("Graphite Document Canvas")
@@ -14457,7 +14698,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = move_bounds.get() {
                                 if item.scene_canvas.as_ref().is_some_and(|canvas| canvas.navigate_armed) {
-                                    item.start_scene_pan(&move_instance, pane, event, window, cx);
+                                    item.start_scene_pan(&move_instance, pane, event, None, window, cx);
                                     return;
                                 }
                                 if item.start_scene_text_placement(&move_instance, pane, event, cx)
@@ -14491,7 +14732,7 @@ canvas.resize_armed = !canvas.resize_armed;
                         gpui::MouseButton::Middle,
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = pan_bounds.get() {
-                                item.start_scene_pan(&pan_instance, pane, event, window, cx);
+                                item.start_scene_pan(&pan_instance, pane, event, None, window, cx);
                             }
                         }),
                     )
@@ -14694,6 +14935,10 @@ canvas.resize_armed = !canvas.resize_armed;
                         .size_full(),
                     )
 
+                    .when_some(rulers, |pane, rulers| pane.child(
+                        div().absolute().size_full().debug_selector(|| "GRAPHITE-GDD-CANVAS-RULERS".into())
+                            .child(gpui::canvas(|_, _, _| (), move |bounds, (), window, _| rulers.paint(bounds, window)).size_full()),
+                    ))
                     .child(
                         ui::right_click_menu("graphite-canvas-artwork-menu")
                             .open_on_right_click(false)
@@ -14727,6 +14972,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .when_some(canvas.graph_overlay.as_ref(), |pane, overlay| {
                         pane.child(self.render_scene_graph_overlay(&overlay.identity, target, window, cx))
                     }),
+                ).when_some(scrollbars, |view, bars| view.children(bars)),
             )
             .when(!graph_overlay_open, |view| {
                 view.child(
@@ -15225,6 +15471,12 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .then_some((event.position, event.modifiers.alt)),
                         );
                         if moved
+                            || canvas.snapping_document.as_ref().is_some_and(|document| {
+                                item.model
+                                    .read(cx)
+                                    .rulers_visible
+                                    .unwrap_or(document.rulers_visible)
+                            })
                             || canvas.text_armed
                             || canvas.path_tool.as_ref().is_some_and(|tool| {
                                 canvas.artwork_hit.is_some()
@@ -25311,6 +25563,15 @@ impl Render for GraphiteDocumentItem {
                         CANVAS_SNAP_ENABLED,
                         cx,
                     )
+                {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|item, _: &ToggleCanvasRulers, _, cx| {
+                if let Some(canvas) = &item.scene_canvas
+                    && item.toggle_scene_rulers(&canvas.instance, &canvas.revision, cx)
                 {
                     cx.stop_propagation();
                 } else {
@@ -43801,7 +44062,11 @@ pub(crate) mod tests {
         cage.rasterize(&mut pixels)
             .expect("paint source cage paths");
         let sample = |point| {
-            let point = transform.transform_point2(point).round().as_uvec2();
+            // Graphite centers the stroke half a physical pixel before the snapped edge.
+            let physical = transform.transform_point2(point) * target.scale;
+            let point = ((physical.round() - DVec2::splat(0.5)) / target.scale)
+                .floor()
+                .as_uvec2();
             pixels.pixel(point.x, point.y).expect("visible cage sample")
         };
         let [minimum, maximum] = bounds;
@@ -54123,11 +54388,20 @@ pub(crate) mod tests {
                 }
                 assert_eq!(ramp.stops.color.first(), Some(&Color::BLACK));
                 assert_eq!(ramp.stops.color.last(), Some(&Color::WHITE));
+                // DeleteStop rebuilds the perpendicular axis even when both end
+                // stops survive. The reconstruction can round at fractional zoom.
+                let start = transform.transform_point2(DVec2::ZERO);
+                let end = transform.transform_point2(DVec2::X);
+                let placement = graphite_std::vector::style::build_transform_with_y_preservation(
+                    transform,
+                    start.lerp(end, 0.),
+                    start.lerp(end, 1.),
+                );
                 assert_eq!(
                     (&deleted.0, &deleted.2, &deleted.3, &deleted.4),
                     (
                         &before_delete.0,
-                        &before_delete.2,
+                        &TaggedValue::DAffine2(placement),
                         &before_delete.3,
                         &before_delete.4
                     )
@@ -61096,6 +61370,171 @@ pub(crate) mod tests {
                 .load_bytes(&path)
                 .await
                 .expect("source archive")
+                .as_slice(),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_view_005_2_workspace_scrolls_f_vector_and_cancels_a_page_move(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture { original, .. } = saved_vector_fixture(None, None).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.update(|_, cx| {
+            let bindings =
+                settings::KeymapFile::load_asset(crate::DEFAULT_GRAPHITE_KEYMAP_PATH, None, cx)
+                    .expect("Graphite keymap");
+            cx.bind_keys(bindings);
+        });
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/f-vector-scroll.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let revision = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+        let view = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            paint(window);
+            item.read_with(window, |item, cx| {
+                assert!(Arc::ptr_eq(&revision, &item.model.read(cx).revision));
+                assert!(!item.is_dirty(cx));
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert!(matches!(canvas.frame, SavedSceneFrame::Ready(_)));
+                canvas.navigation.expect("camera").camera
+            })
+        };
+        let left = gpui::MouseButton::Left;
+        for (selector, delta) in [
+            ("GRAPHITE-GDD-THUMB-X", gpui::point(px(20.), px(0.))),
+            ("GRAPHITE-GDD-THUMB-Y", gpui::point(px(0.), px(20.))),
+        ] {
+            let before = view(window);
+            let start = window.debug_bounds(selector).expect("thumb").center();
+            window.simulate_mouse_down(start, left, Default::default());
+            window.simulate_mouse_move(start + delta, Some(left), Default::default());
+            window.simulate_mouse_up(start + delta, left, Default::default());
+            let after = view(window);
+            let moved = window.debug_bounds(selector).expect("moved thumb").center() - start;
+            assert!(logical_vector(moved).dot(logical_vector(delta)) > 0.);
+            assert!((after.pan - before.pan).dot(logical_vector(delta)) < 0.);
+            assert_eq!(before.zoom(), after.zoom());
+            assert_eq!(before.tilt(), after.tilt());
+        }
+        let track = window.debug_bounds("GRAPHITE-GDD-SCROLL-X").expect("track");
+        let start = gpui::point(track.left() + px(24.), track.center().y);
+        let before = view(window);
+        window.simulate_mouse_down(start, left, Default::default());
+        let paged = view(window);
+        assert!(paged.pan.x > before.pan.x);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(start, left, Default::default());
+        assert_eq!(view(window), before);
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("original")
+                .as_slice(),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_view_004_2_workspace_toggles_f_vector_rulers_without_editing(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture { original, .. } = saved_vector_fixture(None, None).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.update(|_, cx| {
+            let bindings =
+                settings::KeymapFile::load_asset(crate::DEFAULT_GRAPHITE_KEYMAP_PATH, None, cx)
+                    .expect("Graphite keymap");
+            cx.bind_keys(bindings);
+        });
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/f-vector-rulers.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        paint(window);
+        let open = "GRAPHITE-GDD-OPEN-CANVAS";
+        click(window, open);
+        let (instance, revision, stored) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let document = canvas.snapping_document.as_ref().expect("source settings");
+            let model = item.model.read(cx);
+            assert_eq!(model.rulers_visible, None);
+            (
+                canvas.instance.clone(),
+                model.revision.clone(),
+                document.rulers_visible,
+            )
+        });
+        let check = |window: &mut gpui::VisualTestContext, visible| {
+            window.run_until_parked();
+            paint(window);
+            assert_eq!(
+                window.debug_bounds("GRAPHITE-GDD-CANVAS-RULERS").is_some(),
+                visible
+            );
+            item.read_with(window, |item, cx| {
+                let model = item.model.read(cx);
+                assert!(Arc::ptr_eq(&model.revision, &revision));
+                assert!(!item.is_dirty(cx));
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert_eq!(item.scene_rulers(canvas, cx).is_some(), visible);
+                assert_eq!(
+                    canvas
+                        .snapping_document
+                        .as_ref()
+                        .expect("settings")
+                        .rulers_visible,
+                    stored
+                );
+            });
+        };
+        check(window, stored);
+        window.simulate_keystrokes("alt-r");
+        check(window, !stored);
+        click(window, "GRAPHITE-GDD-CANVAS-BACK");
+        click(window, open);
+        check(window, !stored);
+        item.update_in(window, |item, _, cx| {
+            assert!(!item.toggle_scene_rulers(&instance, &revision, cx));
+        });
+        check(window, !stored);
+        window.simulate_keystrokes("alt-r");
+        check(window, stored);
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("original")
                 .as_slice(),
             original.as_ref()
         );

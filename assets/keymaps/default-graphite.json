@@ -9,6 +9,7 @@
     "context": "GraphiteCanvas",
     "bindings": {
       "alt-g": "graphite::ToggleCanvasGrid",
+      "alt-r": "graphite::ToggleCanvasRulers",
       "alt-o": "graphite::ToggleCanvasOverlays",
       "ctrl-space": "graphite::ToggleCanvasGraphOverlay",
       "alt-s": "graphite::ToggleCanvasSnapping"

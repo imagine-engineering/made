@@ -93,43 +93,47 @@ pub(crate) struct ArtboardOverlay {
     outline: [DVec2; 4],
 }
 
+fn label_paths(label: &str, font_size: f64, transform: DAffine2) -> Vec<BezPath> {
+    let typesetting = TypesettingConfig {
+        font_size,
+        line_height_ratio: 1.2,
+        align: TextAlign::AlignLeft,
+        ..Default::default()
+    };
+    let (size, text) = TextContext::with_thread_local(|context| {
+        (
+            context.bounding_box(label, &FALLBACK_FONT_RESOURCE, typesetting, false),
+            context.to_path(label, &FALLBACK_FONT_RESOURCE, typesetting, false),
+        )
+    });
+    let label_transform = transform * DAffine2::from_translation(-DVec2::Y * size.y);
+    let mut name_paths = Vec::new();
+    for index in 0..text.len() {
+        let Some(element) = text.element(index) else {
+            continue;
+        };
+        let glyph_transform: DAffine2 = text.attribute_cloned_or_default(ATTR_TRANSFORM, index);
+        let transform = Affine::new((label_transform * glyph_transform).to_cols_array());
+        let mut path = BezPath::new();
+        let mut previous_end = None;
+        for (_, segment, start, end) in element.segment_iter() {
+            let segment = transform * segment;
+            if previous_end != Some(start) {
+                path.move_to(segment.start());
+            }
+            path.push(segment.as_path_el());
+            previous_end = Some(end);
+        }
+        if !path.is_empty() {
+            name_paths.push(path);
+        }
+    }
+    name_paths
+}
+
 impl ArtboardOverlay {
     pub fn prepare(overlay: GddArtboardCanvasOverlay) -> Self {
-        let typesetting = TypesettingConfig {
-            font_size: 12.,
-            line_height_ratio: 1.2,
-            align: TextAlign::AlignLeft,
-            ..Default::default()
-        };
-        let (size, text) = TextContext::with_thread_local(|context| {
-            (
-                context.bounding_box(&overlay.name, &FALLBACK_FONT_RESOURCE, typesetting, false),
-                context.to_path(&overlay.name, &FALLBACK_FONT_RESOURCE, typesetting, false),
-            )
-        });
-        let label_transform =
-            overlay.name_transform * DAffine2::from_translation(-DVec2::Y * size.y);
-        let mut name_paths = Vec::new();
-        for index in 0..text.len() {
-            let Some(element) = text.element(index) else {
-                continue;
-            };
-            let glyph_transform: DAffine2 = text.attribute_cloned_or_default(ATTR_TRANSFORM, index);
-            let transform = Affine::new((label_transform * glyph_transform).to_cols_array());
-            let mut path = BezPath::new();
-            let mut previous_end = None;
-            for (_, segment, start, end) in element.segment_iter() {
-                let segment = transform * segment;
-                if previous_end != Some(start) {
-                    path.move_to(segment.start());
-                }
-                path.push(segment.as_path_el());
-                previous_end = Some(end);
-            }
-            if !path.is_empty() {
-                name_paths.push(path);
-            }
-        }
+        let name_paths = label_paths(&overlay.name, 12., overlay.name_transform);
         Self {
             name_paths,
             outline: overlay.outline,
@@ -606,6 +610,383 @@ impl DocumentNavigation {
     }
 }
 
+pub(crate) const SCROLLBAR_WIDTH: f64 = 12.;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasScrollbar {
+    pub vertical: bool,
+    pub start: f64,
+    pub length: f64,
+    travel: f64,
+    multiplier: f64,
+}
+
+impl CanvasScrollbar {
+    pub fn pair(document: &DocumentMessageHandler, size: DVec2) -> Option<[Self; 2]> {
+        use graphite_editor::consts::{ASYMPTOTIC_EFFECT, SCALE_EFFECT, SCROLLBAR_SPACING};
+        if !size.is_finite() || size.min_element() <= SCROLLBAR_WIDTH * 3. {
+            return None;
+        }
+        let center = size / 2.;
+        let scale = 0.5 + ASYMPTOTIC_EFFECT + document.document_ptz.zoom() * SCALE_EFFECT;
+        let [min, max] = document
+            .network_interface
+            .document_bounds_viewport_space(true)
+            .unwrap_or([center; 2]);
+        if !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        let first = min.min(center) - size * scale;
+        let last = max.max(center) + size * scale;
+        let extent = (last - first) * (1. + SCROLLBAR_SPACING);
+        let multiplier = extent - size;
+        let position = DVec2::splat(0.5) - (first.lerp(last, 0.5) - center) / multiplier;
+        let fraction = size / extent;
+        if !position.is_finite()
+            || !fraction.is_finite()
+            || !multiplier.is_finite()
+            || multiplier.min_element() <= 0.
+        {
+            return None;
+        }
+        let bar = |vertical, span: f64, fraction: f64, position: f64, multiplier| {
+            let track = span;
+            let length = (track * fraction).max(1.);
+            let travel = track - length;
+            Self {
+                vertical,
+                start: position.clamp(0., 1.) * travel,
+                length,
+                travel,
+                multiplier,
+            }
+        };
+        Some([
+            bar(false, size.x, fraction.x, position.x, multiplier.x),
+            bar(true, size.y, fraction.y, position.y, multiplier.y),
+        ])
+    }
+
+    fn direction(&self) -> DVec2 {
+        if self.vertical { DVec2::Y } else { DVec2::X }
+    }
+
+    pub fn page(&self, pointer: DVec2, size: DVec2) -> Option<DVec2> {
+        let axis = self.direction();
+        let along = pointer.dot(axis);
+        if along < self.start {
+            Some(axis * size)
+        } else if along > self.start + self.length {
+            Some(-axis * size)
+        } else {
+            None
+        }
+    }
+
+    pub fn pan_delta(&self, delta: DVec2) -> DVec2 {
+        let axis = self.direction();
+        let movement = delta.dot(axis).clamp(-self.start, self.travel - self.start);
+        -axis * movement / self.travel * self.multiplier
+    }
+}
+
+const RULER_THICKNESS: f64 = 16.;
+
+#[derive(Clone, Copy)]
+struct RulerAxis {
+    vertical: bool,
+    origin: f64,
+    spacing: f64,
+    step: f64,
+    cross: DVec2,
+}
+
+impl RulerAxis {
+    fn project(&self, point: DVec2) -> f64 {
+        if self.vertical {
+            point.y - point.x * self.cross.y / self.cross.x
+        } else {
+            point.x - point.y * self.cross.x / self.cross.y
+        }
+    }
+
+    fn position(&self, along: f64, depth: f64) -> DVec2 {
+        if self.vertical {
+            DVec2::new(depth, along)
+        } else {
+            DVec2::new(along, depth)
+        }
+    }
+
+    fn axes(navigation: DocumentNavigation, size: DVec2) -> Option<[Self; 2]> {
+        let camera = navigation.camera;
+        let origin = navigation.document_to_pane(size).translation;
+        let zoom = camera.zoom();
+        let tilt = camera.tilt();
+        if !origin.is_finite() || !zoom.is_finite() || zoom <= 0. || !tilt.is_finite() {
+            return None;
+        }
+        let interval = 100. * 2_f64.powf(-zoom.log2().ceil());
+        let interval = if interval < 1. {
+            10_f64.powf(interval.log10().ceil())
+        } else if interval < 12.5 {
+            2. * (interval / 2.).round()
+        } else {
+            interval
+        };
+
+        // The pinned rulers switch their tracked document axis at every diagonal.
+        let horizontal = DVec2::from_angle(tilt);
+        let vertical = horizontal.perp();
+        let quadrant = ((tilt.rem_euclid(std::f64::consts::TAU) + std::f64::consts::FRAC_PI_4)
+            / std::f64::consts::FRAC_PI_2)
+            .floor() as usize
+            % 4;
+        let (across, down, horizontal_step, vertical_step) = match quadrant {
+            0 => (horizontal, vertical, interval, interval),
+            1 => (-vertical, horizontal, -interval, interval),
+            2 => (-horizontal, -vertical, -interval, -interval),
+            _ => (vertical, -horizontal, interval, -interval),
+        };
+        let axis = |vertical: bool, mut cross: DVec2, step| {
+            if camera.flip {
+                cross.x = -cross.x;
+            }
+            let component = if vertical { cross.x } else { cross.y };
+            let mut axis = Self {
+                vertical,
+                origin: 0.,
+                spacing: interval * zoom / component.abs(),
+                step,
+                cross: cross * -component.signum(),
+            };
+            axis.origin = axis.project(origin);
+            (axis.origin.is_finite() && axis.spacing.is_finite() && axis.spacing >= 1.)
+                .then_some(axis)
+        };
+        Some([
+            axis(false, down, horizontal_step)?,
+            axis(true, across, vertical_step)?,
+        ])
+    }
+}
+
+pub(crate) struct CanvasRulers {
+    axes: [RulerAxis; 2],
+    selection: Option<[DVec2; 4]>,
+    background: Rgba,
+    foreground: Rgba,
+    accent: Rgba,
+}
+
+impl CanvasRulers {
+    pub fn new(
+        navigation: DocumentNavigation,
+        size: DVec2,
+        selection: Option<[DVec2; 2]>,
+        colors: [Rgba; 3],
+    ) -> Option<Self> {
+        let axes = RulerAxis::axes(navigation, size)?;
+        let transform = navigation.document_to_pane(size);
+        let selection = selection.map(|[min, max]| {
+            [min, DVec2::new(max.x, min.y), max, DVec2::new(min.x, max.y)]
+                .map(|point| transform.transform_point2(point))
+        });
+        let [background, foreground, accent] = colors;
+        Some(Self {
+            axes,
+            selection,
+            background,
+            foreground,
+            accent,
+        })
+    }
+
+    pub fn paint(&self, pane: Bounds<Pixels>, window: &mut Window) {
+        let pointer = window.mouse_position();
+        let cursor = pane
+            .contains(&pointer)
+            .then(|| logical_vector(pointer - pane.origin));
+        let thickness = px(RULER_THICKNESS as f32);
+        let size = pane.size;
+        if size.width <= thickness || size.height <= thickness {
+            return;
+        }
+        window.with_content_mask(Some(gpui::ContentMask { bounds: pane }), |window| {
+            for axis in self.axes {
+                let length = f64::from(f32::from(if axis.vertical {
+                    size.height
+                } else {
+                    size.width
+                }));
+                let bar = if axis.vertical {
+                    gpui::size(thickness, size.height)
+                } else {
+                    gpui::size(size.width, thickness)
+                };
+                let bounds = Bounds::new(pane.origin, bar);
+                window.paint_quad(gpui::fill(bounds, self.background));
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    let component = if axis.vertical {
+                        axis.cross.x
+                    } else {
+                        axis.cross.y
+                    };
+                    let micro = if component.abs().recip() > 1.3 { 1 } else { 2 };
+                    let divisions = 5 * micro;
+                    let first = axis.origin.rem_euclid(axis.spacing).floor() - axis.spacing;
+                    let first_label = ((first - axis.origin) / axis.spacing).round();
+                    let mut ticks = PathBuilder::stroke(px(1.));
+                    let tick = |path: &mut PathBuilder, along: f64, depth: f64| {
+                        let start = axis.position(along.round() + 0.5, RULER_THICKNESS);
+                        if let Some(start_point) = pane_point(start, pane.origin)
+                            && let Some(end_point) =
+                                pane_point(start + axis.cross * depth, pane.origin)
+                        {
+                            path.move_to(start_point);
+                            path.line_to(end_point);
+                        }
+                    };
+                    let count = ((length + RULER_THICKNESS - first) / axis.spacing).ceil() as usize;
+                    for major in 0..count {
+                        let location = first + major as f64 * axis.spacing;
+                        for index in 0..divisions {
+                            let depth = if index == 0 {
+                                RULER_THICKNESS
+                            } else if index % micro == 0 {
+                                6.
+                            } else {
+                                3.
+                            };
+                            tick(
+                                &mut ticks,
+                                location + axis.spacing * index as f64 / divisions as f64,
+                                depth,
+                            );
+                        }
+                        let value = (first_label + major as f64) * axis.step;
+                        let forward = if axis.vertical {
+                            -axis.cross.y
+                        } else {
+                            axis.cross.x
+                        };
+                        let tip = forward * RULER_THICKNESS * if forward < 0. { 0.5 } else { 1. };
+                        let along = if axis.vertical {
+                            location.round() + 1. - tip
+                        } else {
+                            location.round() + 2. + tip
+                        };
+                        axis.paint_label(value, along, pane.origin, self.foreground, window);
+                    }
+                    paint_overlay_path(ticks, self.foreground, window);
+                    if let Some(pointer) = cursor {
+                        let mut indicator = PathBuilder::stroke(px(1.));
+                        tick(
+                            &mut indicator,
+                            axis.project(pointer),
+                            RULER_THICKNESS / component.abs(),
+                        );
+                        paint_overlay_path(indicator, self.accent, window);
+                    }
+                });
+                if let Some(corners) = self.selection {
+                    let positions = corners.map(|p| axis.project(p).round());
+                    let min = positions.into_iter().fold(f64::INFINITY, f64::min);
+                    let max = positions.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                    if min <= length && max >= 0. {
+                        let start = axis.position(min.max(0.), RULER_THICKNESS);
+                        let end = axis.position(max.min(length), RULER_THICKNESS) + DVec2::ONE;
+                        if let Some(start) = pane_point(start, pane.origin)
+                            && let Some(end) = pane_point(end, pane.origin)
+                        {
+                            window.paint_quad(gpui::fill(
+                                Bounds::from_corners(start, end),
+                                self.accent,
+                            ));
+                        }
+                        for position in [min, max] {
+                            if (-2. ..=length + 2.).contains(&position)
+                                && let Some(origin) = pane_point(
+                                    axis.position(position, RULER_THICKNESS) - DVec2::splat(2.),
+                                    pane.origin,
+                                )
+                            {
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(origin, gpui::size(px(5.), px(5.))),
+                                    self.accent,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            window.paint_quad(gpui::fill(
+                Bounds::new(pane.origin, gpui::size(thickness, thickness)),
+                self.background,
+            ));
+        });
+    }
+}
+
+impl RulerAxis {
+    fn paint_label(
+        &self,
+        value: f64,
+        mut along: f64,
+        origin: Point<Pixels>,
+        color: Rgba,
+        window: &mut Window,
+    ) {
+        // Shaping once keeps pointer motion independent of font lookup and layout.
+        static GLYPHS: std::sync::LazyLock<Vec<(char, Vec<BezPath>)>> =
+            std::sync::LazyLock::new(|| {
+                "0123456789.-"
+                    .chars()
+                    .map(|digit| {
+                        (
+                            digit,
+                            label_paths(&digit.to_string(), 10., DAffine2::IDENTITY),
+                        )
+                    })
+                    .collect()
+            });
+        if !value.is_finite() {
+            return;
+        }
+        let value = if value.abs() < 1e-9 { 0. } else { value };
+        let label = if self.step.abs() < 1. {
+            let digits = (-self.step.abs().log10()).round() as usize;
+            format!("{value:.digits$}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        } else {
+            value.to_string()
+        };
+        let rotation = if self.vertical {
+            Affine::rotate(-std::f64::consts::FRAC_PI_2)
+        } else {
+            Affine::IDENTITY
+        };
+        for digit in label.chars() {
+            let Some((_, paths)) = GLYPHS.iter().find(|(character, _)| *character == digit) else {
+                continue;
+            };
+            let position = self.position(along, 9.);
+            let transform = Affine::translate((position.x, position.y)) * rotation;
+            for glyph in paths {
+                if let Some(builder) =
+                    filled_path_builder(&(transform * glyph), origin, gpui::FillRule::NonZero)
+                {
+                    paint_overlay_path(builder, color, window);
+                }
+            }
+            let width = if digit == '.' { 3. } else { 6. };
+            along += if self.vertical { -width } else { width };
+        }
+    }
+}
+
 pub(crate) fn artboard_outline(
     geometry: GddArtboardGeometry,
     document_to_pane: DAffine2,
@@ -777,6 +1158,50 @@ mod tests {
                 dimensions: DVec2::new(8., 40.),
             }),
         );
+    }
+
+    #[test]
+    fn at_gra_view_004_1_rulers_follow_viewport_axes_and_intervals() {
+        let size = DVec2::new(640., 480.);
+        let mut navigation = DocumentNavigation {
+            camera: PTZ::default(),
+            document_size: size,
+        };
+        let axes = |view| RulerAxis::axes(view, size).expect("finite camera");
+        for (zoom, interval) in [
+            (0.5, 200.),
+            (1., 100.),
+            (3., 25.),
+            (8., 12.5),
+            (16., 6.),
+            (32., 4.),
+            (64., 2.),
+            (128., 1.),
+        ] {
+            navigation.camera.set_zoom(zoom);
+            let [across, down] = axes(navigation);
+            for axis in [across, down] {
+                assert_eq!(axis.step, interval);
+                assert_eq!(axis.spacing, interval * zoom);
+            }
+        }
+        navigation.camera.set_zoom(2.);
+        navigation.camera.pan = DVec2::new(41., -77.);
+        for angle in [0_f64, 30., 45., 90., 120., 180., 220., 270., 345., -45.] {
+            navigation.camera.set_tilt(angle.to_radians());
+            let transform = navigation.document_to_pane(size);
+            let [horizontal, vertical] = axes(navigation);
+            let origin = transform.transform_point2(DVec2::ZERO);
+            for axis in [horizontal, vertical] {
+                assert!((axis.project(origin) - axis.origin).abs() < 1e-7);
+                let at = |delta| axis.project(transform.transform_point2(delta)) - axis.origin;
+                let (x, y) = (at(DVec2::X * axis.step), at(DVec2::Y * axis.step));
+                assert!((x + y - axis.spacing).abs() < 1e-7);
+                assert!(x.abs().min(y.abs()) < 1e-7);
+            }
+        }
+        navigation.camera.pan = DVec2::splat(f64::NAN);
+        assert!(RulerAxis::axes(navigation, size).is_none());
     }
 
     #[test]
