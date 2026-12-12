@@ -1346,6 +1346,26 @@ impl Render for DependencyDiagramItem {
                         cx.listener(|item, _, window, cx| item.save_diagram_image(window, cx)),
                     ),
             )
+            .child(
+                IconButton::new("dependency-diagram-actions", ui::IconName::Ellipsis)
+                    .shape(ui::IconButtonShape::Square)
+                    .tab_index(0_isize)
+                    .aria_label("Dependency diagram actions")
+                    .tooltip(ui::Tooltip::text("Actions for the selection or diagram"))
+                    .on_click(cx.listener(|item, event: &gpui::ClickEvent, window, cx| {
+                        let target = item.selected_context_target(cx);
+                        let position = event.position();
+                        item.show_context_menu_at(
+                            target,
+                            GraphPoint {
+                                x: position.x.into(),
+                                y: position.y.into(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            )
             .child(crate::DependenciesPanel::ordered_operations_button());
 
         let context_state = self.context_state.clone();
@@ -2846,20 +2866,7 @@ mod tests {
 
         for activation_key in ["enter", "space"] {
             item.update(cx, |item, cx| item.move_viewport_to_overview(pointer, cx));
-            cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                let keystroke = gpui::Keystroke::parse(activation_key).expect("activation key");
-                window.dispatch_event(
-                    gpui::KeyDownEvent {
-                        keystroke: keystroke.clone(),
-                        is_held: false,
-                        prefer_character_input: false,
-                    }
-                    .to_platform_input(),
-                    cx,
-                );
-                window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
-            });
+            activate_button(cx, activation_key);
             cx.update(|_, cx| {
                 let canvas = item.read(cx).canvas.read(cx);
                 let origin = canvas.graph.positions.get("c1").expect("selected block");
@@ -2959,6 +2966,23 @@ mod tests {
             !svg.contains("flowchart"),
             "the export is not the Mermaid payload"
         );
+    }
+
+    fn activate_button(cx: &mut gpui::VisualTestContext, activation_key: &str) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let keystroke = gpui::Keystroke::parse(activation_key).expect("activation key");
+            window.dispatch_event(
+                gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
     }
 
     #[gpui::test]
@@ -3068,6 +3092,33 @@ mod tests {
             "toolbar focus must not open a menu for a previously selected dependency"
         );
         assert!(aria_focus(cx, "Fit dependency diagram", "Button"));
+
+        assert!((0..32).any(|_| {
+            cx.simulate_keystrokes("tab");
+            aria_focus(cx, "Dependency diagram actions", "Button")
+        }));
+        activate_button(cx, "enter");
+        assert!(context_handle.is_deployed());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().expect("diagram actions"))
+                    .expect("accessibility JSON");
+            let nodes = tree["nodes"].as_object().expect("menu nodes");
+            assert!(
+                nodes
+                    .values()
+                    .any(|node| node["aria"]["label"] == "Fit Diagram")
+            );
+            assert!(!nodes.values().any(|node| node["aria"]["label"] == "Layout"));
+            assert!(matches!(
+                item.read(cx).selected_context_target(cx),
+                DependencyDiagramContextTarget::Selection { .. }
+            ));
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(!context_handle.is_deployed());
+        assert!(aria_focus(cx, "Dependency diagram actions", "Button"));
 
         assert!(
             (0..32).any(|_| {
