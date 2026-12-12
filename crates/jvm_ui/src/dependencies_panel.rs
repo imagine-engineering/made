@@ -21,8 +21,8 @@ use project::{
     jvm_project::{
         GradleAnnotationProcessorOutput, GradleProject, JdtlsImportedBuildKind, JdtlsProject,
         JdtlsProjectMembership, JdtlsProjectSnapshot, JvmBuildOperation, JvmBuildOperationReceipt,
-        KotlinBuildSystem, KotlinWorkspaceDependency, KotlinWorkspaceSnapshot,
-        MavenOperationOptions, MavenOperationProfile, MavenReactorFailurePolicy,
+        KotlinBuildSystem, KotlinWorkspaceDependency, KotlinWorkspaceSnapshot, MavenChecksumPolicy,
+        MavenLogLevel, MavenOperationOptions, MavenOperationProfile, MavenReactorFailurePolicy,
     },
     lsp_store::{
         LocalJvmBuildImport, RemoteJvmBuildReimport, RemoteJvmReimportCancellation,
@@ -9154,6 +9154,30 @@ fn parse_maven_operation_options(value: &str) -> anyhow::Result<MavenOperationOp
                 );
                 options.non_recursive = true;
             }
+            "-C" | "--strict-checksums" | "-c" | "--lax-checksums" => {
+                anyhow::ensure!(
+                    options.checksum_policy.is_none(),
+                    "Choose one Maven checksum policy: --strict-checksums or --lax-checksums"
+                );
+                options.checksum_policy = Some(match argument.as_str() {
+                    "-C" | "--strict-checksums" => MavenChecksumPolicy::Strict,
+                    _ => MavenChecksumPolicy::Lax,
+                });
+            }
+            "-q" | "--quiet" | "-X" | "--debug" => {
+                anyhow::ensure!(
+                    options.log_level.is_none(),
+                    "Choose one Maven log level: --quiet or --debug"
+                );
+                options.log_level = Some(match argument.as_str() {
+                    "-q" | "--quiet" => MavenLogLevel::Quiet,
+                    _ => MavenLogLevel::Debug,
+                });
+            }
+            "-e" | "--errors" => {
+                anyhow::ensure!(!options.show_errors, "Configure Maven errors only once");
+                options.show_errors = true;
+            }
             "-ff" | "--fail-fast" | "-fae" | "--fail-at-end" => {
                 anyhow::ensure!(
                     options.failure_policy.is_none(),
@@ -9204,7 +9228,7 @@ fn parse_maven_operation_options(value: &str) -> anyhow::Result<MavenOperationOp
                     options.threads = Some(threads.parse()?);
                 } else {
                     anyhow::bail!(
-                        "Use a declared profile with -P or --activate-profiles, -DskipTests, --non-recursive, --fail-fast, --fail-at-end, or --threads"
+                        "Use a declared profile with -P or --activate-profiles, -DskipTests, --non-recursive, --fail-fast, --fail-at-end, --threads, --strict-checksums, --lax-checksums, --quiet, --debug or --errors"
                     );
                 }
             }
@@ -11024,7 +11048,7 @@ impl Render for DependenciesPanel {
                             .aria_description(if selected_gradle_task {
                                 "Enter a JSON array such as [\"--option=value\", \"--flag\", \"--no-other-flag\"]. Boolean task options use flags. Opposite spellings require complete task metadata. Gradle validates other option values."
                             } else {
-                                "Enter a JSON array with -Pprofile, -P!profile, -DskipTests, --non-recursive, --fail-fast or --fail-at-end, and --threads=2 or --threads=0.5C. Maven options apply to the entire run."
+                                "Enter a JSON array with -Pprofile, -P!profile, -DskipTests, --non-recursive, --fail-fast or --fail-at-end, --threads=2 or --threads=0.5C, --strict-checksums or --lax-checksums, --quiet or --debug, and --errors. Maven options apply to the entire run."
                             })
                             .on_a11y_action(gpui::AccessibleAction::SetValue, {
                                 let editor = self.operation_option_editor.downgrade();
@@ -11178,6 +11202,40 @@ mod tests {
                 id_base: "fixture".into(),
             },
             label,
+        }
+    }
+
+    #[test]
+    fn maven_checksum_and_logging_flags_keep_case_and_reject_duplicates() {
+        for (short, long, checksum_policy, log_level) in [
+            (
+                r#"["-C","-X","-e"]"#,
+                r#"["--strict-checksums","--debug","--errors"]"#,
+                MavenChecksumPolicy::Strict,
+                MavenLogLevel::Debug,
+            ),
+            (
+                r#"["-c","-q","-e"]"#,
+                r#"["--lax-checksums","--quiet","--errors"]"#,
+                MavenChecksumPolicy::Lax,
+                MavenLogLevel::Quiet,
+            ),
+        ] {
+            for input in [short, long] {
+                let options = parse_maven_operation_options(input).expect("valid Maven flags");
+                assert_eq!(options.checksum_policy, Some(checksum_policy));
+                assert_eq!(options.log_level, Some(log_level));
+                assert!(options.show_errors);
+                assert_eq!(options.option_count(), 3);
+            }
+        }
+        for input in [
+            r#"["-C","--strict-checksums"]"#,
+            r#"["--debug","-X"]"#,
+            r#"["-e","--errors"]"#,
+            r#"["--quiet=true"]"#,
+        ] {
+            assert!(parse_maven_operation_options(input).is_err(), "{input}");
         }
     }
 
@@ -17360,6 +17418,8 @@ mod tests {
                     let error = panel.operation_notice.as_deref().expect("profile error");
                     assert!(error.contains("declared") && !error.contains("private-canary"));
                     for (options, expected) in [
+                        (r#"["-C","--lax-checksums"]"#, "Choose one Maven checksum policy"),
+                        (r#"["--debug","-q"]"#, "Choose one Maven log level"),
                         (
                             r#"["--fail-fast","--fail-at-end"]"#,
                             "Choose one Maven failure policy",
@@ -17397,7 +17457,7 @@ mod tests {
                     }
                     input.update(cx, |editor, cx| {
                         editor.set_text(
-                            r#"["--activate-profiles","+ci,!legacy","-DskipTests","-N","-fae","-T","2"]"#,
+                            r#"["--activate-profiles","+ci,!legacy","-DskipTests","-N","-fae","-T","2","-c","-q","-e"]"#,
                             window,
                             cx,
                         );
@@ -17481,7 +17541,7 @@ mod tests {
                 } else {
                     assert_eq!(task.args, expected.template.args);
                     assert_eq!(
-                        task.args.get(3..10).expect("Maven arguments"),
+                        task.args.get(3..13).expect("Maven arguments"),
                         [
                             "--activate-profiles",
                             "ci,!legacy",
@@ -17490,6 +17550,9 @@ mod tests {
                             "--fail-at-end",
                             "--threads",
                             "2",
+                            "--lax-checksums",
+                            "--quiet",
+                            "--errors",
                         ]
                     );
                 }

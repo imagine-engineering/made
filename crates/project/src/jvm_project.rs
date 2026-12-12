@@ -3489,6 +3489,24 @@ pub struct MavenOperationOptions {
     pub failure_policy: Option<MavenReactorFailurePolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threads: Option<MavenReactorThreads>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_policy: Option<MavenChecksumPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<MavenLogLevel>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_errors: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MavenChecksumPolicy {
+    Strict,
+    Lax,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MavenLogLevel {
+    Quiet,
+    Debug,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3940,6 +3958,9 @@ impl MavenOperationOptions {
             + usize::from(self.non_recursive)
             + usize::from(self.failure_policy.is_some())
             + usize::from(self.threads.is_some())
+            + usize::from(self.checksum_policy.is_some())
+            + usize::from(self.log_level.is_some())
+            + usize::from(self.show_errors)
     }
 
     fn append_arguments(&self, maven: &MavenProject, arguments: &mut Vec<String>) -> Result<()> {
@@ -3992,6 +4013,23 @@ impl MavenOperationOptions {
         }
         if let Some(threads) = &self.threads {
             arguments.extend(["--threads".into(), threads.0.clone()]);
+        }
+        if let Some(policy) = self.checksum_policy {
+            let flag = match policy {
+                MavenChecksumPolicy::Strict => "--strict-checksums",
+                MavenChecksumPolicy::Lax => "--lax-checksums",
+            };
+            arguments.push(flag.into());
+        }
+        if let Some(level) = self.log_level {
+            let flag = match level {
+                MavenLogLevel::Quiet => "--quiet",
+                MavenLogLevel::Debug => "--debug",
+            };
+            arguments.push(flag.into());
+        }
+        if self.show_errors {
+            arguments.push("--errors".into());
         }
         Ok(())
     }
@@ -11792,12 +11830,25 @@ mod tests {
             non_recursive: true,
             failure_policy: Some(MavenReactorFailurePolicy::FailAtEnd),
             threads: Some("0.50C".parse()?),
+            checksum_policy: Some(MavenChecksumPolicy::Strict),
+            log_level: Some(MavenLogLevel::Debug),
+            show_errors: true,
         };
+        let mut request = proto::ResolveJvmBuildOperation {
+            worktree_id: receipt.worktree_id.to_proto(),
+            server_id: receipt.server_id.to_proto(),
+            snapshot_generation: receipt.generation,
+            module_path: receipt.module_root.path.as_unix_str().to_owned(),
+            selection_json: receipt.remote_selection_json()?,
+            ..Default::default()
+        };
+        let host = JvmBuildOperationReceipt::from_remote_selection(&request)?;
+        assert_eq!(host, receipt);
+        assert_eq!(host.maven_options.option_count(), 9);
+        request.selection_json = request.selection_json.replace("\"Strict\"", "\"--file\"");
+        assert!(JvmBuildOperationReceipt::from_remote_selection(&request).is_err());
         assert_eq!(
-            receipt
-                .plan(&snapshot, true, PathStyle::Unix)?
-                .template
-                .args,
+            host.plan(&snapshot, true, PathStyle::Unix)?.template.args,
             [
                 "--offline",
                 "--file",
@@ -11809,6 +11860,9 @@ mod tests {
                 "--fail-at-end",
                 "--threads",
                 "0.5C",
+                "--strict-checksums",
+                "--debug",
+                "--errors",
                 "verify"
             ]
         );

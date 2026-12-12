@@ -558,6 +558,16 @@ with `--threads=2` or a multiplier with `--threads=0.5C`. You can also enter
 the flag and value separately, such as `["--threads", "0.5C"]`. Maven
 calculates the multiplier against the host JVM's available processors.
 
+For quieter output, use `--quiet` (`-q`). For detailed Maven logs, use
+`--debug` (`-X`). Add `--errors` (`-e`) for exception details. For example,
+`["--quiet", "--errors"]` shows errors with their stack traces. The Task
+still reports the build's exit status.
+
+Use `--strict-checksums` (`-C`) to fail on a checksum mismatch or
+`--lax-checksums` (`-c`) to warn when Maven checks a transfer. Discovered
+Tasks stay offline. These flags do not recheck cached artifacts. A strict
+policy in `.mvn/maven.config` takes precedence over a lax flag in Task options.
+
 These options apply to the entire ordered Maven run. Conflicting options in
 queued entries prevent dispatch. Maven still applies its own precedence for
 `.mvn/maven.config`. For example, a configured fail-fast flag takes
