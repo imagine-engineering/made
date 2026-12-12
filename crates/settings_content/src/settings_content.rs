@@ -1509,6 +1509,58 @@ pub struct SshPortForwardOption {
 pub struct GraphiteSettingsContent {
     /// Whether to enable the Brush tool. Defaults to false.
     pub brush_tool: Option<bool>,
+    /// How box and lasso gestures select artwork and path segments.
+    pub selection_mode: Option<GraphiteSelectionMode>,
+    /// How the Graphite node graph routes wires between ports.
+    pub graph_wire_style: Option<GraphiteGraphWireStyle>,
+    /// Whether an unmodified wheel gesture zooms the Graphite Canvas.
+    pub zoom_with_scroll: Option<bool>,
+    /// Graphite Canvas zoom speed. Defaults to 50.
+    #[schemars(range(min = 1, max = 100))]
+    pub viewport_zoom_wheel_rate: Option<u32>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphiteSelectionMode {
+    #[default]
+    Touched,
+    Enclosed,
+    Directional,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphiteGraphWireStyle {
+    #[default]
+    Direct,
+    GridAligned,
 }
 
 /// Settings for configuring REPL display and behavior.

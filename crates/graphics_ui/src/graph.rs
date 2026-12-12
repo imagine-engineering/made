@@ -7,7 +7,7 @@ use gpui::{
 use graphics_core::evaluate::UnaryNumericOperation;
 use graphics_core::formats::gdd::{
     GddGraphGeometry, GddGraphInputPort, GddGraphNetwork, GddGraphNode, GddGraphPortSource,
-    GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder, GddResolvedNumericPorts,
+    GddGraphWire, GddLayerGrouping, GddLayerOpacityKind, GddLayerOrder, GddResolvedNumericPorts,
     GddRootLayerChange, ImportOrExport,
 };
 use graphite_core_types::BlendMode;
@@ -299,6 +299,42 @@ pub(crate) struct SavedGraphView<'a> {
     pub revision: &'a Arc<()>,
     pub drag_start: Option<&'a SavedGraphDragStart>,
     pub box_selection: &'a SavedGraphBoxSelection,
+}
+
+pub(crate) fn saved_graph_wire_points(wire: &GddGraphWire, scale: f64, cx: &App) -> Vec<[f64; 2]> {
+    use graphite_editor::messages::portfolio::document::utility_types::wires::{
+        GraphWireStyle, build_vector_wire,
+    };
+    use graphite_graph_craft::document::value::DVec2;
+    use graphite_std::vector_types::kurbo::{PathEl, flatten};
+    use settings::GraphiteGraphWireStyle;
+
+    let style = crate::tools::graphite_settings(cx)
+        .and_then(|settings| settings.graph_wire_style)
+        .unwrap_or_default();
+    let start = DVec2::from_array(wire.start);
+    let end = DVec2::from_array(wire.end);
+    // Grid routing adds integer coordinates and offsets. Preserve a visible connection at extreme positions.
+    if start.abs().max(end.abs()).max_element() > f64::from(i32::MAX / 4) {
+        return vec![wire.start, wire.end];
+    }
+    let curve = build_vector_wire(
+        start,
+        end,
+        wire.vertical_start,
+        wire.vertical_end,
+        match style {
+            GraphiteGraphWireStyle::Direct => GraphWireStyle::Direct,
+            GraphiteGraphWireStyle::GridAligned => GraphWireStyle::GridAligned,
+        },
+    );
+    let mut points = Vec::new();
+    flatten(curve.iter(), 0.25 / scale, |element| {
+        if let PathEl::MoveTo(point) | PathEl::LineTo(point) = element {
+            points.push([point.x, point.y]);
+        }
+    });
+    points
 }
 
 pub(crate) fn render_saved_graph(
@@ -661,9 +697,12 @@ pub(crate) fn render_saved_graph(
             geometry
                 .wires
                 .iter()
-                .filter(|wire| intersects_viewport(wire[0][0], wire[1][0]))
+                .filter(|wire| intersects_viewport(wire.start[0], wire.end[0]))
                 .map(|wire| GraphWireStroke {
-                    points: wire.iter().copied().map(project).collect(),
+                    points: saved_graph_wire_points(wire, scale, cx)
+                        .into_iter()
+                        .map(project)
+                        .collect(),
                     width: px(2.),
                     color: rgb(0x77a7ff),
                 })

@@ -16,6 +16,7 @@ use graphite_editor::{
     consts::{BRUSH_FLOW_DEFAULT, BRUSH_HARDNESS_DEFAULT, BRUSH_SIZE_DEFAULT},
     messages::{
         portfolio::document::utility_types::misc::{AlignAggregate, AlignAxis, FlipAxis},
+        preferences::SelectionMode,
         tool::{
             common_functionality::shape_editor::SelectionShape,
             tool_messages::{path_tool::PathOverlayMode, select_tool::extend_lasso},
@@ -250,7 +251,46 @@ impl CanvasPathSelectionGesture {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasSelectionMode(SelectionMode);
+
+impl CanvasSelectionMode {
+    pub fn new(cx: &App) -> Self {
+        use settings::GraphiteSelectionMode;
+        let mode = graphite_settings(cx)
+            .and_then(|settings| settings.selection_mode)
+            .unwrap_or_default();
+        Self(match mode {
+            GraphiteSelectionMode::Touched => SelectionMode::Touched,
+            GraphiteSelectionMode::Enclosed => SelectionMode::Enclosed,
+            GraphiteSelectionMode::Directional => SelectionMode::Directional,
+        })
+    }
+
+    pub fn update(&mut self, start: DVec2, position: DVec2) {
+        // Both pinned tools latch the first direction past the threshold, even if the drag reverses.
+        if self.0 == SelectionMode::Directional
+            && start.distance_squared(position)
+                > graphite_editor::consts::DRAG_DIRECTION_MODE_DETERMINATION_THRESHOLD.powi(2)
+        {
+            self.0 = if position.x < start.x {
+                SelectionMode::Touched
+            } else {
+                SelectionMode::Enclosed
+            };
+        }
+    }
+
+    pub fn resolved(self) -> SelectionMode {
+        match self.0 {
+            SelectionMode::Directional => SelectionMode::Touched,
+            mode => mode,
+        }
+    }
+}
+
 pub(crate) struct CanvasPathSelectionPress {
+    pub mode: CanvasSelectionMode,
     pub gesture: CanvasPathSelectionGesture,
     pub pane: gpui::Bounds<gpui::Pixels>,
     pub start: DVec2,
@@ -263,6 +303,7 @@ impl CanvasPathSelectionPress {
             self.cancelled = true;
             return;
         }
+        self.mode.update(self.start, position);
         match &mut self.gesture {
             CanvasPathSelectionGesture::Pick(_)
             | CanvasPathSelectionGesture::Contour { .. }
@@ -522,9 +563,13 @@ pub(crate) fn paint_canvas_path_handles(
     }
 }
 
-pub(crate) fn brush_tool_enabled(cx: &App) -> bool {
+pub(crate) fn graphite_settings(cx: &App) -> Option<&settings::GraphiteSettingsContent> {
     cx.try_global::<SettingsStore>()
         .and_then(|store| store.merged_settings().graphite.as_ref())
+}
+
+pub(crate) fn brush_tool_enabled(cx: &App) -> bool {
+    graphite_settings(cx)
         .and_then(|settings| settings.brush_tool)
         .unwrap_or_default()
 }

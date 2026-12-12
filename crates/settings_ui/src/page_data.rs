@@ -112,6 +112,20 @@ fn developer_page(cx: &App) -> SettingsPage {
     items.extend([
         SettingsPageItem::SectionHeader("Graphite"),
         SettingsPageItem::SettingItem(SettingItem {
+            title: "Selection Mode",
+            description: "Choose how a box or lasso selects artwork and path segments. Directional selects touched items when dragging left and fully enclosed items when dragging right.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some("graphite.selection_mode"),
+                pick: |settings_content| settings_content.graphite.as_ref()?.selection_mode.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.graphite.get_or_insert_default().selection_mode = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+        SettingsPageItem::SettingItem(SettingItem {
             title: "Brush Tool",
             description: "Enable the Brush tool in the Graphite Canvas for editable brush stroke layers.",
             field: Box::new(SettingField {
@@ -123,6 +137,57 @@ fn developer_page(cx: &App) -> SettingsPage {
                 },
             }),
             metadata: None,
+            files: USER,
+        }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Graph Wire Style",
+            description: "Route wires directly between Graphite nodes or follow the grid.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some("graphite.graph_wire_style"),
+                pick: |settings_content| settings_content.graphite.as_ref()?.graph_wire_style.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.graphite.get_or_insert_default().graph_wire_style = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Zoom with Scroll",
+            description: "Zoom the Graphite Canvas with the scroll wheel. Hold Control to pan instead.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some("graphite.zoom_with_scroll"),
+                pick: |settings_content| settings_content.graphite.as_ref()?.zoom_with_scroll.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.graphite.get_or_insert_default().zoom_with_scroll = value;
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+        SettingsPageItem::SettingItem(SettingItem {
+            title: "Zoom Rate",
+            description: "Set the Graphite Canvas wheel zoom speed from 1 to 100. The default is 50.",
+            field: Box::new(SettingField {
+                organization_override: None,
+                json_path: Some("graphite.viewport_zoom_wheel_rate"),
+                pick: |settings_content| settings_content.graphite.as_ref()?.viewport_zoom_wheel_rate.as_ref(),
+                write: |settings_content, value, _| {
+                    settings_content.graphite.get_or_insert_default().viewport_zoom_wheel_rate = value.map(|rate| rate.clamp(1,100));
+                },
+            }),
+            metadata: None,
+            files: USER,
+        }),
+        SettingsPageItem::ActionLink(ActionLink {
+            title: "Reset Graphite Settings".into(),
+            description: Some("Restore Graphite defaults without changing other user settings.".into()),
+            button_text: "Reset Graphite".into(),
+            on_click: Arc::new(|_, window, cx| {
+                reset_graphite_settings(<dyn fs::Fs>::global(cx), window, cx);
+            }),
             files: USER,
         }),
     ]);
@@ -1555,6 +1620,44 @@ fn appearance_page() -> SettingsPage {
         title: "Appearance",
         items,
     }
+}
+
+#[cfg(feature = "graphite")]
+fn reset_graphite_settings(filesystem: Arc<dyn fs::Fs>, window: &mut gpui::Window, cx: &mut App) {
+    let answer = window.prompt(
+        gpui::PromptLevel::Warning,
+        "Reset Graphite settings?",
+        Some("This will remove your Graphite preferences and restore their defaults."),
+        &["Reset Graphite", "Cancel"],
+        cx,
+    );
+    window
+        .spawn(cx, async move |cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let reset = cx.update(|_, cx| {
+                settings::update_settings_file_with_completion(filesystem, cx, |content, _| {
+                    content.graphite = None;
+                })
+            });
+            let result: anyhow::Result<()> = async { reset?.await? }.await;
+            if let Err(error) = result {
+                log::error!("Failed to reset Graphite settings: {error:#}");
+                if let Err(error) = cx
+                    .prompt(
+                        gpui::PromptLevel::Critical,
+                        "Could not reset Graphite settings",
+                        Some(&error.to_string()),
+                        &["OK"],
+                    )
+                    .await
+                {
+                    log::debug!("Graphite reset error prompt closed: {error}");
+                }
+            }
+        })
+        .detach();
 }
 
 fn keymap_page() -> SettingsPage {
@@ -10856,6 +10959,219 @@ mod tests {
             let store = cx.global::<settings::SettingsStore>();
             assert_eq!((field.pick)(store.merged_settings()), Some(&false));
         });
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    async fn at_gra_pref_003_2_graphite_selection_modes_persist_and_reset(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use GraphiteSelectionMode::{Directional, Enclosed, Touched};
+        use settings::{GraphiteSelectionMode, RootUserSettings as _};
+
+        assert!(serde_json::from_str::<GraphiteSelectionMode>(r#""unknown""#).is_err());
+        let field = cx.update(|cx| {
+            let page = developer_page(cx);
+            let item = page
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::SettingItem(item)
+                        if item.field.json_path() == Some("graphite.selection_mode") =>
+                    {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+                .expect("Graphite Selection Mode setting");
+            assert_eq!(item.files, USER);
+            let field = *item
+                .field
+                .as_any()
+                .downcast_ref::<SettingField<GraphiteSelectionMode>>()
+                .expect("selection mode dropdown");
+            let store = settings::SettingsStore::new(cx, &settings::default_settings());
+            assert_eq!((field.pick)(store.raw_default_settings()), Some(&Touched));
+            cx.set_global(store);
+            field
+        });
+        let filesystem = fs::FakeFs::new(cx.executor());
+        let path = paths::settings_file();
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("user settings filename");
+        filesystem
+            .insert_tree(
+                path.parent().expect("user settings directory"),
+                serde_json::json!({filename: r#"{"graphite":{"brush_tool":true}}"#}),
+            )
+            .await;
+        for mode in [Some(Enclosed), Some(Touched), Some(Directional), None] {
+            let updated = cx.update(|cx| {
+                cx.global::<settings::SettingsStore>()
+                    .update_settings_file_with_completion(filesystem.clone(), move |content, cx| {
+                        (field.write)(content, mode, cx)
+                    })
+            });
+            updated
+                .await
+                .expect("settings writer completed")
+                .expect("selection mode persisted");
+            let saved = fs::Fs::load(filesystem.as_ref(), path)
+                .await
+                .expect("user settings file");
+            let saved = settings::UserSettingsContent::parse_json_with_comments(&saved)
+                .expect("valid preferences");
+            assert_eq!((field.pick)(&saved.content).copied(), mode);
+            assert_eq!(
+                saved
+                    .content
+                    .graphite
+                    .as_ref()
+                    .and_then(|graphite| graphite.brush_tool),
+                Some(true)
+            );
+            cx.update(|cx| {
+                let store = cx.global::<settings::SettingsStore>();
+                assert_eq!(
+                    (field.pick)(store.merged_settings()).copied(),
+                    Some(mode.unwrap_or_default())
+                );
+            });
+        }
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    async fn at_gra_pref_001_002_2_graphite_reset_preserves_host_settings(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use settings::{GraphiteSelectionMode, SettingsStore};
+        let initial = r#"{"base_keymap":"Emacs","theme":"One Dark","graphite":{"brush_tool":true,"selection_mode":"directional","zoom_with_scroll":true,"viewport_zoom_wheel_rate":78,"graph_wire_style":"grid_aligned"}}"#;
+        let filesystem = fs::FakeFs::new(cx.executor());
+        let path = paths::settings_file();
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("user settings filename");
+        filesystem
+            .insert_tree(
+                path.parent().expect("user settings directory"),
+                serde_json::json!({filename: initial}),
+            )
+            .await;
+        cx.update(|cx| {
+            let mut store = SettingsStore::new(cx, &settings::default_settings());
+            store
+                .set_user_settings(initial, cx)
+                .expect("load graphics and host preferences");
+            cx.set_global(store);
+        });
+        let window = cx.add_empty_window();
+        let malformed = r#"{"graphite":{"brush_tool":true"#;
+        fs::Fs::atomic_write(
+            filesystem.as_ref(),
+            path.to_path_buf(),
+            malformed.to_string(),
+        )
+        .await
+        .expect("simulate invalid user settings");
+        window.update(|window, cx| reset_graphite_settings(filesystem.clone(), window, cx));
+        window.simulate_prompt_answer("Reset Graphite");
+        window.run_until_parked();
+        assert_eq!(
+            window.pending_prompt().expect("reset failure").0,
+            "Could not reset Graphite settings"
+        );
+        window.simulate_prompt_answer("OK");
+        window.run_until_parked();
+        assert_eq!(
+            fs::Fs::load(filesystem.as_ref(), path)
+                .await
+                .expect("unchanged settings"),
+            malformed
+        );
+        fs::Fs::atomic_write(filesystem.as_ref(), path.to_path_buf(), initial.to_string())
+            .await
+            .expect("fix user settings");
+        for confirm in [false, true] {
+            window.update(|window, cx| reset_graphite_settings(filesystem.clone(), window, cx));
+            window.simulate_prompt_answer(if confirm { "Reset Graphite" } else { "Cancel" });
+            window.run_until_parked();
+            let saved = fs::Fs::load(filesystem.as_ref(), path)
+                .await
+                .expect("read settings");
+            let value: serde_json::Value = serde_json::from_str(&saved).expect("valid settings");
+            assert_eq!(value.get("theme"), Some(&serde_json::json!("One Dark")));
+            assert_eq!(value.get("base_keymap"), Some(&serde_json::json!("Emacs")));
+            if !confirm {
+                assert_eq!(saved, initial);
+            }
+            window.update(|_, cx| {
+                let settings = cx
+                    .global::<SettingsStore>()
+                    .merged_settings()
+                    .graphite
+                    .as_ref()
+                    .expect("graphics defaults");
+                assert_eq!(settings.brush_tool, Some(!confirm));
+                assert_eq!(settings.zoom_with_scroll, Some(!confirm));
+                assert_eq!(
+                    settings.graph_wire_style,
+                    Some(if confirm {
+                        settings::GraphiteGraphWireStyle::Direct
+                    } else {
+                        settings::GraphiteGraphWireStyle::GridAligned
+                    })
+                );
+                assert_eq!(
+                    settings.viewport_zoom_wheel_rate,
+                    Some(if confirm { 50 } else { 78 })
+                );
+                assert_eq!(
+                    settings.selection_mode,
+                    Some(if confirm {
+                        GraphiteSelectionMode::Touched
+                    } else {
+                        GraphiteSelectionMode::Directional
+                    })
+                );
+            });
+        }
+    }
+
+    #[cfg(feature = "graphite")]
+    #[gpui::test]
+    fn at_gra_pref_005_007_graphite_wheel_controls_respect_source_bounds(cx: &mut App) {
+        let page = developer_page(cx);
+        let setting = |path: &str| {
+            page.items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::SettingItem(item) if item.field.json_path() == Some(path) => {
+                        assert_eq!(item.files, USER);
+                        Some(item.field.as_any())
+                    }
+                    _ => None,
+                })
+                .expect("Graphite wheel setting")
+        };
+        let zoom = setting("graphite.zoom_with_scroll")
+            .downcast_ref::<SettingField<bool>>()
+            .expect("wheel toggle");
+        let rate = setting("graphite.viewport_zoom_wheel_rate")
+            .downcast_ref::<SettingField<u32>>()
+            .expect("wheel rate");
+        let mut content = SettingsContent::default();
+        (zoom.write)(&mut content, Some(true), cx);
+        for (input, expected) in [(0, 1), (1, 1), (52, 52), (100, 100), (101, 100)] {
+            (rate.write)(&mut content, Some(input), cx);
+            assert_eq!((rate.pick)(&content), Some(&expected));
+            assert_eq!((zoom.pick)(&content), Some(&true));
+        }
+        (rate.write)(&mut content, None, cx);
+        assert!((rate.pick)(&content).is_none());
     }
 
     #[test]

@@ -9,6 +9,7 @@ use graphite_editor::{
     consts::{
         COLOR_OVERLAY_BLUE, COLOR_OVERLAY_GRAY, VIEWPORT_SCROLL_RATE,
         VIEWPORT_ZOOM_MIN_FRACTION_COVER, VIEWPORT_ZOOM_WHEEL_RATE,
+        VIEWPORT_ZOOM_WHEEL_RATE_CHANGE,
     },
     messages::{
         input_mapper::utility_types::{keyboard::Key, pointer::ScrollDelta},
@@ -478,6 +479,7 @@ impl DocumentNavigation {
         pane: Bounds<Pixels>,
         event: &ScrollWheelEvent,
         line_height: Pixels,
+        preferences: Option<&settings::GraphiteSettingsContent>,
     ) -> Option<PTZ> {
         if !pane.contains(&event.position) {
             return None;
@@ -487,35 +489,51 @@ impl DocumentNavigation {
             return None;
         }
         let mut camera = self.camera;
-        let pane_delta =
-            if event.modifiers.control || (cfg!(target_os = "macos") && event.modifiers.platform) {
-                // The original wheel input uses DOM delta signs, opposite to GPUI scroll offsets.
-                let original = ScrollDelta::new(-delta.x, -delta.y, 0.);
-                let scroll = original.scroll_delta();
-                if !scroll.is_finite() || scroll == 0. {
-                    return None;
-                }
-                let factor = 1. + scroll.abs() * VIEWPORT_ZOOM_WHEEL_RATE;
-                let original_zoom = camera.zoom();
-                let zoom = if scroll < 0. {
-                    original_zoom * factor
-                } else {
-                    original_zoom / factor
-                };
-                let coverage_per_zoom = (self.document_size / viewport_size).max_element();
-                let minimum_zoom = VIEWPORT_ZOOM_MIN_FRACTION_COVER / coverage_per_zoom;
-                camera.set_zoom(zoom.max(minimum_zoom));
-                let anchor = logical_vector(event.position - pane.origin);
-                // Anchor using the zoom actually applied by PTZ, including at a zoom limit.
-                (viewport_size / 2. - anchor) * (1. - original_zoom / camera.zoom())
+        let zoom_with_scroll = preferences
+            .and_then(|settings| settings.zoom_with_scroll)
+            .unwrap_or_default();
+        let zoom = if zoom_with_scroll {
+            !event.modifiers.control && !event.modifiers.shift
+        } else {
+            event.modifiers.control || (cfg!(target_os = "macos") && event.modifiers.platform)
+        };
+        let pane_delta = if zoom {
+            // The original wheel input uses DOM delta signs, opposite to GPUI scroll offsets.
+            let original = ScrollDelta::new(-delta.x, -delta.y, 0.);
+            let scroll = original.scroll_delta();
+            if !scroll.is_finite() || scroll == 0. {
+                return None;
+            }
+            let rate = preferences
+                .and_then(|settings| settings.viewport_zoom_wheel_rate)
+                .unwrap_or(50)
+                .clamp(1, 100);
+            // Graphite's preferences dialog maps the displayed integer exponentially around 50.
+            let scale = (VIEWPORT_ZOOM_WHEEL_RATE_CHANGE * (f64::from(rate) - 50.) / 50.).exp();
+            let factor = 1. + scroll.abs() * (VIEWPORT_ZOOM_WHEEL_RATE * scale);
+            let original_zoom = camera.zoom();
+            let zoom = if scroll < 0. {
+                original_zoom * factor
             } else {
-                let delta = if event.modifiers.shift && !cfg!(target_os = "macos") {
-                    DVec2::new(delta.y, 0.)
-                } else {
-                    delta
-                };
-                delta * VIEWPORT_SCROLL_RATE
+                original_zoom / factor
             };
+            let coverage_per_zoom = (self.document_size / viewport_size).max_element();
+            let minimum_zoom = VIEWPORT_ZOOM_MIN_FRACTION_COVER / coverage_per_zoom;
+            camera.set_zoom(zoom.max(minimum_zoom));
+            let anchor = logical_vector(event.position - pane.origin);
+            // Anchor using the zoom actually applied by PTZ, including at a zoom limit.
+            (viewport_size / 2. - anchor) * (1. - original_zoom / camera.zoom())
+        } else {
+            let delta = if event.modifiers.shift
+                && !event.modifiers.control
+                && !cfg!(target_os = "macos")
+            {
+                DVec2::new(delta.y, 0.)
+            } else {
+                delta
+            };
+            delta * VIEWPORT_SCROLL_RATE
+        };
         camera.pan += self.document_delta(viewport_size, pane_delta);
         (camera != self.camera && camera.pan.is_finite()).then_some(camera)
     }

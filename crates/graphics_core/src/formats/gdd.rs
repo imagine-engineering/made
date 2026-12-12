@@ -70,6 +70,7 @@ use graphite_editor::{
     application::{Editor, Environment, Host, Platform},
     messages::{
         input_mapper::utility_types::keyboard::Key,
+        preferences::SelectionMode,
         prelude::{
             ClipboardMessage, DeferMessage, DocumentId, DocumentMessage, FontsMessageHandler,
             FrontendMessage, GraphOperationMessage, InputPreprocessorMessageHandler, Message,
@@ -5572,6 +5573,7 @@ pub const GDD_CANVAS_PATH_LASSO_LIMIT: usize = MAX_PREVIEW_VALUES;
 
 pub struct GddCanvasPathRegionSelection<'a> {
     pub shape: SelectionShape<'a>,
+    pub selection_mode: SelectionMode,
     pub change: SelectionChange,
     pub overlay_mode: PathOverlayMode,
     pub select_points: bool,
@@ -5897,10 +5899,18 @@ impl GddNumericGraphEvaluator {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GddGraphWire {
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub vertical_start: bool,
+    pub vertical_end: bool,
+}
+
 pub struct GddGraphGeometry {
     pub nodes: Vec<GddGraphNodeGeometry>,
     pub boundary_ports: Vec<(ImportOrExport, [f64; 2])>,
-    pub wires: Vec<[[f64; 2]; 2]>,
+    pub wires: Vec<GddGraphWire>,
     pub root_layers: Result<Vec<GddRootLayer>, GddArchiveError>,
 }
 
@@ -8505,7 +8515,17 @@ impl InspectedGddV1 {
                 let output = interface.upstream_output_connector(&input, path)?;
                 let start = finite_graph_point(interface.output_position(&output, path))?;
                 let end = finite_graph_point(interface.input_position(&input, path))?;
-                Some([start, end])
+                Some(GddGraphWire {
+                    start,
+                    end,
+                    vertical_start: output
+                        .node_id()
+                        .is_some_and(|id| interface.is_layer(&id, path)),
+                    vertical_end: input.input_index() == 0
+                        && input
+                            .node_id()
+                            .is_some_and(|id| interface.is_layer(&id, path)),
+                })
             })
             .collect();
         Ok(GddGraphGeometry {
@@ -11968,6 +11988,7 @@ impl InspectedGddV1 {
         (viewport_size, viewport_scale): (DVec2, f64),
         [start, end]: [GddCanvasPathPointer; 2],
         lasso: Option<&[DVec2]>,
+        selection_mode: SelectionMode,
         selection: &[GddGraphNode],
     ) -> Result<Vec<StorageNodeId>, GddArchiveError> {
         use graphite_editor::messages::{
@@ -12016,12 +12037,20 @@ impl InspectedGddV1 {
                 true,
             );
             document
-                .intersect_polygon_no_artboards(polygon, &viewport)
+                .intersect_polygon_no_artboards(polygon.clone(), &viewport)
+                .filter(|layer| {
+                    selection_mode != SelectionMode::Enclosed
+                        || document.is_layer_fully_inside_polygon(layer, &viewport, polygon.clone())
+                })
                 .collect()
         } else {
             let region = Quad::from_box([start.position, end.position]);
             document
                 .intersect_quad_no_artboards(region, &viewport)
+                .filter(|layer| {
+                    selection_mode != SelectionMode::Enclosed
+                        || document.is_layer_fully_inside(layer, region)
+                })
                 .collect()
         };
         let metadata = document.metadata();
@@ -15419,7 +15448,7 @@ impl InspectedGddV1 {
             frontier.as_ref(),
             region.select_segments,
             region.select_points,
-            PreferencesMessageHandler::default().get_selection_mode(),
+            region.selection_mode,
         );
         let state = shape.selected_shape_state.get(&layer)?;
         let points = vector

@@ -2636,6 +2636,14 @@
   "graphite": {
     // Show the Brush tool when the current Canvas supports brush strokes.
     "brush_tool": false,
+    // Select layers and path segments touched by an area, fully enclosed by it,
+    // or chosen by drag direction ("touched", "enclosed", "directional").
+    "selection_mode": "touched",
+    // Graphite wire routing uses "direct" or "grid_aligned".
+    "graph_wire_style": "direct",
+    "zoom_with_scroll": false,
+    // Canvas wheel zoom speed, from 1 to 100.
+    "viewport_zoom_wheel_rate": 50,
   },
   // REPL settings.
   "repl": {

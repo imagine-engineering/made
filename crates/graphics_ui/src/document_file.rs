@@ -127,7 +127,7 @@ use crate::tools::{
     CanvasArtworkMenuTarget, CanvasArtworkMenuTransform, CanvasArtworkNudgeForm,
     CanvasArtworkTransformForm, CanvasPathEditingChoice, CanvasPathEditingMode, CanvasPathMotion,
     CanvasPathPointClick, CanvasPathPreview, CanvasPathSelectionGesture, CanvasPathSelectionTarget,
-    CanvasPathTarget,
+    CanvasPathTarget, CanvasSelectionMode,
 };
 
 actions!(
@@ -1396,6 +1396,7 @@ struct SavedSceneCanvas {
 }
 
 struct SavedSceneArtworkRegion {
+    mode: CanvasSelectionMode,
     pane: gpui::Bounds<gpui::Pixels>,
     frame: Arc<RenderImage>,
     start: GddCanvasPathPointer,
@@ -4221,9 +4222,13 @@ impl GraphiteDocumentItem {
         {
             return;
         }
-        let Some(camera) =
-            navigation.scroll(target.logical_size(), pane, event, window.line_height())
-        else {
+        let Some(camera) = navigation.scroll(
+            target.logical_size(),
+            pane,
+            event,
+            window.line_height(),
+            crate::tools::graphite_settings(cx),
+        ) else {
             return;
         };
         navigation.camera = camera;
@@ -8626,6 +8631,7 @@ impl GraphiteDocumentItem {
         tool.last_path_point_click = None;
         let click = gesture.is_click();
         let press = crate::tools::CanvasPathSelectionPress {
+            mode: CanvasSelectionMode::new(cx),
             gesture,
             pane,
             start,
@@ -9306,6 +9312,7 @@ impl GraphiteDocumentItem {
                 document,
                 &artwork,
                 GddCanvasPathRegionSelection {
+                    selection_mode: press.mode.resolved(),
                     shape,
                     change,
                     overlay_mode: tool.handle_overlay,
@@ -11639,6 +11646,7 @@ impl GraphiteDocumentItem {
             return false;
         }
         let artwork_region = SavedSceneArtworkRegion {
+            mode: CanvasSelectionMode::new(cx),
             pane,
             frame: frame.clone(),
             start,
@@ -11681,6 +11689,9 @@ impl GraphiteDocumentItem {
                 cx.notify();
                 return true;
             }
+            artwork_region
+                .mode
+                .update(artwork_region.start.position, artwork_region.end.position);
             if let Some(points) = &mut artwork_region.lasso {
                 graphite_editor::messages::tool::tool_messages::select_tool::extend_lasso(
                     points,
@@ -11716,7 +11727,7 @@ impl GraphiteDocumentItem {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(artwork_region) = self
+        let Some(mut artwork_region) = self
             .scene_canvas
             .as_mut()
             .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))
@@ -11763,11 +11774,15 @@ impl GraphiteDocumentItem {
             return true;
         };
         let current_selection = self.scene_selected_artwork(canvas, document);
+        artwork_region
+            .mode
+            .update(artwork_region.start.position, end.position);
         match archive.select_canvas_artwork_region(
             document,
             (target.logical_size(), target.scale),
             [artwork_region.start, end],
             artwork_region.lasso.as_deref(),
+            artwork_region.mode.resolved(),
             &current_selection,
         ) {
             Ok(ids) => {
@@ -13873,18 +13888,34 @@ impl GraphiteDocumentItem {
                 return path_preview?.segments.clone();
             }
             let tool = canvas.path_tool.as_ref();
+            use graphite_editor::messages::preferences::SelectionMode;
             let region = if let Some(tool) = tool {
                 tool.selection_press
                     .as_ref()
-                    .and_then(|press| press.region())
+                    .and_then(|press| Some((press.region()?, press.mode.resolved())))
             } else {
                 canvas
                     .artwork_region
                     .as_ref()
                     .filter(|region| show_overlays && !region.cancelled && region.moved)
-                    .and_then(|region| region.lasso.as_ref())
-                    .filter(|points| points.len() >= 2)
-                    .map(SelectionShape::Lasso)
+                    .and_then(|region| {
+                        let mode = region.mode.resolved();
+                        let shape = match &region.lasso {
+                            Some(points) if points.len() >= 2 => SelectionShape::Lasso(points),
+                            None if mode == SelectionMode::Enclosed => {
+                                let start = region.start.position;
+                                let end = region.end.position;
+                                SelectionShape::Box(
+                                    graphite_std::vector_types::kurbo::Rect::new(
+                                        start.x, start.y, end.x, end.y,
+                                    )
+                                    .abs(),
+                                )
+                            }
+                            _ => return None,
+                        };
+                        Some((shape, mode))
+                    })
             };
             if tool.is_none_or(|tool| tool.selected_segments.is_empty()) && region.is_none() {
                 return None;
@@ -13901,19 +13932,31 @@ impl GraphiteDocumentItem {
                     &mut context,
                 )?;
             }
+            let mut draw_region = |polygon: &[DVec2], mode| {
+                if mode == SelectionMode::Enclosed {
+                    context.dashed_polygon(
+                        polygon,
+                        None,
+                        Some(COLOR_OVERLAY_BLUE_05),
+                        Some(4.),
+                        Some(4.),
+                        Some(0.5),
+                    );
+                } else {
+                    context.polygon(polygon, None, Some(COLOR_OVERLAY_BLUE_05));
+                }
+            };
             match region {
-                Some(SelectionShape::Box(rect)) => {
+                Some((SelectionShape::Box(rect), mode)) => {
                     let polygon = [
                         DVec2::new(rect.x0, rect.y0),
                         DVec2::new(rect.x1, rect.y0),
                         DVec2::new(rect.x1, rect.y1),
                         DVec2::new(rect.x0, rect.y1),
                     ];
-                    context.polygon(&polygon, None, Some(COLOR_OVERLAY_BLUE_05));
+                    draw_region(&polygon, mode);
                 }
-                Some(SelectionShape::Lasso(polygon)) => {
-                    context.polygon(polygon, None, Some(COLOR_OVERLAY_BLUE_05))
-                }
+                Some((SelectionShape::Lasso(polygon), mode)) => draw_region(polygon, mode),
                 None => {}
             }
             let scene = context.take_scene();
@@ -14483,7 +14526,7 @@ canvas.resize_armed = !canvas.resize_armed;
                             .maybe_menu(move |window, cx| Self::scene_artwork_menu(&artwork_menu_item, window, cx))
                             .trigger(|_, _, _| div().absolute()),
                     )
-                    .when_some(canvas.artwork_region.as_ref().filter(|region| current && show_overlays && region.lasso.is_none() && !region.cancelled && region.moved), |pane, region| {
+                    .when_some(canvas.artwork_region.as_ref().filter(|region| current && show_overlays && region.lasso.is_none() && region.mode.resolved() != graphite_editor::messages::preferences::SelectionMode::Enclosed && !region.cancelled && region.moved), |pane, region| {
                         let start = region.start.position.min(region.end.position);
                         let size = (region.end.position - region.start.position).abs();
                         use graphite_editor::consts::{COLOR_OVERLAY_BLUE, COLOR_OVERLAY_BLUE_05};
@@ -29261,6 +29304,45 @@ pub(crate) mod tests {
             );
         }
         assert!(window.debug_bounds("GRAPHITE-GDD-GRAPH-NODE-0").is_none());
+        let routed = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("expected the scoped graph");
+                };
+                let SavedGraphPanel::Ready(graph) = &form.saved_graph else {
+                    panic!("expected the saved graph geometry");
+                };
+                let paths = graph
+                    .wires
+                    .iter()
+                    .map(|wire| crate::graph::saved_graph_wire_points(wire, 1., cx))
+                    .collect::<Vec<_>>();
+                assert!(!item.is_dirty(cx));
+                (graph.wires.clone(), paths)
+            })
+        };
+        let original_routing = routed(window);
+        for style in ["grid_aligned", "direct"] {
+            window.update(|_, cx| {
+                let content = serde_json::json!({"graphite": {"graph_wire_style": style}});
+                settings::SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(&content.to_string(), cx)
+                })
+                .expect("switch wire routing");
+            });
+            window.run_until_parked();
+            paint(window);
+            let (wires, paths) = routed(window);
+            assert_eq!(wires, original_routing.0);
+            assert_eq!(paths == original_routing.1, style == "direct");
+            assert!(paths.iter().all(|path| {
+                path.len() >= 2
+                    && path
+                        .iter()
+                        .flatten()
+                        .all(|coordinate| coordinate.is_finite())
+            }));
+        }
         click(window, "GRAPHITE-GDD-GRAPH-NODE-3");
         paint(window);
         item.read_with(window, |item, cx| {
@@ -41712,13 +41794,9 @@ pub(crate) mod tests {
         preference(window, false);
         assert!(window.debug_bounds(unavailable).is_some());
         item.read_with(window, |item, cx| {
-            assert!(
-                !item
-                    .scene_canvas
-                    .as_ref()
-                    .expect("F-RASTER Canvas")
-                    .brush_armed
-            );
+            let canvas = item.scene_canvas.as_ref().expect("F-RASTER Canvas");
+            assert!(!canvas.brush_armed);
+            assert!(canvas.select_tool_active());
             assert!(Arc::ptr_eq(&item.model.read(cx).revision, &revision));
             assert!(!item.is_dirty(cx));
         });
@@ -45314,6 +45392,43 @@ pub(crate) mod tests {
         assert_eq!(state(window).2, vec![segment]);
         click_graph_point(window, segment_position, gpui::MouseButton::Left, shift);
         assert!(state(window).2.is_empty());
+        let offset = gpui::point(px(14.), px(14.));
+        let segment_start = endpoints[0].1;
+        let select_partial_segment = |window: &mut gpui::VisualTestContext, mode| {
+            set_graphite_selection_mode(window, mode);
+            window.simulate_mouse_down(
+                segment_start - offset,
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.simulate_mouse_move(
+                segment_start + offset,
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            paint(window);
+            item.read_with(window, |item, _| {
+                let press = item
+                    .scene_canvas
+                    .as_ref()
+                    .and_then(|canvas| canvas.path_tool.as_ref())
+                    .and_then(|tool| tool.selection_press.as_ref())
+                    .expect("active Path selection");
+                assert!(press.region().is_some(), "drag must select a region");
+            });
+            window.simulate_mouse_up(
+                segment_start + offset,
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            state(window).2
+        };
+        assert_eq!(select_partial_segment(window, "touched"), vec![segment]);
+        assert!(select_partial_segment(window, "enclosed").is_empty());
+        assert!(select_partial_segment(window, "directional").is_empty());
+        set_graphite_selection_mode(window, "touched");
         click_graph_point(
             window,
             segment_position,
@@ -59877,6 +59992,18 @@ pub(crate) mod tests {
         }
     }
 
+    fn set_graphite_selection_mode(window: &mut gpui::VisualTestContext, mode: &str) {
+        window.update(|_, cx| {
+            let content = serde_json::json!({"graphite": {"selection_mode": mode}});
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(&content.to_string(), cx)
+            })
+            .expect("load selection mode");
+        });
+        window.run_until_parked();
+        paint(window);
+    }
+
     async fn check_f_vector_canvas_selection(
         cx: &mut TestAppContext,
         activate_tool: bool,
@@ -60075,6 +60202,54 @@ pub(crate) mod tests {
             assert_region_selection(window, &[group.storage_id], "covering the group");
 
             let (_, rectangle_center) = pane_point(window, rectangle_point);
+            set_graphite_selection_mode(window, "enclosed");
+            drag_artwork_box(window, start, rectangle_center, Default::default());
+            assert_region_selection(window, &[], "Enclosed excludes partial overlap");
+            drag_artwork_box(window, start, end, Default::default());
+            assert_region_selection(
+                window,
+                &[group.storage_id],
+                "Enclosed covers the whole group",
+            );
+            draw_lasso(window, start, rectangle_center, control);
+            release_lasso(window, start, control);
+            assert_region_selection(window, &[], "Enclosed lasso excludes the clipped rectangle");
+            draw_lasso(window, start, end, control);
+            release_lasso(window, start, control);
+            assert_region_selection(
+                window,
+                &[group.storage_id],
+                "Enclosed lasso covers the whole group",
+            );
+            set_graphite_selection_mode(window, "directional");
+            drag_artwork_box(window, start, rectangle_center, Default::default());
+            assert_region_selection(window, &[], "rightward drag encloses");
+            let right = gpui::point(end.x, start.y);
+            drag_artwork_box(window, right, rectangle_center, Default::default());
+            assert_region_selection(window, &[rectangle.storage_id], "leftward drag touches");
+            let middle = gpui::point(rectangle_center.x + px(48.), start.y);
+            window.simulate_mouse_down(middle, gpui::MouseButton::Left, Default::default());
+            window.simulate_mouse_move(right, gpui::MouseButton::Left, Default::default());
+            window.simulate_mouse_move(
+                rectangle_center,
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.simulate_mouse_up(
+                rectangle_center,
+                gpui::MouseButton::Left,
+                Default::default(),
+            );
+            window.run_until_parked();
+            paint(window);
+            assert_region_selection(window, &[], "rightward mode survives reversing direction");
+            set_graphite_selection_mode(window, "touched");
+            drag_artwork_box(window, start, rectangle_center, Default::default());
+            assert_region_selection(
+                window,
+                &[rectangle.storage_id],
+                "Touched includes partial overlap",
+            );
             let rectangle_corner = rectangle_center + gpui::point(px(36.), px(36.));
             drag_artwork_box(window, start, rectangle_corner, Default::default());
             assert_region_selection(window, &[rectangle.storage_id], "touching the rectangle");
@@ -64163,6 +64338,57 @@ pub(crate) mod tests {
         click(window, "GRAPHITE-GDD-CANVAS-FIT");
         window.run_until_parked();
         assert_eq!(coordinate(window), fitted);
+        let default_factor = zoomed.matrix2.x_axis.x / panned.matrix2.x_axis.x;
+        for rate in [0, 1, 50, 100, 101] {
+            window.update(|_, cx| {
+                let content = serde_json::json!({"graphite":{"zoom_with_scroll": true, "viewport_zoom_wheel_rate":rate}});
+                settings::SettingsStore::update_global(cx, |store, cx| store.set_user_settings(&content.to_string(), cx)).expect("switch wheel mapping");
+            });
+            window.run_until_parked();
+            paint(window);
+            send_scroll(
+                window,
+                gpui::point(px(0.), px(10.)),
+                gpui::Modifiers::default(),
+            );
+            let after = coordinate(window);
+            let factor = after.matrix2.x_axis.x / fitted.matrix2.x_axis.x;
+            let expected = 1.
+                + (default_factor - 1.) / 12.
+                    * (3. * (f64::from(rate.clamp(1, 100)) - 50.) / 50.).exp();
+            assert!(
+                (factor - expected).abs() < 1e-6,
+                "wheel speed {rate}: {factor} != {expected}"
+            );
+            assert!(
+                (after.transform_point2(fitted.inverse().transform_point2(anchor)) - anchor)
+                    .abs()
+                    .max_element()
+                    <= 2.
+            );
+            send_scroll(
+                window,
+                gpui::point(px(0.), px(40.)),
+                gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+            );
+            let translated = coordinate(window);
+            assert_eq!(translated.matrix2, after.matrix2);
+            assert_ne!(translated.translation, after.translation);
+            click(window, "GRAPHITE-GDD-CANVAS-FIT");
+            window.run_until_parked();
+            assert_eq!(coordinate(window), fitted);
+        }
+        window.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings("{}", cx)
+            })
+            .expect("restore default wheel mapping");
+        });
+        window.run_until_parked();
+        paint(window);
         let dispatch_pointer = |window: &mut gpui::VisualTestContext, event| {
             window.update(|window, cx| {
                 window.dispatch_event(event, cx);
