@@ -512,6 +512,14 @@ and changed provider ownership invalidate the derived presentation.
 **All Usages** shows the exact linked dependency in the Usages pane while
 keeping the current list filter. If the dependency is outside the list,
 the pane offers **Show in Diagram** to return to it.
+
+Diagram, popup, and analyzer searches show up to 16 rows at a time.
+Use **Next results** or **Previous results** to page through matches with
+the mouse or arrow keys and Enter. Changing the search text returns to
+the first page. Identical labels are numbered in provider order so you
+can select a particular occurrence. A full coordinate ranks ahead of
+partial matches even when group IDs are hidden.
+
 For large Maven graphs, search covers the entire admitted scope under the
 current filter, including occurrences beyond the displayed rows. Choosing
 one of those results opens its Usages pane.

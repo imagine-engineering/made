@@ -24,7 +24,10 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate};
 use sim_runtime::graph::{GraphPoint, GraphSize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 use workspace::Workspace;
 
 const STRUCTURE_OVERVIEW_SIZE: GraphSize = GraphSize {
@@ -81,21 +84,46 @@ impl DependencySearchEntry {
     }
 }
 
+enum DependencySearchRow {
+    Entry(usize),
+    Previous,
+    Next,
+}
+
 pub(crate) struct DependencySearch {
     entries: Vec<DependencySearchEntry>,
-    matches: Vec<usize>,
+    matches: Vec<DependencySearchRow>,
+    query: String,
+    page: usize,
     selected_index: usize,
     reveal: Box<dyn Fn(&str, &mut App)>,
 }
 
 impl DependencySearch {
     pub(crate) fn new(
-        entries: Vec<DependencySearchEntry>,
+        mut entries: Vec<DependencySearchEntry>,
         reveal: impl Fn(&str, &mut App) + 'static,
     ) -> Self {
+        // Only decorate the visible label. A pasted coordinate still needs to
+        // rank every placement as an exact match, including with group IDs hidden.
+        let mut counts = HashMap::new();
+        for entry in &entries {
+            let (_, total) = counts.entry(entry.label.clone()).or_insert((0, 0));
+            *total += 1;
+        }
+        for entry in &mut entries {
+            if let Some((position, total)) = counts.get_mut(&entry.label)
+                && *total > 1
+            {
+                *position += 1;
+                entry.label = format!("{position} of {total} · {}", entry.label);
+            }
+        }
         let mut search = Self {
             entries,
             matches: Vec::new(),
+            page: 0,
+            query: String::new(),
             selected_index: 0,
             reveal: Box::new(reveal),
         };
@@ -104,43 +132,69 @@ impl DependencySearch {
     }
 
     fn filter(&mut self, query: &str) {
-        const MAX_MATCHES: usize = 16;
+        const MAX_ROWS: usize = 16;
         let query = query.trim().to_lowercase();
-        self.matches.clear();
-        self.selected_index = 0;
-        if query.is_empty() {
-            self.matches.extend(0..self.entries.len().min(MAX_MATCHES));
-            return;
+        if self.query != query {
+            self.page = 0;
+            self.query = query;
         }
 
-        let mut partial_matches = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            let coordinate = entry.search_coordinate.as_deref();
-            if entry.search_label == query || coordinate == Some(query.as_str()) {
-                self.matches.push(index);
-                if self.matches.len() == MAX_MATCHES {
-                    return;
-                }
-            } else if partial_matches.len() < MAX_MATCHES
-                && (entry.search_label.contains(&query)
-                    || coordinate.is_some_and(|coordinate| coordinate.contains(&query)))
-            {
-                partial_matches.push(index);
-            }
+        self.matches.clear();
+        let query = self.query.as_str();
+        let exact = |entry: &DependencySearchEntry| {
+            entry.search_label == query || entry.search_coordinate.as_deref() == Some(query)
+        };
+        let entries = self.entries.iter().enumerate();
+        let ranked = entries
+            .clone()
+            .filter(|(_, entry)| query.is_empty() || exact(entry))
+            .chain(entries.filter(|(_, entry)| {
+                !query.is_empty()
+                    && !exact(entry)
+                    && (entry.search_label.contains(query)
+                        || entry
+                            .search_coordinate
+                            .as_deref()
+                            .is_some_and(|coordinate| coordinate.contains(query)))
+            }));
+        // Middle pages reserve both navigation rows. The first page can
+        // display one more result because it has no Previous row.
+        if self.page > 0 {
+            self.matches.push(DependencySearchRow::Previous);
         }
+        self.selected_index = self.matches.len();
+        let offset = self.page * (MAX_ROWS - 2) + self.matches.len();
+        let mut results = ranked.skip(offset);
+        let capacity = MAX_ROWS - self.matches.len();
         self.matches.extend(
-            partial_matches
-                .into_iter()
-                .take(MAX_MATCHES - self.matches.len()),
+            results
+                .by_ref()
+                .take(capacity)
+                .map(|(index, _)| DependencySearchRow::Entry(index)),
         );
+        if results.next().is_some()
+            && let Some(last) = self.matches.last_mut()
+        {
+            *last = DependencySearchRow::Next;
+        }
     }
 
     fn entry(&self, index: usize) -> Option<&DependencySearchEntry> {
-        self.entries.get(*self.matches.get(index)?)
+        match self.matches.get(index)? {
+            DependencySearchRow::Entry(index) => self.entries.get(*index),
+            _ => None,
+        }
     }
 
     pub(crate) fn popover(self, window: &mut Window, cx: &mut App) -> gpui::Entity<Picker<Self>> {
-        cx.new(|cx| Picker::uniform_list(self, window, cx).popover())
+        cx.new(|cx| self.picker(window, cx))
+    }
+
+    fn picker(self, window: &mut Window, cx: &mut Context<Picker<Self>>) -> Picker<Self> {
+        // Allow the last row (Next results) to fit before the picker clamps to the viewport.
+        Picker::uniform_list(self, window, cx)
+            .popover()
+            .max_height(gpui::rems(32.0))
     }
 }
 
@@ -234,16 +288,28 @@ impl PickerDelegate for DependencySearch {
         Task::ready(())
     }
 
-    fn confirm(&mut self, _: bool, _: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(entry) = self.entry(self.selected_index) {
-            (self.reveal)(&entry.id, cx);
+    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        match self.matches.get(self.selected_index) {
+            Some(DependencySearchRow::Previous) => self.page = self.page.saturating_sub(1),
+            Some(DependencySearchRow::Next) => self.page += 1,
+            _ => {
+                if let Some(entry) = self.entry(self.selected_index) {
+                    (self.reveal)(&entry.id, cx);
+                }
+                return;
+            }
         }
+        cx.defer_in(window, |picker, window, cx| picker.refresh(window, cx));
     }
 
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
 
     fn menu_item_label(&self, index: usize) -> Option<SharedString> {
-        Some(self.entry(index)?.label.clone().into())
+        Some(match self.matches.get(index)? {
+            DependencySearchRow::Previous => "Previous results".into(),
+            DependencySearchRow::Next => "Next results".into(),
+            DependencySearchRow::Entry(_) => self.entry(index)?.label.clone().into(),
+        })
     }
 
     fn render_match(
@@ -255,12 +321,12 @@ impl PickerDelegate for DependencySearch {
     ) -> Option<Self::ListItem> {
         use ui::prelude::*;
 
-        let entry = self.entry(index)?;
+        let label = self.menu_item_label(index)?;
         Some(
             ui::ListItem::new(index)
                 .inset(true)
                 .toggle_state(selected)
-                .child(ui::Label::new(entry.label.clone())),
+                .child(ui::Label::new(label)),
         )
     }
 }
@@ -2135,6 +2201,110 @@ mod tests {
             search.entry(2).expect("first partial result").id,
             "partial-0"
         );
+    }
+
+    #[test]
+    fn dependency_search_pages_preserve_order_at_result_boundaries() {
+        for count in [0, 1, 15, 16, 17, 29, 30, 31, 44, 45] {
+            let entries = (0..count)
+                .map(|index| {
+                    DependencySearchEntry::new(
+                        index.to_string(),
+                        if index % 2 == 0 { "core-utils" } else { "core" }.into(),
+                        None,
+                    )
+                })
+                .collect();
+            let mut search = DependencySearch::new(entries, |_, _| {});
+            let mut seen = Vec::new();
+            for page in 0..=count {
+                search.page = page;
+                search.filter("core");
+                assert!(search.match_count() <= 16);
+                seen.extend(
+                    (0..search.match_count())
+                        .filter_map(|index| search.entry(index).map(|entry| entry.id.clone())),
+                );
+                if !matches!(search.matches.last(), Some(DependencySearchRow::Next)) {
+                    break;
+                }
+            }
+            let expected = (1..count)
+                .step_by(2)
+                .chain((0..count).step_by(2))
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                seen, expected,
+                "exact then partial results for {count} entries"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn dependency_search_pages_repeated_coordinates_without_losing_identity(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init);
+        let revealed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            let revealed = revealed.clone();
+            let entries = (0..35)
+                .map(|index| {
+                    DependencySearchEntry::new(
+                        format!("placement-{index}"),
+                        "core:1.0".into(),
+                        Some("org.example:core:1.0".into()),
+                    )
+                })
+                .collect();
+            let search = DependencySearch::new(entries, move |id, _| {
+                revealed.borrow_mut().push(id.to_owned());
+            });
+            search.picker(window, cx)
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            window.activate_a11y_for_test();
+            picker.focus(window, cx);
+            picker.set_query("ORG.EXAMPLE:CORE:1.0", window, cx);
+        });
+        cx.run_until_parked();
+        let select = |cx: &mut gpui::VisualTestContext, action: &str, label: &str| {
+            cx.update(|window, cx| {
+                window.dispatch_action(cx.build_action(action, None).expect("picker action"), cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(picker.read(cx).delegate.match_count() <= 16);
+                assert!(picker.read(cx).focus_handle(cx).is_focused(window));
+                let tree: serde_json::Value = serde_json::from_str(
+                    &window.debug_a11y_tree_json().expect("picker accessibility"),
+                )
+                .expect("accessible nodes");
+                let focused = tree["active_descendant_focus"]
+                    .as_str()
+                    .expect("selected row");
+                assert_eq!(tree["nodes"][focused]["aria"]["label"], label);
+                assert_eq!(tree["nodes"][focused]["aria"]["role"], "MenuItem");
+                window
+                    .dispatch_action(cx.build_action("menu::Confirm", None).expect("confirm"), cx);
+            });
+            cx.run_until_parked();
+        };
+        select(cx, "menu::SelectLast", "Next results");
+        select(cx, "menu::SelectLast", "Next results");
+        select(cx, "menu::SelectFirst", "Previous results");
+        select(cx, "menu::SelectLast", "Next results");
+        assert!(revealed.borrow().is_empty());
+        select(cx, "menu::SelectLast", "35 of 35 · core:1.0");
+        assert_eq!(*revealed.borrow(), ["placement-34"]);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("core", window, cx);
+        });
+        cx.run_until_parked();
+        select(cx, "menu::SelectFirst", "1 of 35 · core:1.0");
+        assert_eq!(*revealed.borrow(), ["placement-34", "placement-0"]);
     }
 
     fn fixture_graph() -> crate::dependency_graph_canvas::CanvasGraph {
