@@ -10,7 +10,7 @@ use gpui::{
     SharedString, Size, StyledImage, Subscription, Task, Window, WindowBounds, WindowOptions, img,
     size,
 };
-use sim_media::{PngLimits, decode_png, validate_png_for_display};
+use sim_media::{PngDisplayChannel, PngLimits, decode_png, prepare_png_for_display};
 use sim_runtime::{
     AttemptId, AttemptPresentation, AttemptState, ExecutionDataSource, ExecutionFailure,
     ExecutionOutput, ExecutionOutputAvailability, ExecutionPreview, ExecutionSnapshot,
@@ -379,7 +379,7 @@ fn render_attempt_output(
                 .iter()
                 .find(|output| Some(output.output_id) == selected_output_id),
             |this, output| {
-                this.child(render_selected_native_image(
+                let image = selected_native_image_state(
                     NativePreviewScope {
                         profile_id: attempt.profile_id,
                         prompt_id: attempt.prompt_id,
@@ -388,9 +388,15 @@ fn render_attempt_output(
                     snapshot_revision,
                     output,
                     preview_pixels_available,
-                    false,
+                    None,
                     window,
                     cx,
+                );
+                this.child(div().id("sim-output-selected-native-image").w_full().child(
+                    match image {
+                        Ok(state) => render_native_image_state(state, None, cx),
+                        Err(status) => status,
+                    },
                 ))
             },
         )
@@ -483,7 +489,7 @@ enum NativeImageSource {
     Output {
         key: NativeImageOutputKey,
         reader: Arc<dyn NativeImageOutputReader>,
-        full_window: bool,
+        channel: Option<PngDisplayChannel>,
     },
 }
 
@@ -495,17 +501,17 @@ impl NativeImageSource {
                 Self::Output {
                     key: left,
                     reader: left_reader,
-                    full_window: left_full_window,
+                    channel: left_channel,
                 },
                 Self::Output {
                     key: right,
                     reader: right_reader,
-                    full_window: right_full_window,
+                    channel: right_channel,
                 },
             ) => {
                 left == right
                     && Arc::ptr_eq(left_reader, right_reader)
-                    && left_full_window == right_full_window
+                    && left_channel == right_channel
             }
             _ => false,
         }
@@ -523,19 +529,22 @@ impl NativeImageSource {
         }
     }
 
-    fn prepare(&self, cancellation: &CancellationToken) -> Result<Arc<Image>, SharedString> {
+    fn prepare(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<PreparedNativeImage, SharedString> {
         match self {
             Self::Preview(preview) => prepare_native_preview(preview, cancellation),
             Self::Output {
                 key,
                 reader,
-                full_window,
+                channel,
             } => {
                 let bytes = key.read(reader.as_ref(), cancellation)?;
-                if *full_window {
+                if let Some(channel) = channel {
                     let maximum_bytes = usize::try_from(reader.maximum_input_bytes())
                         .map_err(|error| SharedString::from(error.to_string()))?;
-                    prepare_full_size_native_png(bytes, maximum_bytes, cancellation)
+                    prepare_full_size_native_png(bytes, maximum_bytes, *channel, cancellation)
                 } else {
                     prepare_native_png(bytes, None, None, cancellation)
                 }
@@ -588,7 +597,7 @@ pub(super) fn open_native_output_image(
 ) -> Result<(), ExecutionUiModelError> {
     let target = NativeOutputTarget::new(model, attempt_id, output_id, reference, cx)?;
     let (_, _, output) = target.current_output(ExecutionOutputReferenceAction::View, cx)?;
-    let viewer = NativeOutputImageWindow { target };
+
     let title = format!("Sim Output · {}", output.name);
     let bounds = WindowBounds::centered(size(gpui::px(720.), gpui::px(520.)), cx);
     cx.open_window(
@@ -599,18 +608,23 @@ pub(super) fn open_native_output_image(
         move |window, cx| {
             window.set_window_title(&title);
             cx.new(|cx| {
-                cx.observe(
-                    &viewer.target.model,
-                    |_: &mut NativeOutputImageWindow, _, cx| {
-                        cx.notify();
-                    },
-                )
+                cx.observe(&target.model, |_: &mut NativeOutputImageWindow, _, cx| {
+                    cx.notify();
+                })
                 .detach();
                 cx.observe_global::<crate::GlobalNativeSubgraphCatalogRevision>(|_, cx| {
                     cx.notify();
                 })
                 .detach();
-                viewer
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                NativeOutputImageWindow {
+                    target,
+                    focus,
+                    channel: PngDisplayChannel::Original,
+                    zoom: None,
+                    scroll: gpui::ScrollHandle::new(),
+                }
             })
         },
     )
@@ -623,6 +637,10 @@ pub(super) fn open_native_output_image(
 
 struct NativeOutputImageWindow {
     target: NativeOutputTarget,
+    focus: FocusHandle,
+    channel: PngDisplayChannel,
+    zoom: Option<f32>,
+    scroll: gpui::ScrollHandle,
 }
 
 struct NativeOutputTarget {
@@ -796,35 +814,234 @@ pub(super) fn download_native_output_image(
     }))
 }
 
-impl Render for NativeOutputImageWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let image = match self
+impl NativeOutputImageWindow {
+    fn set_zoom(
+        &mut self,
+        zoom: Option<f32>,
+        viewport: Size<Pixels>,
+        pixels: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let zoom = zoom.map(|value| value.clamp(0.01, 1024.0));
+        if self.zoom == zoom {
+            return;
+        }
+        let offset = self.scroll.offset();
+        let centered_offset = |length: Pixels, visible: Pixels, offset: Pixels| {
+            let Some(next) = zoom else {
+                return Pixels::ZERO;
+            };
+            let center = visible / 2.;
+            let focus = match self.zoom {
+                Some(previous) if length * previous > visible => (center - offset) / previous,
+                _ => length / 2.,
+            };
+            (center - focus * next).min(Pixels::ZERO)
+        };
+        self.scroll.set_offset(gpui::point(
+            centered_offset(pixels.width, viewport.width, offset.x),
+            centered_offset(pixels.height, viewport.height, offset.y),
+        ));
+        self.zoom = zoom;
+        cx.notify();
+    }
+
+    fn content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (scope, revision, output) = match self
             .target
             .current_output(ExecutionOutputReferenceAction::View, cx)
         {
-            Ok((scope, revision, output)) => {
-                render_selected_native_image(scope, revision, &output, true, true, window, cx)
-            }
-            Err(error) => native_preview_status(error.to_string()),
+            Ok(current) => current,
+            Err(error) => return native_preview_status(error.to_string()),
         };
+        let state = match selected_native_image_state(
+            scope,
+            revision,
+            &output,
+            true,
+            Some(self.channel),
+            window,
+            cx,
+        ) {
+            Ok(state) => state,
+            Err(status) => return status,
+        };
+        let Some(Ok(image)) = state.read(cx).result.as_ref() else {
+            return render_native_image_state(state, None, cx);
+        };
+        let toolbar_height = px(36.);
+        let viewport = window.viewport_size();
+        let viewport = size(
+            viewport.width.max(px(1.)),
+            (viewport.height - toolbar_height).max(px(1.)),
+        );
+        let pixels = size(px(image.width as f32), px(image.height as f32));
+        let fit = (viewport.width / pixels.width).min(viewport.height / pixels.height);
+        let scale = self.zoom.unwrap_or(fit);
+        let extent = self.zoom.map_or(viewport, |scale| {
+            size(pixels.width * scale, pixels.height * scale)
+        });
+        let has_alpha = image.has_alpha;
+        let zoom_button = |id, title, label, zoom, selected| {
+            Button::new(id, title)
+                .size(ButtonSize::Compact)
+                .aria_label(label)
+                .when_some(selected, |button, active| {
+                    button
+                        .toggle_state(active)
+                        .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                })
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.set_zoom(zoom, viewport, pixels, cx)),
+                )
+        };
+        let toolbar = h_flex()
+            .id("sim-image-toolbar")
+            .overflow_x_scroll()
+            .flex_none()
+            .h(toolbar_height)
+            .px_2()
+            .gap_1()
+            .bg(cx.theme().colors().surface_background)
+            .child(zoom_button(
+                "fit",
+                "Fit",
+                "Fit to window (0)",
+                None,
+                Some(self.zoom.is_none()),
+            ))
+            .child(zoom_button(
+                "actual",
+                "100%",
+                "Actual size (1)",
+                Some(1.),
+                Some(self.zoom == Some(1.)),
+            ))
+            .child(zoom_button(
+                "out",
+                "−",
+                "Zoom out (-)",
+                Some(scale / 2.),
+                None,
+            ))
+            .child(
+                div()
+                    .id("sim-zoom-level")
+                    .role(Role::Status)
+                    .aria_label(format!("Zoom {:.0}%", scale * 100.))
+                    .child(Label::new(format!("{:.0}%", scale * 100.)).size(LabelSize::Small)),
+            )
+            .child(zoom_button(
+                "in",
+                "+",
+                "Zoom in (+)",
+                Some(scale * 2.),
+                None,
+            ))
+            .when(
+                has_alpha || self.channel != PngDisplayChannel::Original,
+                |toolbar| {
+                    toolbar.children(
+                        [
+                            ("Original", PngDisplayChannel::Original),
+                            ("RGB", PngDisplayChannel::Color),
+                            ("Alpha", PngDisplayChannel::Alpha),
+                        ]
+                        .map(|(label, channel)| {
+                            div()
+                                .debug_selector(move || format!("SIM-CHANNEL-{label}"))
+                                .child(
+                                    Button::new(label, label)
+                                        .size(ButtonSize::Compact)
+                                        .toggle_state(self.channel == channel)
+                                        .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.channel = channel;
+                                            cx.notify();
+                                        })),
+                                )
+                        }),
+                    )
+                },
+            )
+            .child(div().flex_1())
+            .child(
+                Label::new(format!("{} × {}  PNG", image.width, image.height))
+                    .size(LabelSize::Small),
+            );
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .debug_selector(|| format!("SIM-IMAGE-{:?}", self.channel))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if modifiers.alt || modifiers.platform || modifiers.control || modifiers.function {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let channel = match key {
+                    "a" if has_alpha => Some(PngDisplayChannel::Alpha),
+                    "r" if has_alpha => Some(PngDisplayChannel::Color),
+                    "o" => Some(PngDisplayChannel::Original),
+                    _ => None,
+                };
+                if let Some(channel) = channel {
+                    this.channel = channel;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                let zoom = match key {
+                    "0" => None,
+                    "1" => Some(1.),
+                    "=" | "+" => Some(scale * 2.),
+                    "-" => Some(scale / 2.),
+                    _ => return,
+                };
+                this.set_zoom(zoom, viewport, pixels, cx);
+                cx.stop_propagation();
+            }))
+            .child(toolbar)
+            .child(
+                div()
+                    .id("sim-image-viewport")
+                    .debug_selector(|| "SIM-IMAGE-VIEWPORT".into())
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .w(extent.width.max(viewport.width))
+                            .h(extent.height.max(viewport.height))
+                            .child(render_native_image_state(state, Some(extent), cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for NativeOutputImageWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("sim-output-image-viewer")
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .text_color(cx.theme().colors().text)
-            .child(image)
+            .child(self.content(window, cx))
     }
 }
 
-fn render_selected_native_image(
+fn selected_native_image_state(
     scope: NativePreviewScope,
     snapshot_revision: u64,
     output: &ExecutionOutput,
     ready_snapshot: bool,
-    full_window: bool,
+    channel: Option<PngDisplayChannel>,
     window: &mut Window,
     cx: &mut App,
-) -> AnyElement {
+) -> Result<Entity<NativePreviewState>, AnyElement> {
     window.use_keyed_state(
         "sim-output-selected-native-image-binding-state",
         cx,
@@ -835,38 +1052,52 @@ fn render_selected_native_image(
         },
     );
     if !ready_snapshot {
-        return native_preview_status("Image output is unavailable while execution state is stale");
+        return Err(native_preview_status(
+            "Image output is unavailable while execution state is stale",
+        ));
     }
     if output.media_kind != OutputMediaKind::Image || output.media_type != "image/png" {
-        return native_preview_status(
+        return Err(native_preview_status(
             "This output format is not supported by the native image viewer",
-        );
+        ));
     }
     let ExecutionOutputAvailability::Ready {
         reference,
         byte_length,
     } = &output.availability
     else {
-        return native_preview_status("The selected image output is not available for inspection");
+        return Err(native_preview_status(
+            "The selected image output is not available for inspection",
+        ));
     };
-    if !full_window && *byte_length > sim_types::MAX_ENCODED_PREVIEW_BYTES as u64 {
-        return native_preview_status("Image output exceeds the preview's encoded byte limit");
+    if channel.is_none() && *byte_length > sim_types::MAX_ENCODED_PREVIEW_BYTES as u64 {
+        return Err(native_preview_status(
+            "Image output exceeds the preview's encoded byte limit",
+        ));
     }
     let sha256 = match output.metadata.get("sha256") {
         Some(value) => match value.as_str() {
             Some(digest) => Some(digest.to_owned()),
-            None => return native_preview_status("Image output has an invalid saved digest"),
+            None => {
+                return Err(native_preview_status(
+                    "Image output has an invalid saved digest",
+                ));
+            }
         },
         None => None,
     };
     let Some(reader) =
         native_asset_services(cx).and_then(|services| services.image_output_reader())
     else {
-        return native_preview_status("Native image output service is not available");
+        return Err(native_preview_status(
+            "Native image output service is not available",
+        ));
     };
     let binding = reader.binding();
     if binding.profile_id() != scope.profile_id.0.to_string() {
-        return native_preview_status("Image output belongs to a different native profile");
+        return Err(native_preview_status(
+            "Image output belongs to a different native profile",
+        ));
     }
     let source = Arc::new(NativeImageSource::Output {
         key: NativeImageOutputKey {
@@ -878,26 +1109,23 @@ fn render_selected_native_image(
             binding,
         },
         reader,
-        full_window,
+        channel,
     });
-    let state = native_image_state(
+    Ok(native_image_state(
         "sim-output-selected-native-image-state",
         scope,
         source,
         window,
         cx,
-    );
-    let viewer_size = full_window
-        .then(|| window.viewport_size())
-        .filter(|extent| extent.width > Pixels::ZERO && extent.height > Pixels::ZERO);
-    div()
-        .id("sim-output-selected-native-image")
-        .w_full()
-        .when_some(viewer_size, |image, extent| {
-            image.w(extent.width).h(extent.height)
-        })
-        .child(render_native_image_state(state, viewer_size, cx))
-        .into_any_element()
+    ))
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedNativeImage {
+    pub image: Arc<Image>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
 }
 
 pub(super) struct NativePreviewState {
@@ -905,7 +1133,7 @@ pub(super) struct NativePreviewState {
     source: Arc<NativeImageSource>,
     cancellation: CancellationToken,
     preparation: Option<Task<()>>,
-    pub result: Option<Result<Arc<Image>, SharedString>>,
+    pub result: Option<Result<PreparedNativeImage, SharedString>>,
     _binding_subscription: Subscription,
 }
 
@@ -914,7 +1142,7 @@ impl NativePreviewState {
         self.cancellation.cancel();
         drop(self.preparation.take());
         if let Some(Ok(image)) = self.result.take() {
-            ImageSource::Image(image).remove_asset(cx);
+            ImageSource::Image(image.image).remove_asset(cx);
         }
     }
 
@@ -985,7 +1213,7 @@ pub(super) fn native_preview_limits() -> PngLimits {
 pub(super) fn prepare_native_preview(
     preview: &ExecutionPreview,
     cancellation: &CancellationToken,
-) -> Result<Arc<Image>, SharedString> {
+) -> Result<PreparedNativeImage, SharedString> {
     cancellation
         .check()
         .map_err(|error| SharedString::from(error.to_string()))?;
@@ -1005,7 +1233,7 @@ fn prepare_native_png(
     width: Option<u32>,
     height: Option<u32>,
     cancellation: &CancellationToken,
-) -> Result<Arc<Image>, SharedString> {
+) -> Result<PreparedNativeImage, SharedString> {
     cancellation
         .check()
         .map_err(|error| SharedString::from(error.to_string()))?;
@@ -1020,33 +1248,38 @@ fn prepare_native_png(
     cancellation
         .check()
         .map_err(|error| SharedString::from(error.to_string()))?;
-    drop(decoded);
-    // The media owner admitted the actual static PNG dimensions before GPUI's cached decode.
-    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, encoded_bytes)))
+    Ok(PreparedNativeImage {
+        image: Arc::new(Image::from_bytes(ImageFormat::Png, encoded_bytes)),
+        width: decoded.width,
+        height: decoded.height,
+        has_alpha: decoded.has_alpha,
+    })
 }
 
 pub(super) fn prepare_full_size_native_png(
     encoded_bytes: Vec<u8>,
     maximum_bytes: usize,
+    channel: PngDisplayChannel,
     cancellation: &CancellationToken,
-) -> Result<Arc<Image>, SharedString> {
-    cancellation
-        .check()
-        .map_err(|error| SharedString::from(error.to_string()))?;
-    validate_png_for_display(
-        &encoded_bytes,
+) -> Result<PreparedNativeImage, SharedString> {
+    let displayed = prepare_png_for_display(
+        encoded_bytes,
         PngLimits {
             max_input_bytes: maximum_bytes,
             max_dimension: 4096,
             max_pixels: 4096 * 4096,
             max_decoder_allocation_bytes: 128 * 1024 * 1024,
         },
+        channel,
+        cancellation,
     )
     .map_err(|error| SharedString::from(format!("Image output could not be decoded: {error}")))?;
-    cancellation
-        .check()
-        .map_err(|error| SharedString::from(error.to_string()))?;
-    Ok(Arc::new(Image::from_bytes(ImageFormat::Png, encoded_bytes)))
+    Ok(PreparedNativeImage {
+        image: Arc::new(Image::from_bytes(ImageFormat::Png, displayed.bytes)),
+        width: displayed.width,
+        height: displayed.height,
+        has_alpha: displayed.has_alpha,
+    })
 }
 
 pub(super) fn render_native_preview(
@@ -1080,11 +1313,21 @@ fn render_native_image_state(
     cx: &App,
 ) -> AnyElement {
     match state.read(cx).result.as_ref() {
-        Some(Ok(image)) => img(image.clone())
+        Some(Ok(image)) => img(image.image.clone())
             .id("sim-output-native-preview-image")
             .debug_selector(|| "SIM-NATIVE-PREVIEW-IMAGE".into())
             .role(Role::Image)
-            .aria_label("Native image preview")
+            .aria_label(match &*state.read(cx).source {
+                NativeImageSource::Output {
+                    channel: Some(PngDisplayChannel::Alpha),
+                    ..
+                } => "Alpha channel",
+                NativeImageSource::Output {
+                    channel: Some(PngDisplayChannel::Color),
+                    ..
+                } => "RGB channels",
+                _ => "Native image preview",
+            })
             .w_full()
             .when_some(viewer_size, |image, extent| {
                 image

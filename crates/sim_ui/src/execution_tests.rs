@@ -7586,7 +7586,8 @@ async fn task18_native_preview_pixels_cache_replacement_and_release(cx: &mut Tes
                     .result
                     .clone()
                     .expect("background preparation completed")
-                    .expect("valid PNG"),
+                    .expect("valid PNG")
+                    .image,
                 state.cancellation_for_test(),
             )
         })
@@ -7612,6 +7613,7 @@ async fn task18_native_preview_pixels_cache_replacement_and_release(cx: &mut Tes
                 .clone()
                 .expect("retained preparation")
                 .expect("retained PNG")
+                .image
         })
         .expect("live keyed state");
     assert!(Arc::ptr_eq(&image, &retained));
@@ -7674,6 +7676,7 @@ async fn task18_native_preview_rejects_malformed_unsupported_bombs_and_cancellat
                 crate::output_view::prepare_full_size_native_png(
                     encoded,
                     sim_types::MAX_ENCODED_PREVIEW_BYTES,
+                    sim_media::PngDisplayChannel::Original,
                     &CancellationToken::default(),
                 )
             }
@@ -7693,6 +7696,7 @@ async fn task18_native_preview_rejects_malformed_unsupported_bombs_and_cancellat
                 crate::output_view::prepare_full_size_native_png(
                     encoded,
                     sim_types::MAX_ENCODED_PREVIEW_BYTES,
+                    sim_media::PngDisplayChannel::Original,
                     &cancelled,
                 )
             }
@@ -7716,6 +7720,7 @@ async fn task18_native_preview_rejects_malformed_unsupported_bombs_and_cancellat
             crate::output_view::prepare_full_size_native_png(
                 oversized_saved,
                 sim_types::MAX_ENCODED_PREVIEW_BYTES,
+                sim_media::PngDisplayChannel::Original,
                 &CancellationToken::default(),
             )
         })
@@ -7794,7 +7799,17 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         .expect("open canonical asset service"),
     ));
     let preview = native_preview_test_payload().expect("genuine PNG");
-    let source_bytes = preview.encoded_bytes.clone();
+    let source_bytes = sim_media::encode_png_frame(
+        &[1., 0., 0., 0.25, 0., 1., 0., 1.],
+        1,
+        1,
+        2,
+        4,
+        0,
+        &BTreeMap::new(),
+        crate::output_view::native_preview_limits(),
+    )
+    .expect("saved RGBA output");
     let byte_length = source_bytes.len() as u64;
     let uploaded = assets
         .lock()
@@ -7804,7 +7819,7 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
                 namespace: AssetNamespace::Output,
                 filename: "saved.png".into(),
                 subfolder: PathBuf::new(),
-                bytes: preview.encoded_bytes.clone(),
+                bytes: source_bytes.clone(),
                 overwrite: false,
                 tags: Default::default(),
             },
@@ -8007,7 +8022,46 @@ async fn task18_native_saved_image_survives_success_and_reconciliation_and_suppr
         .expect("native viewer rendered checked saved image bytes");
     assert!(image.size.width > px(256.0));
     let viewer_size = viewer.update(|window, _| window.viewport_size());
-    assert_eq!(image.size, viewer_size);
+    let viewport = viewer
+        .debug_bounds("SIM-IMAGE-VIEWPORT")
+        .expect("image viewport");
+    assert_eq!(viewport.size.width, viewer_size.width);
+    assert_eq!(viewport.bottom(), viewer_size.height);
+    assert_eq!(image, viewport);
+    viewer.simulate_keystrokes("1");
+    viewer.run_until_parked();
+    let actual = viewer
+        .debug_bounds("SIM-NATIVE-PREVIEW-IMAGE")
+        .expect("actual pixels");
+    assert_eq!(actual.size, gpui::size(px(2.), px(1.)));
+    viewer.simulate_keystrokes("=");
+    viewer.run_until_parked();
+    let enlarged = viewer
+        .debug_bounds("SIM-NATIVE-PREVIEW-IMAGE")
+        .expect("zoomed pixels");
+    assert_eq!(enlarged.size, gpui::size(px(4.), px(2.)));
+    let alpha = viewer
+        .debug_bounds("SIM-CHANNEL-Alpha")
+        .expect("alpha channel control");
+    viewer.simulate_click(alpha.center(), Modifiers::default());
+    viewer.run_until_parked();
+    assert_eq!(
+        viewer.debug_bounds("SIM-NATIVE-PREVIEW-IMAGE"),
+        Some(enlarged)
+    );
+    assert!(viewer.debug_bounds("SIM-IMAGE-Alpha").is_some());
+    viewer.simulate_keystrokes("r");
+    viewer.run_until_parked();
+    assert!(viewer.debug_bounds("SIM-IMAGE-Color").is_some());
+    viewer.simulate_keystrokes("o");
+    viewer.run_until_parked();
+    assert!(viewer.debug_bounds("SIM-IMAGE-Original").is_some());
+    viewer.simulate_keystrokes("- 0");
+    viewer.run_until_parked();
+    assert_eq!(
+        viewer.debug_bounds("SIM-NATIVE-PREVIEW-IMAGE"),
+        Some(viewport)
+    );
 
     let destination_directory = directory.path().join("task19-verified-export");
     let filesystem = cx.update(|cx| workspace::AppState::global(cx).fs.clone());

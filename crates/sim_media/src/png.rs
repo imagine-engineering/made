@@ -124,10 +124,57 @@ fn read_png_metadata(bytes: &[u8], limits: PngLimits) -> Result<MetadataDocument
     )?)
 }
 
-pub fn validate_png_for_display(bytes: &[u8], limits: PngLimits) -> Result<(), PngError> {
-    drop(decode_png_image(bytes, limits)?);
-    read_png_metadata(bytes, limits)?;
-    Ok(())
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PngDisplayChannel {
+    #[default]
+    Original,
+    Color,
+    Alpha,
+}
+
+pub struct DisplayPng {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+}
+
+pub fn prepare_png_for_display(
+    bytes: Vec<u8>,
+    limits: PngLimits,
+    channel: PngDisplayChannel,
+    cancellation: &CancellationToken,
+) -> Result<DisplayPng, PngError> {
+    cancellation.check().map_err(TensorError::from)?;
+    let image = decode_png_image(&bytes, limits)?;
+    cancellation.check().map_err(TensorError::from)?;
+    read_png_metadata(&bytes, limits)?;
+    let width = image.width();
+    let height = image.height();
+    let has_alpha = image.color().has_alpha();
+    let bytes = match channel {
+        PngDisplayChannel::Original => bytes,
+        PngDisplayChannel::Color => crate::encode_png(&DynamicImage::ImageRgb8(image.into_rgb8()))?,
+        PngDisplayChannel::Alpha => {
+            // The workflow mask in decode_png uses inverse alpha. Inspection shows opacity itself.
+            let mut pixels = image.into_rgba8();
+            for row in pixels.rows_mut() {
+                cancellation.check().map_err(TensorError::from)?;
+                for pixel in row {
+                    let [_, _, _, alpha] = pixel.0;
+                    pixel.0 = [alpha, alpha, alpha, 255];
+                }
+            }
+            crate::encode_png(&DynamicImage::ImageRgba8(pixels))?
+        }
+    };
+    cancellation.check().map_err(TensorError::from)?;
+    Ok(DisplayPng {
+        bytes,
+        width,
+        height,
+        has_alpha,
+    })
 }
 
 pub fn decode_png(bytes: &[u8], limits: PngLimits) -> Result<DecodedPng, PngError> {
@@ -931,6 +978,32 @@ mod tests {
         );
         let load_image = decode_png(&bytes, PngLimits::default())?;
         assert_eq!((load_image.width, load_image.height), (1, 2));
+        for (channel, expected) in [
+            (PngDisplayChannel::Original, pixels.to_vec()),
+            (
+                PngDisplayChannel::Color,
+                vec![128, 64, 32, 255, 0, 255, 64, 255],
+            ),
+            (
+                PngDisplayChannel::Alpha,
+                vec![32, 32, 32, 255, 255, 255, 255, 255],
+            ),
+        ] {
+            let displayed = prepare_png_for_display(
+                bytes.clone(),
+                PngLimits::default(),
+                channel,
+                &cancellation,
+            )?;
+            assert!(displayed.has_alpha);
+            assert_eq!((displayed.width, displayed.height), (1, 2));
+            if channel == PngDisplayChannel::Original {
+                assert_eq!(displayed.bytes, bytes);
+            }
+            let decoded = decode_png_image(&displayed.bytes, PngLimits::default())?;
+            assert_eq!((decoded.width(), decoded.height()), (1, 2));
+            assert_eq!(decoded.into_rgba8().into_raw(), expected);
+        }
         let lossy_alpha = 1.0_f32 - (1.0_f32 - 32.0_f32 / 255.0);
         assert_ne!(lossy_alpha, 32.0 / 255.0);
         assert_eq!(downloaded.pixels_bhwc.get(3).copied(), Some(32.0 / 255.0));
