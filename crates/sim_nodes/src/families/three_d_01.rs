@@ -15,7 +15,12 @@ use serde_json::{Map, Value, json};
 use sim_media::{NativeCameraPayload, NativeCameraPose};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const NODE_DESCRIPTOR_IDS: &[&str] = &["CreateCameraInfo", "SaveGLB"];
+pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
+    "CreateCameraInfo",
+    "SaveGLB",
+    "VoxelToMesh",
+    "VoxelToMeshBasic",
+];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
 
 fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractError> {
@@ -33,6 +38,8 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
             ],
         )?,
         save_glb_binding()?,
+        voxel_binding(false)?,
+        voxel_binding(true)?,
     ])
 }
 
@@ -320,7 +327,7 @@ impl NativeNode for SaveGlb {
                         };
                         for (index, batch) in mesh.batches().iter().enumerate() {
                             check_cancellation(&context, self.class_type())?;
-                            if batch.vertices().descriptor().shape().first() == Some(&0) {
+                            if batch.faces().descriptor().shape().first() == Some(&0) {
                                 continue;
                             }
                             let bytes = sim_media::encode_mesh_glb(
@@ -369,6 +376,109 @@ impl NativeNode for SaveGlb {
                 }
             }
             prepare
+        })
+    }
+}
+
+struct VoxelToMesh {
+    deprecated: bool,
+}
+
+fn voxel_binding(deprecated: bool) -> Result<NativeNodeBinding, NativeNodeContractError> {
+    let mut binding = NativeNodeBinding::mapped_pure(
+        VoxelToMesh { deprecated },
+        if deprecated {
+            "Voxel to Mesh (Basic) (DEPRECATED)"
+        } else {
+            "Voxel to Mesh"
+        },
+        "3d",
+        &["MESH"],
+        &[],
+    )?;
+    if let NativeNodeBinding::Executable { presentation, .. } = &mut binding {
+        presentation.is_deprecated = deprecated;
+    }
+    Ok(binding)
+}
+
+impl NativeNode for VoxelToMesh {
+    fn class_type(&self) -> &str {
+        if self.deprecated {
+            "VoxelToMeshBasic"
+        } else {
+            "VoxelToMesh"
+        }
+    }
+    fn implementation_version(&self) -> &str {
+        "source-2294d13e-v1"
+    }
+    fn execute<'a>(
+        &'a self,
+        context: NativeNodeContext,
+        inputs: BTreeMap<String, NativeValue>,
+    ) -> BoxFuture<'a, Result<NativeNodeOutcome, NativeNodeFailure>> {
+        Box::pin(async move {
+            check_cancellation(&context, self.class_type())?;
+            if inputs.len() != if self.deprecated { 2 } else { 3 } {
+                return Err(invalid_inputs("Unexpected voxel inputs"));
+            }
+            let algorithm = if self.deprecated {
+                "basic"
+            } else {
+                string_input(&inputs, "algorithm")?
+            };
+            let algorithm = match algorithm {
+                "basic" => sim_media::VoxelMeshAlgorithm::Basic,
+                "surface net" => sim_media::VoxelMeshAlgorithm::SurfaceNet,
+                _ => return Err(invalid_inputs("Unknown voxel meshing algorithm")),
+            };
+            let threshold = bounded_number(inputs.get("threshold"), "threshold", -1., 1.)?;
+            let fail = |message: String| {
+                check_cancellation(&context, self.class_type())
+                    .err()
+                    .unwrap_or_else(|| invalid_inputs(message))
+            };
+            let handle = crate::generated_image_transform_02::required_exact_handle(
+                inputs.get("voxel"),
+                "voxel",
+                crate::NativeHandleKind::ThreeD,
+                "VOXEL",
+            )?;
+            let source = context
+                .handle_store()
+                .resolve(handle, handle.handle_type(), &context.cancellation)
+                .map_err(|error| fail(error.to_string()))?;
+            let NativeStoredPayload::Voxel(voxel) = source.as_ref() else {
+                return Err(invalid_inputs("Expected voxel storage"));
+            };
+            let compute = context
+                .compute_session()
+                .map_err(|error| fail(error.to_string()))?;
+            let execution = compute
+                .execution_context(&context)
+                .map_err(|error| fail(error.to_string()))?;
+            let mesh = sim_media::voxel_to_mesh(
+                voxel,
+                algorithm,
+                threshold as f32,
+                compute.backend(),
+                &execution,
+            )
+            .map_err(|error| fail(error.to_string()))?;
+            check_cancellation(&context, self.class_type())?;
+            let value = context
+                .handle_store()
+                .publish(
+                    NativeStoredPayload::Mesh(Arc::new(mesh)),
+                    &context.cancellation,
+                )
+                .map_err(|error| fail(error.to_string()))?;
+            Ok(NativeNodeOutcome::Values {
+                outputs: vec![NativeValue::Handle { value }],
+                effects: Vec::new(),
+                ui: None,
+            })
         })
     }
 }

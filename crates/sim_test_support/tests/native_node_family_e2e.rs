@@ -12154,14 +12154,14 @@ fn task585_render_splat_outputs_match_color_clay_depth_normals_and_turntables()
     Ok(())
 }
 
-struct SplatFileFixture(Arc<sim_media::NativeFile3DPayload>);
+struct ThreeDInputFixture(NativeStoredPayload);
 
-impl sim_nodes::NativeNode for SplatFileFixture {
+impl sim_nodes::NativeNode for ThreeDInputFixture {
     fn class_type(&self) -> &str {
-        "SplatFileFixture"
+        "ThreeDInputFixture"
     }
     fn implementation_version(&self) -> &str {
-        "splat-fixture-v1"
+        "three-d-fixture-v1"
     }
 
     fn execute<'a>(
@@ -12178,10 +12178,7 @@ impl sim_nodes::NativeNode for SplatFileFixture {
         Box::pin(async move {
             let value = context
                 .handle_store()
-                .publish(
-                    NativeStoredPayload::File3D(self.0.clone()),
-                    &context.cancellation,
-                )
+                .publish(self.0.clone(), &context.cancellation)
                 .map_err(|error| NativeNodeFailure {
                     kind: NativeNodeFailureKind::Failure,
                     code: "fixture".into(),
@@ -12197,9 +12194,52 @@ impl sim_nodes::NativeNode for SplatFileFixture {
     }
 }
 
+impl ThreeDInputFixture {
+    fn register(
+        self: &Arc<Self>,
+        registry: &mut sim_runtime::NativeNodeRegistry,
+    ) -> Result<(), sim_runtime::NativeImageRuntimeError> {
+        use sim_nodes::NativeNode;
+        let output_type = self
+            .0
+            .handle_type()
+            .map_err(|error| sim_runtime::NativeImageRuntimeError::Registry(error.to_string()))?;
+        let producer = NativeNodeDescriptor {
+            schema_version: sim_nodes::LEGACY_NATIVE_NODE_CONTRACT_SCHEMA_VERSION,
+            class_type: self.class_type().into(),
+            implementation_version: self.implementation_version().into(),
+            source_schema: None,
+            inputs: Vec::new(),
+            dynamic_inputs: Vec::new(),
+            outputs: vec![sim_nodes::NativeOutputDescriptor {
+                name: "value".into(),
+                produced_type: NativeValueType::Handle(output_type),
+                is_list: false,
+            }],
+            output_node: false,
+            effect: sim_nodes::NativeEffectClass::Pure,
+            cache: sim_nodes::NativeCachePolicy::InputIdentity,
+        };
+        registry
+            .register_bound_batch_with_presentations([(
+                producer,
+                self.clone() as Arc<dyn NativeNode>,
+                sim_nodes::NativeNodePresentation {
+                    display_name: "3D input fixture".into(),
+                    category: "test".into(),
+                    description: String::new(),
+                    output_names: vec!["value".into()],
+                    search_aliases: Vec::new(),
+                    is_deprecated: false,
+                    is_experimental: false,
+                },
+            )])
+            .map_err(|error| sim_runtime::NativeImageRuntimeError::Registry(error.to_string()))
+    }
+}
+
 #[test]
 fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn Error>> {
-    use sim_nodes::NativeNode;
     use sim_runtime::{
         AssetNamespace, AssetRoots, OutputCommitter, authorize_native_output_committer,
     };
@@ -12235,38 +12275,16 @@ fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn
         &backend,
         &execution,
     )?;
-    let fixture = Arc::new(SplatFileFixture(Arc::new(file)));
+    let file = Arc::new(file);
+    let fixture = Arc::new(ThreeDInputFixture(NativeStoredPayload::File3D(
+        file.clone(),
+    )));
     let mut registry = generated_native_node_registry_projection(None)?;
-    let mut producer = registry
-        .descriptor("SplatToFile3D")
-        .cloned()
-        .ok_or("file descriptor")?;
-    producer.schema_version = sim_nodes::LEGACY_NATIVE_NODE_CONTRACT_SCHEMA_VERSION;
-    producer.source_schema = None;
-    producer.inputs.clear();
-    producer.class_type = fixture.class_type().into();
-    producer.implementation_version = fixture.implementation_version().into();
-    let register = |registry: &mut sim_runtime::NativeNodeRegistry| {
-        registry
-            .register_bound_batch_with_presentations([(
-                producer.clone(),
-                fixture.clone() as Arc<dyn NativeNode>,
-                sim_nodes::NativeNodePresentation {
-                    display_name: "Splat file fixture".into(),
-                    category: "test".into(),
-                    description: String::new(),
-                    output_names: vec!["model_3d".into()],
-                    search_aliases: Vec::new(),
-                    is_deprecated: false,
-                    is_experimental: false,
-                },
-            )])
-            .map_err(|error| sim_runtime::NativeImageRuntimeError::Registry(error.to_string()))
-    };
+    let register = |registry: &mut sim_runtime::NativeNodeRegistry| fixture.register(registry);
     register(&mut registry)?;
     let compile = |angle: f64| -> Result<CompiledPlan, Box<dyn Error>> {
         let submission = serde_json::from_value(json!({"prompt":{
-            "1":{"class_type":"SplatFileFixture","inputs":{}},
+            "1":{"class_type":"ThreeDInputFixture","inputs":{}},
             "2":{"class_type":"File3DToSplat","inputs":{"model_3d":["1",0]}},
             "3":{"class_type":"TransformSplat","inputs":{"splat":["2",0],"translate_x":0.2,"translate_y":0,"translate_z":0,
                 "rotate_x":0,"rotate_y":angle,"rotate_z":0,"scale_x":0.5,"scale_y":1,"scale_z":1}},
@@ -12374,7 +12392,7 @@ fn task585_splat_graph_survives_cache_change_and_restart() -> Result<(), Box<dyn
             return Err("expected PLY".into());
         };
         assert_eq!(passthrough.output().extension(), "ply");
-        assert_eq!(passthrough.output().content(), fixture.0.bytes());
+        assert_eq!(passthrough.output().content(), file.bytes());
         assert_eq!(
             passthrough.media_kind(),
             sim_nodes::NativeOutputMediaKind::ThreeD
@@ -12646,22 +12664,17 @@ fn task585_mesh_matches_pinned_topology_colors_and_empty_batches() -> Result<(),
             let [full, _, empty] = mesh.batches() else {
                 return Err("expected three batches".into());
             };
-            for (vertices, faces) in [
-                (full.vertices(), empty.faces()),
-                (empty.vertices(), full.faces()),
-            ] {
-                assert!(
-                    sim_media::NativeMeshBatch::checked(
-                        vertices.clone(),
-                        faces.clone(),
-                        None,
-                        None,
-                        None,
-                        None
-                    )
-                    .is_err()
-                );
-            }
+            assert!(
+                sim_media::NativeMeshBatch::checked(
+                    empty.vertices().clone(),
+                    full.faces().clone(),
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+            );
             let previous = generation.resident_bytes();
             assert!(invoke(inputs, token.clone())?.is_err());
             assert_eq!(generation.resident_bytes(), previous);
@@ -13098,5 +13111,352 @@ fn task584_save_glb_matches_source_and_rolls_back_incomplete_batches() -> Result
             }
         }
     }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct VoxelCase {
+    class_type: String,
+    inputs: BTreeMap<String, Value>,
+    shape: [u64; 4],
+    values: Vec<f32>,
+    batches: Option<Vec<VoxelBatch>>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VoxelBatch {
+    vertices: Vec<[f32; 3]>,
+    faces: Vec<[i64; 3]>,
+}
+
+const GRID_IDENTITY: [f32; 16] = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+];
+
+#[test]
+fn task584_voxel_mesh_matches_pinned_vertices_faces_and_failure_boundaries()
+-> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let reference: Vec<VoxelCase> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/voxel-mesh.json"
+    ))?;
+    assert_eq!(reference.len(), 9);
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(limit)?,
+        &token,
+    );
+    for (ordinal, case) in reference.iter().enumerate() {
+        let name = &case.class_type;
+        let descriptor = registry
+            .descriptor(name)
+            .ok_or("missing voxel descriptor")?;
+        descriptor.validate_exact_schema_v2()?;
+        assert_eq!(
+            registry
+                .presentation(name)
+                .ok_or("voxel presentation")?
+                .is_deprecated,
+            name == "VoxelToMeshBasic"
+        );
+        assert_eq!(descriptor.inputs.len(), case.inputs.len() + 1);
+        assert!(descriptor.inputs.iter().all(|port| port.required
+            && !port.lazy
+            && port.cardinality == NativePortCardinality::Mapped
+            && port.allows_literal == (port.name != "voxel")));
+        let implementation = registry.node(name).ok_or("missing voxel implementation")?;
+        let density = tensor_from_f32_with_context_exact_native(
+            &backend,
+            &case.shape,
+            &case.values,
+            DType::F32,
+            backend.device(),
+            &execution,
+        )?;
+        let voxel = Arc::new(sim_media::NativeVoxelPayload::checked(
+            density,
+            None,
+            GRID_IDENTITY,
+        )?);
+        let attempt = AttemptId(Uuid::from_u128(0x584c0 + ordinal as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(2, limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let value = store.publish(NativeStoredPayload::Voxel(voxel.clone()), &token)?;
+        let mut inputs = case
+            .inputs
+            .iter()
+            .map(|(key, value)| Ok((key.clone(), numeric_fixture_value(value)?)))
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+        inputs.insert("voxel".into(), NativeValue::Handle { value });
+        let invoke = |inputs, token| -> Result<_, Box<dyn Error>> {
+            let context =
+                image_test_context(name, token, attempt, &backend, &authority, &generation)?;
+            let scratch = context.scratch.clone();
+            let result = smol::block_on(implementation.execute(context, inputs));
+            assert_eq!(scratch.in_use_bytes(), 0);
+            Ok(result)
+        };
+        let initial = generation.resident_bytes();
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            invoke(inputs.clone(), cancelled)?,
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        for (key, value) in [
+            ("threshold", json!(1.1)),
+            ("threshold", json!(-1.1)),
+            ("algorithm", json!("other")),
+        ] {
+            let mut invalid = inputs.clone();
+            invalid.insert(key.into(), numeric_fixture_value(&value)?);
+            assert!(invoke(invalid, token.clone())?.is_err());
+        }
+        assert_eq!(generation.resident_bytes(), initial);
+        let result = invoke(inputs.clone(), token.clone())?;
+        if let Some(error) = &case.error {
+            assert_eq!(error, "ZeroDivisionError");
+            assert!(result.is_err_and(|error| error.message.contains("26 active cells")));
+            assert_eq!(generation.resident_bytes(), initial);
+            continue;
+        }
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result?
+        else {
+            return Err("no mesh result".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        let [NativeValue::Handle { value }] = outputs.as_slice() else {
+            return Err("expected one voxel mesh".into());
+        };
+        let resolved = store.resolve(value, value.handle_type(), &token)?;
+        let NativeStoredPayload::Mesh(mesh) = resolved.as_ref() else {
+            return Err("expected mesh storage".into());
+        };
+        let batches = case.batches.as_ref().ok_or("missing expected batches")?;
+        assert_eq!(mesh.batches().len(), batches.len());
+        assert!(!mesh.unlit());
+        for (actual, expected) in mesh.batches().iter().zip(batches) {
+            assert!(
+                actual.colors().is_none()
+                    && actual.uvs().is_none()
+                    && actual.texture().is_none()
+                    && actual.normals().is_none()
+            );
+            assert_eq!(
+                actual.vertices().descriptor().shape(),
+                [expected.vertices.len() as u64, 3]
+            );
+            assert_eq!(
+                actual.faces().descriptor().shape(),
+                [expected.faces.len() as u64, 3]
+            );
+            let vertices =
+                tensor_to_f32_with_context_exact_native(&backend, actual.vertices(), &execution)?;
+            let difference = vertices
+                .iter()
+                .zip(expected.vertices.as_flattened())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0., f32::max);
+            assert!(
+                difference <= 2. * f32::EPSILON,
+                "case {ordinal}: {difference}"
+            );
+            let expected_faces = expected
+                .faces
+                .as_flattened()
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual.faces().contiguous_bytes()?,
+                expected_faces,
+                "case {ordinal}"
+            );
+        }
+        let before = generation.resident_bytes();
+        assert!(invoke(inputs, token.clone())?.is_err());
+        assert_eq!(generation.resident_bytes(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn task584_voxel_mesh_applies_cell_colors_world_axes_and_workspace_limits()
+-> Result<(), Box<dyn Error>> {
+    let limit = 4 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let (other, _) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(limit)?,
+        &token,
+    );
+    let tensor = |shape: &[u64], values: &[f32]| {
+        tensor_from_f32_with_context_exact_native(
+            &backend,
+            shape,
+            values,
+            DType::F32,
+            backend.device(),
+            &execution,
+        )
+    };
+    let density = tensor(&[1, 1, 1, 2], &[0.6, 0.7])?;
+    let colors = tensor(&[1, 1, 1, 2, 3], &[1., 0., 0., 0., 1., 0.])?;
+    let world = [
+        2., 0., 0., 5., 0., 0., -1., 1., 0., 3., 0., -2., 0., 0., 0., 1.,
+    ];
+    let voxel = sim_media::NativeVoxelPayload::checked(density, Some(colors), world)?;
+    let build = |backend, execution| {
+        sim_media::voxel_to_mesh(
+            &voxel,
+            sim_media::VoxelMeshAlgorithm::Basic,
+            0.6,
+            backend,
+            execution,
+        )
+    };
+    let tight = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(128)?,
+        &token,
+    );
+    assert!(build(&backend, &tight).is_err());
+    assert_eq!(tight.scratch.in_use_bytes(), 0);
+    assert!(build(&other, &execution).is_err());
+    let mesh = build(&backend, &execution)?;
+    assert_eq!(execution.scratch.in_use_bytes(), 0);
+    let batch = mesh.batches().first().ok_or("missing mesh batch")?;
+    let vertices = tensor_to_f32_with_context_exact_native(&backend, batch.vertices(), &execution)?;
+    assert_eq!(
+        vertices.get(..12),
+        Some([7., 2., -5., 7., 2., -2., 7., 1., -2., 7., 1., -5.].as_slice())
+    );
+    let colors = tensor_to_f32_with_context_exact_native(
+        &backend,
+        batch.colors().ok_or("missing colors")?,
+        &execution,
+    )?;
+    assert_eq!(colors, [0., 1., 0.].repeat(24));
+    assert_eq!(
+        mesh.semantic_digest_sha256(),
+        build(&backend, &execution)?.semantic_digest_sha256()
+    );
+    Ok(())
+}
+
+#[test]
+fn task584_voxel_mesh_maps_exported_batches_through_cache_changes_and_restart()
+-> Result<(), Box<dyn Error>> {
+    let reference: Vec<VoxelCase> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/voxel-mesh.json"
+    ))?;
+    let case = reference.first().ok_or("missing grid")?;
+    let limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(limit)?,
+        &token,
+    );
+    let density = tensor_from_f32_with_context_exact_native(
+        &backend,
+        &case.shape,
+        &case.values,
+        DType::F32,
+        backend.device(),
+        &execution,
+    )?;
+    let voxel = Arc::new(sim_media::NativeVoxelPayload::checked(
+        density,
+        None,
+        GRID_IDENTITY,
+    )?);
+    let fixture = Arc::new(ThreeDInputFixture(NativeStoredPayload::Voxel(voxel)));
+    let mut registry = generated_native_node_registry_projection(None)?;
+    let register = |registry: &mut sim_runtime::NativeNodeRegistry| fixture.register(registry);
+    register(&mut registry)?;
+    let compile = |threshold: f64| -> Result<CompiledPlan, Box<dyn Error>> {
+        let submission = serde_json::from_value(json!({"prompt":{
+            "1":{"class_type":"ThreeDInputFixture","inputs":{}},
+            "2":{"class_type":"CreateList","inputs":{"inputs.input0":["1",0],"inputs.input1":["1",0]}},
+            "3":{"class_type":"VoxelToMesh","inputs":{"voxel":["2",0],"threshold":threshold,"algorithm":"surface net"}},
+            "4":{"class_type":"SaveGLB","inputs":{"mesh":["3",0],"filename_prefix":"3d/voxel"}},
+            "5":{"class_type":"VoxelToMeshBasic","inputs":{"voxel":["2",0],"threshold":threshold}},
+            "6":{"class_type":"SaveGLB","inputs":{"mesh":["5",0],"filename_prefix":"3d/legacy"}}
+        }}))?;
+        Ok(sim_runtime::PromptCompiler::new(&registry).compile(submission)?)
+    };
+    let plan = compile(0.5)?;
+    let saved: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    saved.validate_integrity()?;
+    let executor = || {
+        NativeImageExecutor::new_with_generated_registry_and_registration(
+            PROFILE_ID,
+            BTreeMap::new(),
+            false,
+            backend.clone(),
+            register,
+        )
+    };
+    let run = |executor: &NativeImageExecutor, plan: &CompiledPlan| -> Result<_, Box<dyn Error>> {
+        let result = executor.execute_blocking(
+            plan,
+            AttemptId(Uuid::new_v4()),
+            token.clone(),
+            0,
+            authority.authorize_workspace(limit)?,
+        )?;
+        assert_eq!(
+            result.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            result.report.error
+        );
+        let mut outputs = Vec::new();
+        for node in ["4", "6"] {
+            let mut digest = Vec::new();
+            for proposal in result
+                .output_proposals
+                .iter()
+                .filter(|proposal| proposal.node_id() == &NodeId::from(node))
+            {
+                let (document, bytes) = split_glb(proposal.output().content())?;
+                assert!(document.pointer("/asset/extras").is_none());
+                digest.push(Sha256::digest(bytes));
+            }
+            assert_eq!(digest.len(), 6);
+            let (first, second) = digest.split_at(3);
+            assert_eq!(first, second);
+            outputs.push(digest);
+        }
+        Ok((outputs, result.report.cache_hits))
+    };
+    let initial = executor()?;
+    let (first, cold) = run(&initial, &plan)?;
+    let (cached, warm) = run(&initial, &saved)?;
+    assert_eq!(first, cached);
+    assert!(warm > cold);
+    let (changed, reused) = run(&initial, &compile(0.35)?)?;
+    assert!(reused < warm);
+    for (expected, modified) in first.iter().zip(&changed) {
+        assert_ne!(expected, modified);
+    }
+    assert_eq!(run(&executor()?, &saved)?.0, first);
     Ok(())
 }

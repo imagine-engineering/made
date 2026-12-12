@@ -1,9 +1,15 @@
 use crate::{
     NativeCameraPayload, NativeCameraProjection, NativeMediaPayloadError, NativeMeshBatch,
-    PngError, png::encode_rgb_texture,
+    NativeMeshPayload, NativeVoxelPayload, PngError, png::encode_rgb_texture,
 };
 use serde_json::{Map, Value, json};
-use sim_tensor::{CpuBackend, DType, ExecutionContext, Tensor, TensorBackend, TensorError};
+use sim_tensor::{
+    CpuBackend, CpuWorkspaceVec, DType, ExecutionContext, Tensor, TensorBackend, TensorDescriptor,
+    TensorError,
+    generated_sim_operator_indirection_01::{
+        OperatorIndirectionError, tensor_from_f32_with_context_exact_native,
+    },
+};
 use thiserror::Error;
 
 pub(crate) type Matrix3 = [[f32; 3]; 3];
@@ -206,7 +212,7 @@ pub enum GlbError {
     Json(String),
 }
 
-fn mesh_floats(tensor: &Tensor) -> Result<impl Iterator<Item = f32> + '_, GlbError> {
+fn mesh_floats(tensor: &Tensor) -> Result<impl Iterator<Item = f32> + '_, TensorError> {
     Ok(tensor
         .contiguous_bytes()?
         .chunks_exact(4)
@@ -450,4 +456,445 @@ pub fn encode_mesh_glb(
     output.resize(total, 0);
     context.check()?;
     Ok(output)
+}
+
+#[derive(Debug, Error)]
+pub enum MeshBuildError {
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
+    #[error(transparent)]
+    Operator(#[from] OperatorIndirectionError),
+    #[error(transparent)]
+    Payload(#[from] NativeMediaPayloadError),
+    #[error("Expected a finite voxel threshold in [-1, 1] and a grid on the active CPU device")]
+    InvalidGrid,
+    #[error("Surface net requires at least 26 active cells for a nonempty grid")]
+    InsufficientActiveCells,
+}
+
+pub(crate) type Triangle = [u32; 3];
+
+pub(crate) fn grid_corner(index: usize, axis: usize) -> usize {
+    (index >> axis) & 1
+}
+
+pub(crate) fn surface_net_vertex(
+    density: [f32; 8],
+    inside: [bool; 8],
+    level: f32,
+    minimum_delta: f32,
+) -> Option<(usize, [f32; 3])> {
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (0, 2),
+        (0, 4),
+        (1, 3),
+        (1, 5),
+        (2, 3),
+        (2, 6),
+        (3, 7),
+        (4, 5),
+        (4, 6),
+        (5, 7),
+        (6, 7),
+    ];
+    let mut local = [0.; 3];
+    let mut count = 0.;
+    let mut first = None;
+    for (edge, (start, end)) in EDGES.into_iter().enumerate() {
+        if inside[start] == inside[end] {
+            continue;
+        }
+        first.get_or_insert(edge);
+        let delta = density[end] - density[start];
+        let t = if delta.abs() > minimum_delta {
+            ((level - density[start]) / delta).clamp(0., 1.)
+        } else {
+            0.5
+        };
+        for (axis, sum) in local.iter_mut().enumerate() {
+            *sum += if grid_corner(start, axis) == grid_corner(end, axis) {
+                grid_corner(start, axis) as f32
+            } else {
+                t
+            };
+        }
+        count += 1.;
+    }
+
+    first.map(|edge| (edge, local.map(|value| value / count)))
+}
+pub(crate) fn filled_workspace<T: Copy>(
+    count: usize,
+    value: T,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<CpuWorkspaceVec<T>, TensorError> {
+    let mut workspace = backend.workspace_vec(context, count)?;
+    for index in 0..count {
+        if index.is_multiple_of(4096) {
+            context.check()?;
+        }
+        workspace.try_push(value)?;
+    }
+    Ok(workspace)
+}
+
+pub(crate) fn mesh_batch(
+    vertices: &[[f32; 3]],
+    faces: &[Triangle],
+    colors: Option<&[[f32; 3]]>,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<NativeMeshBatch, MeshBuildError> {
+    let points = |values: &[[f32; 3]]| {
+        tensor_from_f32_with_context_exact_native(
+            backend,
+            &[values.len() as u64, 3],
+            values.as_flattened(),
+            DType::F32,
+            backend.device(),
+            context,
+        )
+    };
+    let descriptor = TensorDescriptor::contiguous(
+        vec![faces.len() as u64, 3],
+        DType::I64,
+        backend.device(),
+        context.stream,
+    )?;
+    let (mut indices, event) = backend.allocate(descriptor, context)?;
+    backend.wait_event(event, context)?;
+    {
+        let mut write = indices.write()?;
+        for (index, (bytes, value)) in write
+            .bytes_mut()?
+            .chunks_exact_mut(8)
+            .zip(faces.as_flattened())
+            .enumerate()
+        {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            bytes.copy_from_slice(&i64::from(*value).to_ne_bytes());
+        }
+    }
+    Ok(NativeMeshBatch::checked(
+        points(vertices)?,
+        indices,
+        None,
+        None,
+        colors.map(points).transpose()?,
+        None,
+    )?)
+}
+
+#[derive(Clone, Copy)]
+pub enum VoxelMeshAlgorithm {
+    Basic,
+    SurfaceNet,
+}
+
+struct VoxelGrid<'a> {
+    size: [usize; 3],
+    stride: [usize; 3],
+    density: &'a [f32],
+    colors: Option<&'a [[f32; 3]]>,
+    world: &'a [f32; 16],
+    threshold: f32,
+}
+
+impl VoxelGrid<'_> {
+    fn point(&self, index: usize) -> [usize; 3] {
+        std::array::from_fn(|axis| (index / self.stride[axis]) % self.size[axis])
+    }
+
+    fn position(&self, point: [f32; 3]) -> [f32; 3] {
+        let [depth, height, width] = self.size;
+        let half = depth.max(height).max(width) as f32 / 2.;
+        let [z, y, x] = point.map(|value| (value - half) / half);
+        std::array::from_fn(|axis| {
+            let row = axis * 4;
+            self.world[row] * x
+                + self.world[row + 1] * y
+                + self.world[row + 2] * z
+                + self.world[row + 3]
+        })
+    }
+
+    fn exposed(&self, index: usize, direction: usize) -> bool {
+        let axis = 2 - direction / 2;
+        let coordinate = (index / self.stride[axis]) % self.size[axis];
+        if direction.is_multiple_of(2) {
+            coordinate + 1 == self.size[axis]
+                || self.density[index + self.stride[axis]] <= self.threshold
+        } else {
+            coordinate == 0 || self.density[index - self.stride[axis]] <= self.threshold
+        }
+    }
+
+    fn basic(
+        &self,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<NativeMeshBatch, MeshBuildError> {
+        const CORNERS: [[usize; 4]; 6] = [
+            [4, 6, 7, 5],
+            [0, 1, 3, 2],
+            [2, 3, 7, 6],
+            [0, 4, 5, 1],
+            [5, 7, 3, 1],
+            [2, 6, 4, 0],
+        ];
+        let mut counts = [0usize; 6];
+        for (index, value) in self.density.iter().enumerate() {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            if *value > self.threshold {
+                for (direction, count) in counts.iter_mut().enumerate() {
+                    *count += usize::from(self.exposed(index, direction));
+                }
+            }
+        }
+        let quads = counts.iter().sum::<usize>();
+        if quads == 0 {
+            // The basic converter emits a single degenerate triangle for an empty grid.
+            let color = [[0.; 3]];
+            return mesh_batch(
+                &[self.position([0.; 3])],
+                &[[0; 3]],
+                self.colors.map(|_| color.as_slice()),
+                backend,
+                context,
+            );
+        }
+        let capacity = quads
+            .checked_mul(4)
+            .filter(|count| *count <= u32::MAX as usize)
+            .ok_or(TensorError::ShapeOverflow)?;
+        let mut vertices = backend.workspace_vec(context, capacity)?;
+        let mut colors = self
+            .colors
+            .map(|_| backend.workspace_vec(context, capacity))
+            .transpose()?;
+        let mut faces = filled_workspace(quads * 2, [0u32; 3], backend, context)?;
+        let mut next = 0;
+        for (direction, corners) in CORNERS.into_iter().enumerate() {
+            if counts[direction] == 0 {
+                continue;
+            }
+            for (index, value) in self.density.iter().enumerate() {
+                if index.is_multiple_of(4096) {
+                    context.check()?;
+                }
+                if *value <= self.threshold || !self.exposed(index, direction) {
+                    continue;
+                }
+                let point = self.point(index);
+                let base = vertices.len() as u32;
+                for corner in corners {
+                    vertices.try_push(self.position(std::array::from_fn(|axis| {
+                        (point[axis] + grid_corner(corner, axis)) as f32
+                    })))?;
+                    if let (Some(source), Some(colors)) = (self.colors, &mut colors) {
+                        colors.try_push(source[index])?;
+                    }
+                }
+                faces[next] = [base, base + 1, base + 2];
+                faces[next + counts[direction]] = [base, base + 2, base + 3];
+                next += 1;
+            }
+            next += counts[direction];
+        }
+        mesh_batch(&vertices, &faces, colors.as_deref(), backend, context)
+    }
+
+    fn corners(&self, index: usize) -> [f32; 8] {
+        let point = self.point(index);
+        std::array::from_fn(|corner| {
+            let mut offset = index;
+            for (axis, value) in point.iter().enumerate() {
+                if grid_corner(corner, axis) == 0 {
+                    if *value == 0 {
+                        return 0.;
+                    }
+                    offset -= self.stride[axis];
+                }
+            }
+            self.density[offset]
+        })
+    }
+
+    fn surface_net(
+        &self,
+        backend: &CpuBackend,
+        context: &ExecutionContext<'_>,
+    ) -> Result<NativeMeshBatch, MeshBuildError> {
+        let mut lookup = filled_workspace(self.density.len(), u32::MAX, backend, context)?;
+        let mut counts = [0usize; 12];
+        for (index, entry) in lookup.iter_mut().enumerate() {
+            if index.is_multiple_of(1024) {
+                context.check()?;
+            }
+            let density = self.corners(index);
+            let inside = density.map(|value| value > self.threshold);
+            if inside.iter().all(|value| *value == inside[0]) {
+                continue;
+            }
+            if let Some((edge, _)) = surface_net_vertex(density, inside, self.threshold, 0.) {
+                counts[edge] += 1;
+                *entry = edge as u32;
+            }
+        }
+        // The pinned progress loop divides by round(active / 50), which is zero through 25.
+        let count = counts.iter().sum::<usize>();
+        if (1..=25).contains(&count) {
+            return Err(MeshBuildError::InsufficientActiveCells);
+        }
+        if count > u32::MAX as usize {
+            return Err(TensorError::ShapeOverflow.into());
+        }
+        // The first crossing edge determines insertion order; quads still iterate in grid order.
+        let mut cursor = 0;
+        let mut next = counts.map(|number| {
+            let start = cursor;
+            cursor += number;
+            start
+        });
+        let mut vertices = filled_workspace(count, [0.; 3], backend, context)?;
+        let mut colors = self
+            .colors
+            .map(|_| filled_workspace(count, [0.; 3], backend, context))
+            .transpose()?;
+        let mut gradients = filled_workspace(count, [0.; 3], backend, context)?;
+        for (index, entry) in lookup.iter_mut().enumerate() {
+            if index.is_multiple_of(1024) {
+                context.check()?;
+            }
+            if *entry == u32::MAX {
+                continue;
+            }
+            let density = self.corners(index);
+            let inside = density.map(|value| value > self.threshold);
+            let (edge, local) = surface_net_vertex(density, inside, self.threshold, 0.)
+                .ok_or(MeshBuildError::InvalidGrid)?;
+            let vertex = next[edge];
+            next[edge] += 1;
+            *entry = vertex as u32;
+            let point = self.point(index);
+            vertices[vertex] =
+                self.position(std::array::from_fn(|axis| point[axis] as f32 + local[axis]));
+            if let (Some(source), Some(colors)) = (self.colors, &mut colors) {
+                colors[vertex] = source[index];
+            }
+            let solid = inside.iter().filter(|value| **value).count() as f32;
+            gradients[vertex] = std::array::from_fn(|axis| {
+                let positive = inside
+                    .iter()
+                    .enumerate()
+                    .filter(|(corner, value)| **value && grid_corner(*corner, axis) != 0)
+                    .count() as f32;
+                positive / solid - (4. - positive) / (8. - solid)
+            });
+        }
+        let mut faces = backend.workspace_vec(
+            context,
+            count.checked_mul(6).ok_or(TensorError::ShapeOverflow)?,
+        )?;
+        for (first, second, normal, sign) in [(0, 1, 2, 1.), (0, 2, 1, -1.), (1, 2, 0, 1.)] {
+            for (index, &base) in lookup.iter().enumerate() {
+                if index.is_multiple_of(4096) {
+                    context.check()?;
+                }
+                if base == u32::MAX {
+                    continue;
+                }
+                let point = self.point(index);
+                if point[first] + 1 >= self.size[first] || point[second] + 1 >= self.size[second] {
+                    continue;
+                }
+                let [a, b, c] = [
+                    self.stride[first],
+                    self.stride[second],
+                    self.stride[first] + self.stride[second],
+                ]
+                .map(|offset| lookup[index + offset]);
+                if [a, b, c].contains(&u32::MAX) {
+                    continue;
+                }
+                if gradients[base as usize][normal] * sign > 0. {
+                    faces.try_push([base, a, c])?;
+                    faces.try_push([base, c, b])?;
+                } else {
+                    faces.try_push([base, c, a])?;
+                    faces.try_push([base, b, c])?;
+                }
+            }
+        }
+        mesh_batch(&vertices, &faces, colors.as_deref(), backend, context)
+    }
+}
+
+pub fn voxel_to_mesh(
+    voxel: &NativeVoxelPayload,
+    algorithm: VoxelMeshAlgorithm,
+    threshold: f32,
+    backend: &CpuBackend,
+    context: &ExecutionContext<'_>,
+) -> Result<NativeMeshPayload, MeshBuildError> {
+    context.check()?;
+    backend.validate_scratch_reservation(&context.scratch)?;
+    let density = voxel.density();
+    if !(-1.0..=1.0).contains(&threshold)
+        || density.descriptor().device() != backend.device()
+        || voxel
+            .colors()
+            .is_some_and(|tensor| tensor.descriptor().device() != backend.device())
+    {
+        return Err(MeshBuildError::InvalidGrid);
+    }
+    let &[batches, depth, height, width] = density.descriptor().shape() else {
+        return Err(MeshBuildError::InvalidGrid);
+    };
+    let size = [depth as usize, height as usize, width as usize];
+    let count = size
+        .iter()
+        .try_fold(1usize, |acc, value| acc.checked_mul(*value))
+        .ok_or(TensorError::ShapeOverflow)?;
+    let mut result = Vec::new();
+    let mut values = mesh_floats(density)?;
+    let mut rgb = voxel.colors().map(mesh_floats).transpose()?;
+    for _ in 0..batches {
+        context.check()?;
+        let mut density = backend.workspace_vec(context, count)?;
+        let mut colors = rgb
+            .as_ref()
+            .map(|_| backend.workspace_vec(context, count))
+            .transpose()?;
+        for index in 0..count {
+            if index.is_multiple_of(4096) {
+                context.check()?;
+            }
+            density.try_push(values.next().ok_or(MeshBuildError::InvalidGrid)?)?;
+            if let (Some(source), Some(colors)) = (&mut rgb, &mut colors) {
+                let mut channel = || source.next().ok_or(MeshBuildError::InvalidGrid);
+                colors.try_push([channel()?, channel()?, channel()?])?;
+            }
+        }
+        let grid = VoxelGrid {
+            size,
+            stride: [size[1] * size[2], size[2], 1],
+            density: &density,
+            colors: colors.as_deref(),
+            world: voxel.world_from_grid(),
+            threshold,
+        };
+        result.push(match algorithm {
+            VoxelMeshAlgorithm::Basic => grid.basic(backend, context)?,
+            VoxelMeshAlgorithm::SurfaceNet => grid.surface_net(backend, context)?,
+        });
+    }
+    context.check()?;
+    Ok(NativeMeshPayload::checked(result, false)?)
 }

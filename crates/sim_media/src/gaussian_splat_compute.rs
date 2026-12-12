@@ -1,17 +1,18 @@
 use crate::three_d::{
-    Matrix3, axes_to_rotation, cross, difference, dot, look_at_rotation, normalize_quaternion,
-    normalized, quaternion_product, rotation_matrix,
+    Matrix3, MeshBuildError, Triangle, axes_to_rotation, cross, difference, dot, filled_workspace,
+    grid_corner, look_at_rotation, mesh_batch, normalize_quaternion, normalized,
+    quaternion_product, rotation_matrix, surface_net_vertex,
 };
 use crate::{
     GaussianSplatCodecError, GaussianSplatCodecLimits, GaussianSplatData, GaussianSplatRecord,
     NativeCameraPayload, NativeCameraProjection, NativeCameraRole, NativeFile3DFormat,
-    NativeFile3DPayload, NativeFile3DRole, NativeMediaPayloadError, NativeMeshBatch,
-    NativeMeshPayload, NativeSplatPayload, encode_gaussian_ksplat, encode_gaussian_ply,
-    encode_gaussian_spz, gaussian_splat::decode_gaussian_splat_as,
+    NativeFile3DPayload, NativeFile3DRole, NativeMediaPayloadError, NativeMeshPayload,
+    NativeSplatPayload, encode_gaussian_ksplat, encode_gaussian_ply, encode_gaussian_spz,
+    gaussian_splat::decode_gaussian_splat_as,
 };
 use sim_tensor::{
     CpuBackend, CpuWorkspaceVec, DType, ExecutionContext, ImageTensor, ResizeCrop, ResizeMode,
-    Tensor, TensorBackend, TensorDescriptor, TensorError,
+    Tensor, TensorBackend, TensorError,
     generated_elementwise_or_runtime_operation_13::{
         ElementwiseRuntimePartThirteenError, quantile_with_context_exact_native,
     },
@@ -45,6 +46,8 @@ pub enum GaussianSplatComputeError {
     InvalidRender,
     #[error("Invalid splat mesh parameters or density grid")]
     InvalidMesh,
+    #[error(transparent)]
+    Mesh(#[from] MeshBuildError),
     #[error("Splat tensors must be resident on the active CPU device")]
     DeviceMismatch,
     #[error("MergeSplat inputs must have the same batch size")]
@@ -1073,22 +1076,6 @@ impl Pixel {
     }
 }
 
-fn filled_workspace<T: Copy>(
-    count: usize,
-    value: T,
-    backend: &CpuBackend,
-    context: &ExecutionContext<'_>,
-) -> Result<CpuWorkspaceVec<T>, TensorError> {
-    let mut workspace = backend.workspace_vec(context, count)?;
-    for index in 0..count {
-        if index.is_multiple_of(4096) {
-            context.check()?;
-        }
-        workspace.try_push(value)?;
-    }
-    Ok(workspace)
-}
-
 impl SplatRenderOptions<'_> {
     fn rasterize(
         &self,
@@ -1782,8 +1769,6 @@ impl DensityGrid {
     }
 }
 
-type Triangle = [u32; 3];
-
 struct SplatSurface {
     vertices: CpuWorkspaceVec<[f32; 3]>,
     faces: CpuWorkspaceVec<Triangle>,
@@ -1796,25 +1781,10 @@ impl DensityGrid {
         backend: &CpuBackend,
         context: &ExecutionContext<'_>,
     ) -> Result<SplatSurface, GaussianSplatComputeError> {
-        const EDGES: [(usize, usize); 12] = [
-            (0, 1),
-            (0, 2),
-            (0, 4),
-            (1, 3),
-            (1, 5),
-            (2, 3),
-            (2, 6),
-            (3, 7),
-            (4, 5),
-            (4, 6),
-            (5, 7),
-            (6, 7),
-        ];
-        let corner = |index: usize, axis: usize| (index >> axis) & 1;
         let values = |grid: &Self, point: [usize; 3]| -> [f32; 8] {
             std::array::from_fn(|index| {
                 grid.sample(std::array::from_fn(|axis| {
-                    point[axis] + corner(index, axis)
+                    point[axis] + grid_corner(index, axis)
                 }))
                 .density
             })
@@ -1871,30 +1841,10 @@ impl DensityGrid {
                     }
                     let density = values(self, point);
                     let inside = density.map(|value| value >= level);
-                    let mut local = [0.; 3];
-                    let mut count = 0.;
-                    for (start, end) in EDGES {
-                        if inside[start] == inside[end] {
-                            continue;
-                        }
-                        let delta = density[end] - density[start];
-                        let t = if delta.abs() > 1e-12 {
-                            ((level - density[start]) / delta).clamp(0., 1.)
-                        } else {
-                            0.5
-                        };
-                        for (axis, sum) in local.iter_mut().enumerate() {
-                            *sum += if corner(start, axis) == corner(end, axis) {
-                                corner(start, axis) as f32
-                            } else {
-                                t
-                            };
-                        }
-                        count += 1.;
-                    }
+                    let (_, local) = surface_net_vertex(density, inside, level, 1e-12)
+                        .ok_or(GaussianSplatComputeError::InvalidMesh)?;
                     vertices.try_push(std::array::from_fn(|axis| {
-                        self.origin[axis]
-                            + (point[axis] as f32 + local[axis] / count) * self.spacing
+                        self.origin[axis] + (point[axis] as f32 + local[axis]) * self.spacing
                     }))?;
                     for axis in 0..3 {
                         let first = (axis + 1) % 3;
@@ -2108,55 +2058,6 @@ impl SplatSurface {
     }
 }
 
-fn mesh_batch(
-    vertices: &[[f32; 3]],
-    faces: &[Triangle],
-    colors: &[[f32; 3]],
-    backend: &CpuBackend,
-    context: &ExecutionContext<'_>,
-) -> Result<NativeMeshBatch, GaussianSplatComputeError> {
-    let points = |values: &[[f32; 3]]| {
-        tensor_from_f32_with_context_exact_native(
-            backend,
-            &[values.len() as u64, 3],
-            values.as_flattened(),
-            DType::F32,
-            backend.device(),
-            context,
-        )
-    };
-    let descriptor = TensorDescriptor::contiguous(
-        vec![faces.len() as u64, 3],
-        DType::I64,
-        backend.device(),
-        context.stream,
-    )?;
-    let (mut indices, event) = backend.allocate(descriptor, context)?;
-    backend.wait_event(event, context)?;
-    {
-        let mut write = indices.write()?;
-        for (index, (bytes, value)) in write
-            .bytes_mut()?
-            .chunks_exact_mut(8)
-            .zip(faces.as_flattened())
-            .enumerate()
-        {
-            if index.is_multiple_of(4096) {
-                context.check()?;
-            }
-            bytes.copy_from_slice(&i64::from(*value).to_ne_bytes());
-        }
-    }
-    Ok(NativeMeshBatch::checked(
-        points(vertices)?,
-        indices,
-        None,
-        None,
-        Some(points(colors)?),
-        None,
-    )?)
-}
-
 pub fn splat_to_mesh(
     splat: &NativeSplatPayload,
     options: SplatMeshOptions,
@@ -2177,7 +2078,7 @@ pub fn splat_to_mesh(
     }
     let count = usize::try_from(splat.batch_count()).map_err(|_| TensorError::ShapeOverflow)?;
     let mut batches = Vec::with_capacity(count);
-    let empty = || mesh_batch(&[], &[], &[], backend, context);
+    let empty = || mesh_batch(&[], &[], Some(&[]), backend, context);
     for batch in 0..count {
         context.check()?;
         let items = active_gaussians(splat, batch, options.min_opacity, backend, context)?;
@@ -2213,7 +2114,7 @@ pub fn splat_to_mesh(
         batches.push(mesh_batch(
             &surface.vertices,
             &surface.faces,
-            &colors,
+            Some(&colors),
             backend,
             context,
         )?);
