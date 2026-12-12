@@ -137,6 +137,7 @@ actions!(
         OpenGraphiteFolder,
         /// Activates the Select tool in the Graphite Canvas.
         ActivateCanvasSelectTool,
+        ActivateCanvasNavigateTool,
         /// Activates the Text tool in the Graphite Canvas.
         ActivateCanvasTextTool,
         /// Finishes the active Graphite Text placement.
@@ -226,6 +227,7 @@ pub(crate) fn init(cx: &mut App) {
     };
     cx.bind_keys([
         gpui::KeyBinding::new("v", ActivateCanvasSelectTool, Some("GraphiteCanvas")),
+        gpui::KeyBinding::new("z", ActivateCanvasNavigateTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new("t", ActivateCanvasTextTool, Some("GraphiteCanvas")),
         gpui::KeyBinding::new(
             "escape",
@@ -1350,6 +1352,8 @@ struct SavedSceneCanvas {
     canvas_pointer: Option<(gpui::Point<gpui::Pixels>, bool)>,
     render_mode_task: Option<Task<()>>,
     render_mode_error: Option<SharedString>,
+    navigate_armed: bool,
+    navigate_space: bool,
     pan: Option<SavedScenePan>,
     pick_armed: bool,
     move_armed: bool,
@@ -1730,7 +1734,19 @@ enum SavedScenePick {
     },
 }
 
+enum CameraGesture {
+    Pan,
+    Tilt,
+    Zoom {
+        previous: Option<gpui::Pixels>,
+        raw: f64,
+    },
+}
+
 struct SavedScenePan {
+    gesture: CameraGesture,
+    button: gpui::MouseButton,
+    pane: gpui::Bounds<gpui::Pixels>,
     start: gpui::Point<gpui::Pixels>,
     original_camera: DocumentNavigation,
     original_override: Option<PTZ>,
@@ -1951,6 +1967,7 @@ impl SavedSceneCanvas {
         }
         let (tool, status) = self.ready_tool_status.as_ref()?;
         let active = match tool {
+            ToolType::Navigate => self.navigate_armed,
             ToolType::Fill => self.fill_armed,
             ToolType::Eyedropper => self.eyedropper_armed,
             ToolType::Gradient => self.gradient_armed,
@@ -2012,7 +2029,8 @@ impl SavedSceneCanvas {
     }
 
     fn select_tool_active(&self) -> bool {
-        self.graph_overlay.is_none()
+        !self.navigate_armed
+            && self.graph_overlay.is_none()
             && self.path_tool.is_none()
             && !self.fill_armed
             && !self.text_armed
@@ -2179,6 +2197,8 @@ impl SavedSceneCanvas {
         }
         drop(self.take_path_anchor_drag(window.as_deref_mut(), cx));
         self.clear_fill_hover(window, cx);
+        self.navigate_armed = false;
+        self.navigate_space = false;
         self.path_tool = None;
         self.path_nudges = None;
         self.artboard_arrows = KeyStates::default();
@@ -3496,6 +3516,9 @@ impl GraphiteDocumentItem {
         cx.observe_window_activation(window, |item, window, cx| {
             if !window.is_window_active() {
                 item.clear_scene_artboard_arrows();
+                if let Some(canvas) = &mut item.scene_canvas {
+                    canvas.navigate_space = false;
+                }
                 item.finish_scene_pan(true, window, cx);
                 item.cancel_scene_brush(window, cx);
                 item.cancel_scene_artboard_edit(window, cx);
@@ -3632,6 +3655,8 @@ impl GraphiteDocumentItem {
             canvas_pointer: None,
             render_mode_task: None,
             render_mode_error: None,
+            navigate_armed: false,
+            navigate_space: false,
             pan: None,
             pick_armed: false,
             move_armed: false,
@@ -4080,7 +4105,7 @@ impl GraphiteDocumentItem {
             canvas.artwork_hit = None;
             canvas.brush_options_form = None;
         }
-        if !working_copy {
+        if !working_copy && !canvas.navigate_armed {
             canvas.draw_armed = false;
             canvas.clear_canvas_vector_tools(Some(window), cx);
         }
@@ -4340,8 +4365,9 @@ impl GraphiteDocumentItem {
             || !Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
             || SavedSceneTarget::measure(pane.size, window.scale_factor()) != canvas.target
             || !pane.contains(&event.position)
-            || event.modifiers.alt
+            || (event.modifiers.alt && event.button != gpui::MouseButton::Left)
             || event.modifiers.control
+            || canvas.graph_overlay.is_some()
             || canvas.pan.is_some()
             || canvas.artboard_draw.is_some()
             || canvas.artboard_drag.is_some()
@@ -4353,7 +4379,20 @@ impl GraphiteDocumentItem {
         canvas.gradient_drag = None;
         canvas.gradient_stop_selection = None;
         canvas.gradient_stop_form = None;
+        let gesture = if event.button == gpui::MouseButton::Middle || canvas.navigate_space {
+            CameraGesture::Pan
+        } else if event.modifiers.alt {
+            CameraGesture::Tilt
+        } else {
+            CameraGesture::Zoom {
+                previous: None,
+                raw: navigation.camera.zoom(),
+            }
+        };
         canvas.pan = Some(SavedScenePan {
+            gesture,
+            button: event.button,
+            pane,
             start: event.position,
             original_camera: navigation,
             original_override: canvas.camera_override,
@@ -4373,7 +4412,7 @@ impl GraphiteDocumentItem {
         let Some(canvas) = &mut self.scene_canvas else {
             return;
         };
-        let Some((target, pan)) = canvas.target.zip(canvas.pan.as_ref()) else {
+        let Some((target, pan)) = canvas.target.zip(canvas.pan.as_mut()) else {
             return;
         };
         if !Arc::ptr_eq(instance, &canvas.instance)
@@ -4381,14 +4420,35 @@ impl GraphiteDocumentItem {
         {
             return;
         }
-        if event.pressed_button != Some(gpui::MouseButton::Middle) {
+        if event.pressed_button != Some(pan.button) || canvas.pane_bounds.get() != Some(pan.pane) {
             self.finish_scene_pan(true, window, cx);
             return;
         }
-        let Some(camera) = pan
-            .original_camera
-            .pan(target.logical_size(), event.position - pan.start)
-        else {
+        let viewport = target.logical_size();
+        let navigation = pan.original_camera;
+        let camera = match &mut pan.gesture {
+            CameraGesture::Pan => navigation.pan(viewport, event.position - pan.start),
+            CameraGesture::Tilt => navigation.tilt(
+                viewport,
+                logical_vector(pan.start - pan.pane.origin),
+                logical_vector(event.position - pan.pane.origin),
+                event.modifiers.shift,
+            ),
+            CameraGesture::Zoom { previous, raw } => {
+                // The first move enters continuous zoom and establishes the pointer baseline.
+                let Some(last) = previous.replace(event.position.y) else {
+                    cx.stop_propagation();
+                    return;
+                };
+                navigation.drag_zoom(
+                    viewport,
+                    raw,
+                    f64::from(f32::from(last - event.position.y)),
+                    event.modifiers.shift,
+                )
+            }
+        };
+        let Some(camera) = camera else {
             return;
         };
         let camera_override = if camera == pan.original_camera.camera {
@@ -6411,6 +6471,21 @@ impl GraphiteDocumentItem {
             })
         });
         self.install_working_snapshot(revision, staged, None, window, cx);
+        true
+    }
+
+    fn activate_scene_navigate_tool(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.activate_scene_select_tool(window, cx) {
+            return false;
+        }
+        if let Some(canvas) = &mut self.scene_canvas {
+            canvas.navigate_armed = true;
+        }
+        self.set_scene_ready_tool_status(ToolType::Navigate);
         true
     }
 
@@ -14267,6 +14342,19 @@ canvas.resize_armed = !canvas.resize_armed;
                             .child(self.render_scene_graph_fade_control(overlay, cx))
                             .child(self.render_scene_graph_controls(cx))
                     })
+                    .when(!graph_overlay_open, |toolbar| toolbar.child(
+                        div().debug_selector(|| "GRAPHITE-GDD-CANVAS-NAVIGATE".into())
+                            .child(Button::new("graphite-gdd-canvas-navigate", "Navigate")
+                            .toggle_state(canvas.navigate_armed)
+                            .disabled(canvas.navigation.is_none())
+                            .on_click(cx.listener(|item, _, window, cx| {
+                                if item.scene_canvas.as_ref().is_some_and(|canvas| canvas.navigate_armed) {
+                                    item.activate_scene_select_tool(window, cx);
+                                } else {
+                                    item.activate_scene_navigate_tool(window, cx);
+                                }
+                            })))
+                    ))
                     .when_some(artwork_hit, |toolbar, hit| {
                         toolbar.child(
                             div().debug_selector(|| "GRAPHITE-GDD-CANVAS-SELECTED-ARTWORK".into())
@@ -14350,6 +14438,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     .when(!graph_overlay_open && !artwork_menu_open, |pane| pane.on_click(
                         cx.listener(move |item, event: &gpui::ClickEvent, window, cx| {
                             if !matches!(event, gpui::ClickEvent::Mouse(mouse) if mouse.up.button != gpui::MouseButton::Left)
+                                && !item.scene_canvas.as_ref().is_some_and(|canvas| canvas.navigate_armed)
                                 && let Some(pane) = pick_bounds.get()
                             {
                                 item.pick_scene_node(
@@ -14367,6 +14456,10 @@ canvas.resize_armed = !canvas.resize_armed;
                         gpui::MouseButton::Left,
                         cx.listener(move |item, event, window, cx| {
                             if let Some(pane) = move_bounds.get() {
+                                if item.scene_canvas.as_ref().is_some_and(|canvas| canvas.navigate_armed) {
+                                    item.start_scene_pan(&move_instance, pane, event, window, cx);
+                                    return;
+                                }
                                 if item.start_scene_text_placement(&move_instance, pane, event, cx)
                                     || item.start_scene_eyedropper(&move_instance, pane, event, window, cx)
                                     || item.start_scene_fill(&move_instance, pane, event, window, cx)
@@ -15203,28 +15296,32 @@ canvas.resize_armed = !canvas.resize_armed;
             if phase == gpui::DispatchPhase::Capture
                 && let Err(error) = release_item.update(cx, |item, cx| match event.button {
                     gpui::MouseButton::Middle => {
-                        item.finish_captured_scene_pan(&release_instance, false, window, cx)
+                        item.release_scene_navigation(&release_instance, pane, event, window, cx);
                     }
                     gpui::MouseButton::Left => {
-                        if item.finish_scene_text_placement(
-                            &release_instance,
-                            pane,
-                            event,
-                            window,
-                            cx,
-                        ) || item.finish_scene_eyedropper(
-                            &release_instance,
-                            pane,
-                            event,
-                            window,
-                            cx,
-                        ) || item.finish_scene_gradient(
-                            &release_instance,
-                            pane,
-                            event,
-                            window,
-                            cx,
-                        ) || item.finish_scene_fill(&release_instance, pane, event, window, cx)
+                        if item.release_scene_navigation(&release_instance, pane, event, window, cx)
+                            || item.finish_scene_text_placement(
+                                &release_instance,
+                                pane,
+                                event,
+                                window,
+                                cx,
+                            )
+                            || item.finish_scene_eyedropper(
+                                &release_instance,
+                                pane,
+                                event,
+                                window,
+                                cx,
+                            )
+                            || item.finish_scene_gradient(
+                                &release_instance,
+                                pane,
+                                event,
+                                window,
+                                cx,
+                            )
+                            || item.finish_scene_fill(&release_instance, pane, event, window, cx)
                             || item.finish_scene_artwork_region(
                                 &release_instance,
                                 pane,
@@ -15256,7 +15353,7 @@ canvas.resize_armed = !canvas.resize_armed;
             if phase == gpui::DispatchPhase::Capture
                 && event.button == gpui::MouseButton::Right
                 && let Err(error) = item.update(cx, |item, cx| {
-                    item.finish_captured_scene_pan(&instance, true, window, cx);
+                    item.abort_captured_scene_navigation(&instance, window, cx);
                     if item
                         .scene_canvas
                         .as_ref()
@@ -15283,10 +15380,57 @@ canvas.resize_armed = !canvas.resize_armed;
         });
     }
 
-    fn finish_captured_scene_pan(
+    fn release_scene_navigation(
         &mut self,
         instance: &Arc<()>,
-        abort: bool,
+        pane: gpui::Bounds<gpui::Pixels>,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(canvas) = self
+            .scene_canvas
+            .as_mut()
+            .filter(|canvas| Arc::ptr_eq(&canvas.instance, instance))
+        else {
+            return false;
+        };
+        let Some(pan) = canvas.pan.as_ref().filter(|pan| pan.button == event.button) else {
+            return false;
+        };
+        cx.stop_propagation();
+        if pane != pan.pane
+            || canvas.pane_bounds.get() != Some(pane)
+            || canvas.target != SavedSceneTarget::measure(pane.size, window.scale_factor())
+            || !Arc::ptr_eq(&canvas.revision, &self.model.read(cx).revision)
+        {
+            self.finish_scene_pan(true, window, cx);
+            return true;
+        }
+        if matches!(pan.gesture, CameraGesture::Zoom { previous: None, .. })
+            && pan.start == event.position
+            && let Some(target) = canvas.target
+            && let Some(camera) = pan.original_camera.step_zoom(
+                target.logical_size(),
+                logical_vector(event.position - pane.origin),
+                event.modifiers.shift,
+            )
+        {
+            canvas.pan = None;
+            canvas.camera_override = Some(camera);
+            if let Some(navigation) = &mut canvas.navigation {
+                navigation.camera = camera;
+            }
+            self.update_scene_canvas(Some(target), true, window, cx);
+        } else {
+            self.finish_scene_pan(false, window, cx);
+        }
+        true
+    }
+
+    fn abort_captured_scene_navigation(
+        &mut self,
+        instance: &Arc<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -15295,7 +15439,7 @@ canvas.resize_armed = !canvas.resize_armed;
             .as_ref()
             .is_some_and(|canvas| Arc::ptr_eq(&canvas.instance, instance) && canvas.pan.is_some())
         {
-            self.finish_scene_pan(abort, window, cx);
+            self.finish_scene_pan(true, window, cx);
             cx.stop_propagation();
         }
     }
@@ -24775,6 +24919,15 @@ impl Render for GraphiteDocumentItem {
                 _ => "GraphiteGdd",
             })
             .on_key_down(cx.listener(|item, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "space"
+                    && item.focus_handle.is_focused(window)
+                    && let Some(canvas) = &mut item.scene_canvas
+                    && canvas.navigate_armed
+                {
+                    canvas.navigate_space = true;
+                    cx.stop_propagation();
+                    return;
+                }
                 if item.delete_canvas_artboard(event, window, cx)
                     || item.nudge_scene_artboard(event, window, cx)
                     || item.handle_scene_gradient_key(event, window, cx)
@@ -24789,6 +24942,11 @@ impl Render for GraphiteDocumentItem {
                 }
             }))
             .on_key_up(cx.listener(|item, event: &gpui::KeyUpEvent, window, cx| {
+                if event.keystroke.key == "space"
+                    && let Some(canvas) = &mut item.scene_canvas
+                {
+                    canvas.navigate_space = false;
+                }
                 if let Some(key) = artboard_arrow_key(&event.keystroke.key)
                     && let Some(canvas) = &mut item.scene_canvas
                 {
@@ -24871,6 +25029,17 @@ impl Render for GraphiteDocumentItem {
                 cx.listener(|item, _: &FinishCanvasTextPlacement, window, cx| {
                     if item.apply_scene_text_draft(window, cx)
                         || item.discard_scene_text_draft(window, cx)
+                    {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|item, _: &ActivateCanvasNavigateTool, window, cx| {
+                    if item.focus_handle.is_focused(window)
+                        && item.activate_scene_navigate_tool(window, cx)
                     {
                         cx.stop_propagation();
                     } else {
@@ -60927,6 +61096,194 @@ pub(crate) mod tests {
                 .load_bytes(&path)
                 .await
                 .expect("source archive")
+                .as_slice(),
+            original.as_ref()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_view_001_003_2_navigate_zooms_and_tilts_without_editing_f_vector(
+        cx: &mut TestAppContext,
+    ) {
+        let SavedVectorFixture { original, .. } = saved_vector_fixture(None, None).await;
+        let (workspace, window) = native_workspace(cx).await;
+        window.update(|_, cx| {
+            let bindings =
+                settings::KeymapFile::load_asset(crate::DEFAULT_GRAPHITE_KEYMAP_PATH, None, cx)
+                    .expect("Graphite keymap");
+            cx.bind_keys(bindings);
+        });
+
+        window.simulate_resize(gpui::size(px(1400.), px(1050.)));
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        let path = PathBuf::from("/project/f-vector-navigation.gdd.zip");
+        filesystem
+            .write(&path, &original)
+            .await
+            .expect("source ZIP");
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open F-VECTOR")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("native Inspector");
+        paint(window);
+        click(window, "GRAPHITE-GDD-OPEN-CANVAS");
+        let (instance, revision, snapshot) = item.read_with(window, |item, cx| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            let model = item.model.read(cx);
+            (
+                canvas.instance.clone(),
+                model.revision.clone(),
+                model.gdd_contents().expect("source snapshot").clone(),
+            )
+        });
+
+        let pane = window
+            .debug_bounds("GRAPHITE-GDD-DOCUMENT-CANVAS")
+            .expect("viewport");
+        let current = |window: &gpui::VisualTestContext| {
+            item.read_with(window, |item, cx| {
+                let canvas = item.scene_canvas.as_ref().expect("Canvas");
+                assert!(Arc::ptr_eq(&canvas.instance, &instance));
+                let model = item.model.read(cx);
+                assert!(Arc::ptr_eq(&model.revision, &revision));
+                assert!(Arc::ptr_eq(
+                    model.gdd_contents().expect("same snapshot"),
+                    &snapshot
+                ));
+                assert!(!item.is_dirty(cx));
+                assert!(matches!(canvas.frame, SavedSceneFrame::Ready(_)));
+                let navigation = canvas.navigation.expect("camera");
+                (
+                    navigation.camera,
+                    navigation.document_to_pane(canvas.target.expect("target").logical_size()),
+                )
+            })
+        };
+        let (initial, initial_transform) = current(window);
+        let anchor = pane.center() + gpui::point(px(95.), px(-57.));
+        let offset = logical_vector(anchor - pane.origin);
+        let document_point = initial_transform.inverse().transform_point2(offset);
+        click(window, "GRAPHITE-GDD-CANVAS-NAVIGATE");
+        item.read_with(window, |item, _| {
+            let canvas = item.scene_canvas.as_ref().expect("Canvas");
+            assert!(canvas.navigate_armed && !canvas.select_tool_active());
+            assert!(
+                canvas
+                    .tool_status(true)
+                    .is_some_and(|status| !status.hints.is_empty())
+            );
+        });
+        window.simulate_click(anchor, Default::default());
+        window.run_until_parked();
+        let (zoomed, transform) = current(window);
+        assert!(zoomed.zoom() > initial.zoom());
+        assert!(transform.transform_point2(document_point).distance(offset) < 2.);
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        window.simulate_click(anchor, shift);
+        window.run_until_parked();
+        let (before_drag, _) = current(window);
+        assert!(before_drag.zoom() < zoomed.zoom());
+        let left = gpui::MouseButton::Left;
+        let upper = anchor - gpui::point(px(0.), px(130.));
+        window.simulate_mouse_down(anchor, left, Default::default());
+        window.simulate_mouse_move(
+            anchor - gpui::point(px(0.), px(2.)),
+            Some(left),
+            Default::default(),
+        );
+        window.simulate_mouse_move(upper, Some(left), shift);
+        window.run_until_parked();
+        let dragged = current(window).0;
+        assert!(dragged.zoom() > before_drag.zoom());
+        assert!(graphite_editor::consts::VIEWPORT_ZOOM_LEVELS.contains(&dragged.zoom()));
+        paint(window);
+        window.simulate_keystrokes("escape");
+        window.simulate_mouse_up(upper, left, Default::default());
+        window.run_until_parked();
+        assert_eq!(current(window).0, before_drag);
+        let start = pane.center() + gpui::point(px(110.), px(0.));
+        let end = pane.center() + gpui::point(px(10.), px(112.));
+        let tilt = gpui::Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        window.simulate_mouse_down(start, left, tilt);
+        window.simulate_mouse_move(end, Some(left), tilt);
+        window.simulate_mouse_up(end, left, tilt);
+        window.run_until_parked();
+        let (turned, rotated) = current(window);
+        assert!((turned.tilt() - std::f64::consts::FRAC_PI_2).abs() < 1e-8);
+        assert_eq!(turned.zoom(), before_drag.zoom());
+        assert!(rotated.transform_vector2(DVec2::X).x.abs() < 1e-8);
+        window.simulate_mouse_down(start, left, tilt);
+        window.simulate_mouse_move(anchor, Some(left), tilt);
+        window.simulate_mouse_down(anchor, gpui::MouseButton::Right, Default::default());
+        window.simulate_mouse_up(anchor, gpui::MouseButton::Right, Default::default());
+        window.simulate_mouse_up(anchor, left, tilt);
+        window.run_until_parked();
+        assert_eq!(current(window).0, turned);
+        let space = gpui::Keystroke::parse("space").expect("pan shortcut");
+        window.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: space.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        });
+        window.simulate_mouse_down(start, left, Default::default());
+        window.simulate_mouse_move(end, Some(left), Default::default());
+        window.simulate_mouse_up(end, left, Default::default());
+        window.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: space }),
+                cx,
+            );
+        });
+        window.run_until_parked();
+        let (panned, panned_transform) = current(window);
+        assert_eq!(panned.tilt(), turned.tilt());
+        assert_eq!(panned.zoom(), turned.zoom());
+        assert!(
+            (panned_transform.translation - rotated.translation)
+                .distance(logical_vector(end - start))
+                < 2.
+        );
+        paint(window);
+        window.simulate_keystrokes("v");
+        item.read_with(window, |item, _| {
+            assert!(
+                item.scene_canvas
+                    .as_ref()
+                    .expect("Canvas")
+                    .select_tool_active()
+            )
+        });
+        window.simulate_keystrokes("z");
+        item.read_with(window, |item, _| {
+            assert!(item.scene_canvas.as_ref().expect("Canvas").navigate_armed)
+        });
+        paint(window);
+        click(window, "GRAPHITE-GDD-CANVAS-FIT");
+        window.run_until_parked();
+        assert_eq!(current(window).0, initial);
+        assert_eq!(
+            filesystem
+                .load_bytes(&path)
+                .await
+                .expect("original")
                 .as_slice(),
             original.as_ref()
         );

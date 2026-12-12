@@ -7,9 +7,9 @@ use gpui::{
 use graphics_core::formats::gdd::{GddArtboardCanvasOverlay, GddArtboardGeometry};
 use graphite_editor::{
     consts::{
-        COLOR_OVERLAY_BLUE, COLOR_OVERLAY_GRAY, VIEWPORT_SCROLL_RATE,
-        VIEWPORT_ZOOM_MIN_FRACTION_COVER, VIEWPORT_ZOOM_WHEEL_RATE,
-        VIEWPORT_ZOOM_WHEEL_RATE_CHANGE,
+        COLOR_OVERLAY_BLUE, COLOR_OVERLAY_GRAY, VIEWPORT_ROTATE_SNAP_INTERVAL,
+        VIEWPORT_SCROLL_RATE, VIEWPORT_ZOOM_LEVELS, VIEWPORT_ZOOM_MIN_FRACTION_COVER,
+        VIEWPORT_ZOOM_MOUSE_RATE, VIEWPORT_ZOOM_WHEEL_RATE, VIEWPORT_ZOOM_WHEEL_RATE_CHANGE,
     },
     messages::{
         input_mapper::utility_types::{keyboard::Key, pointer::ScrollDelta},
@@ -24,8 +24,8 @@ use graphite_editor::{
             },
         },
         prelude::{
-            InputPreprocessorMessageHandler, Message, MessageHandler, NavigationMessageHandler,
-            ViewportMessage, ViewportMessageHandler,
+            FallibleVec2Operations, InputPreprocessorMessageHandler, Message, MessageHandler,
+            NavigationMessageHandler, ViewportMessage, ViewportMessageHandler,
         },
         tool::common_functionality::auto_panning::AutoPanning,
         tool::common_functionality::resize::Resize,
@@ -473,6 +473,75 @@ impl DocumentNavigation {
             .transform_vector2(pane_delta)
     }
 
+    fn zoom_at(&self, viewport_size: DVec2, anchor: DVec2, zoom: f64) -> Option<PTZ> {
+        let mut camera = self.camera;
+        let coverage = (self.document_size / viewport_size).max_element();
+        if !zoom.is_finite() || !coverage.is_finite() || coverage <= 0. {
+            return None;
+        }
+        camera.set_zoom(zoom.max(VIEWPORT_ZOOM_MIN_FRACTION_COVER / coverage));
+        // Keep the anchor fixed even if PTZ clamps the requested zoom.
+        let delta = (viewport_size / 2. - anchor) * (1. - self.camera.zoom() / camera.zoom());
+        camera.pan += self.document_delta(viewport_size, delta);
+        camera.pan.is_finite().then_some(camera)
+    }
+
+    pub fn step_zoom(&self, viewport_size: DVec2, anchor: DVec2, decrease: bool) -> Option<PTZ> {
+        let current = self.camera.zoom();
+        let zoom = if decrease {
+            VIEWPORT_ZOOM_LEVELS
+                .iter()
+                .rev()
+                .copied()
+                .find(|level| *level < current)
+        } else {
+            VIEWPORT_ZOOM_LEVELS
+                .iter()
+                .copied()
+                .find(|level| *level > current)
+        }?;
+        self.zoom_at(viewport_size, anchor, zoom)
+    }
+
+    pub fn drag_zoom(
+        &self,
+        viewport_size: DVec2,
+        raw: &mut f64,
+        delta: f64,
+        snap: bool,
+    ) -> Option<PTZ> {
+        let center = viewport_size / 2.;
+        let mut camera = self.zoom_at(
+            viewport_size,
+            center,
+            *raw * (1. + delta * VIEWPORT_ZOOM_MOUSE_RATE),
+        )?;
+        *raw = camera.zoom();
+        if snap
+            && let Some(level) = VIEWPORT_ZOOM_LEVELS
+                .iter()
+                .copied()
+                .min_by(|left, right| (*left - *raw).abs().total_cmp(&(*right - *raw).abs()))
+        {
+            camera = self.zoom_at(viewport_size, center, level)?;
+        }
+        Some(camera)
+    }
+
+    pub fn tilt(&self, viewport_size: DVec2, start: DVec2, end: DVec2, snap: bool) -> Option<PTZ> {
+        let center = viewport_size / 2.;
+        let from = self.document_delta(viewport_size, start - center);
+        let to = self.document_delta(viewport_size, end - center);
+        let mut tilt = self.camera.tilt() + from.try_angle_to(to)?;
+        if snap {
+            let step = VIEWPORT_ROTATE_SNAP_INTERVAL.to_radians();
+            tilt = (tilt / step).round() * step;
+        }
+        let mut camera = self.camera;
+        camera.set_tilt(tilt);
+        tilt.is_finite().then_some(camera)
+    }
+
     pub fn scroll(
         &self,
         viewport_size: DVec2,
@@ -517,12 +586,10 @@ impl DocumentNavigation {
             } else {
                 original_zoom / factor
             };
-            let coverage_per_zoom = (self.document_size / viewport_size).max_element();
-            let minimum_zoom = VIEWPORT_ZOOM_MIN_FRACTION_COVER / coverage_per_zoom;
-            camera.set_zoom(zoom.max(minimum_zoom));
             let anchor = logical_vector(event.position - pane.origin);
-            // Anchor using the zoom actually applied by PTZ, including at a zoom limit.
-            (viewport_size / 2. - anchor) * (1. - original_zoom / camera.zoom())
+            return self
+                .zoom_at(viewport_size, anchor, zoom)
+                .filter(|updated| *updated != self.camera);
         } else {
             let delta = if event.modifiers.shift
                 && !event.modifiers.control
