@@ -2040,27 +2040,121 @@ mod tests {
     use super::*;
 
     #[cfg(all(windows, feature = "rust-tools"))]
+    #[derive(clap::Parser)]
+    struct CoverageTaskArguments {
+        #[command(subcommand)]
+        command: Commands,
+    }
+
+    #[cfg(all(windows, feature = "rust-tools"))]
     #[test]
     fn coverage_task_completion_accepts_only_a_pipe() {
         use clap::Parser as _;
         use native_task_helper::task_completion::windows::WindowsCoverageTaskCompletion;
 
-        #[derive(clap::Parser)]
-        struct Arguments {
-            #[command(subcommand)]
-            command: Commands,
-        }
-
         let owner = WindowsCoverageTaskCompletion::bind().expect("bind task pipe");
         let arguments = std::iter::once("server").chain(owner.helper_arguments());
-        let parsed = Arguments::try_parse_from(arguments.clone()).expect("helper role");
+        let parsed = CoverageTaskArguments::try_parse_from(arguments.clone()).expect("helper role");
         assert!(matches!(
             parsed.command,
             Commands::ObserveCoverageTask { .. }
         ));
         for extra in [["--", "cargo.exe"], ["--exit", "0"], ["--pid", "1"]] {
-            assert!(Arguments::try_parse_from(arguments.clone().chain(extra)).is_err());
+            assert!(CoverageTaskArguments::try_parse_from(arguments.clone().chain(extra)).is_err());
         }
+    }
+
+    #[cfg(all(windows, feature = "rust-tools-process-test"))]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The observer authenticates the original std Child handle"
+    )]
+    fn coverage_task_completion_dispatches_windows_workloads() -> anyhow::Result<()> {
+        use clap::Parser as _;
+        use native_task_helper::{
+            task_artifact::CoverageTaskReportReservation,
+            task_completion::{
+                TASK_COMPLETION_TOKEN_ENV, TaskBuildInvocation,
+                windows::WindowsCoverageTaskCompletion,
+            },
+        };
+        use std::{collections::BTreeMap, env, process::Command};
+
+        const ROLE: &str = "COPPER_TEST_WINDOWS_COVERAGE_ROLE";
+        const TEST: &str = "tests::coverage_task_completion_dispatches_windows_workloads";
+        let mut arguments = env::args_os().skip_while(|arg| arg != "--").skip(1);
+        match env::var(ROLE).as_deref() {
+            Ok("helper") => {
+                let parsed = CoverageTaskArguments::try_parse_from(arguments)?;
+                return run(parsed.command);
+            }
+            Ok("workload") => {
+                assert!(env::var_os(TASK_COMPLETION_TOKEN_ENV).is_none());
+                let report = arguments.next().context("missing reserved report")?;
+                assert_eq!(
+                    arguments.next().as_deref(),
+                    Some(OsStr::new("%PATH% & café"))
+                );
+                assert_eq!(arguments.next(), None);
+                std::fs::write(report, b"{}")?;
+                std::fs::write("finished", env::var("EXIT")?)?;
+                std::process::exit(env::var("EXIT")?.parse()?);
+            }
+            _ => {}
+        }
+
+        let image = env::current_exe()?;
+        for code in [0, 7] {
+            let directory = tempfile::tempdir()?;
+            let owner = WindowsCoverageTaskCompletion::bind()?;
+            let report = CoverageTaskReportReservation::new(2)?;
+            let path = report.path();
+            let mut environment = BTreeMap::from([
+                (ROLE.to_owned(), "workload".to_owned()),
+                ("EXIT".to_owned(), code.to_string()),
+            ]);
+            if let Ok(root) = env::var("SystemRoot") {
+                environment.insert("SystemRoot".into(), root);
+            }
+            let invocation = TaskBuildInvocation::new(
+                image.clone(),
+                [
+                    "--exact",
+                    TEST,
+                    "--nocapture",
+                    "--",
+                    path.to_str().context("report path")?,
+                    "%PATH% & café",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                directory.path().to_path_buf(),
+                environment,
+            )?;
+            let mut child = Command::new(&image)
+                .args(["--exact", TEST, "--nocapture", "--", "server"])
+                .args(owner.helper_arguments())
+                .env(ROLE, "helper")
+                .env(TASK_COMPLETION_TOKEN_ENV, owner.helper_token())
+                .spawn()?;
+            let receipt = smol::block_on(owner.observe(&mut child, &invocation, report));
+            let actual = child.wait()?;
+            let (observed, output) = receipt?;
+            assert_eq!(actual, observed);
+            assert_eq!(actual.code(), Some(code));
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("finished"))?,
+                code.to_string()
+            );
+            assert_eq!(
+                output.map(|report| report.read()).transpose()?,
+                (code == 0).then(|| b"{}".to_vec())
+            );
+            assert!(!path.try_exists()?);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "jvm-tools")]
