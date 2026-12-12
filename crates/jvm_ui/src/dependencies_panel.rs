@@ -11191,6 +11191,10 @@ impl Render for DependenciesPanel {
                 move |id, position, window, cx| {
                     if let Err(error) = menu_panel.update(cx, |panel, cx| {
                         panel.show_graph_context_menu(id, position, window, cx);
+                        if panel.graph_context_menu.is_some() {
+                            // Keep the parent focus handler from reclaiming focus as mouse-down bubbles.
+                            window.prevent_default();
+                        }
                     }) {
                         log::debug!("Dependencies panel closed during context menu: {error:#}");
                     }
@@ -17407,28 +17411,48 @@ mod tests {
                 panel.read(cx).focus_handle(cx).focus(window, cx);
                 window.draw(cx).clear(cx);
             });
-            cx.simulate_keystrokes("shift-f10");
-            cx.update(|window, cx| {
-                let (menu, _, _) = panel
-                    .read(cx)
-                    .graph_context_menu
-                    .as_ref()
-                    .expect("queue menu");
-                let entries = menu.read(cx).accessibility_contracts();
-                assert!(entries.iter().any(|entry| entry.label
-                    == "Run Ordered Operations Offline"
-                    && !entry.disabled));
-                assert!(!entries.iter().any(|entry| entry.label == "Add to Queue"));
-                window.draw(cx).clear(cx);
-                let cancel = cx
-                    .build_action("menu::Cancel", None)
-                    .expect("menu cancel action");
-                window.dispatch_action(cancel, cx);
-            });
-            cx.update(|window, cx| {
-                assert!(panel.read(cx).focus_handle(cx).is_focused(window));
-                assert!(panel.read(cx).graph_context_menu.is_none());
-            });
+            for button in [None, Some(gpui::MouseButton::Right)] {
+                if let Some(button) = button {
+                    cx.update(|window, cx| window.draw(cx).clear(cx));
+                    let position = cx
+                        .debug_bounds("groovy-ordered-operations")
+                        .expect("visible ordered operations row")
+                        .center();
+                    cx.simulate_mouse_down(position, button, Default::default());
+                    cx.simulate_mouse_up(position, button, Default::default());
+                } else {
+                    cx.simulate_keystrokes("shift-f10");
+                }
+                cx.update(|window, cx| {
+                    let (menu, _, _) = panel
+                        .read(cx)
+                        .graph_context_menu
+                        .as_ref()
+                        .expect("queue menu");
+                    let entries = menu.read(cx).accessibility_contracts();
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|entry| entry.label == "Run Ordered Operations Offline"
+                                && !entry.disabled)
+                    );
+                    assert!(!entries.iter().any(|entry| entry.label == "Add to Queue"));
+                    let menu_focus = menu.focus_handle(cx);
+                    window.draw(cx).clear(cx);
+                    assert!(
+                        menu_focus.contains_focused(window, cx),
+                        "queue menu must own keyboard focus after {button:?}"
+                    );
+                    let cancel = cx
+                        .build_action("menu::Cancel", None)
+                        .expect("menu cancel action");
+                    window.dispatch_action(cancel, cx);
+                });
+                cx.update(|window, cx| {
+                    assert!(panel.read(cx).focus_handle(cx).is_focused(window));
+                    assert!(panel.read(cx).graph_context_menu.is_none());
+                });
+            }
             for _ in 0..2 {
                 cx.update(|window, cx| {
                     window.draw(cx).clear(cx);

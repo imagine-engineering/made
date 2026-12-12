@@ -1151,7 +1151,12 @@ async fn analyzer_row_menu_deploys_targets_and_dismisses(cx: &mut TestAppContext
 
     use gpui::Focusable as _;
     cx.update(|window, cx| {
-        item.read(cx).focus_handle(cx).focus(window, cx);
+        assert!(
+            !item.read(cx).row_context_menu_is_deployed(),
+            "pointer menu closes on Escape"
+        );
+        assert!(item.read(cx).focus_handle(cx).is_focused(window));
+        assert_eq!(item.read(cx).selected_key(), Some("leaf"));
         window.draw(cx).clear(cx);
     });
     cx.simulate_keystrokes("home");

@@ -1941,6 +1941,8 @@ impl Render for DependencyAnalyzerItem {
                         move |id, position, window, cx| {
                             if let Err(error) = menu_item.update(cx, |item, cx| {
                                 item.show_row_context_menu(id, position, window, cx);
+                                // Keep the parent focus handler from reclaiming focus as mouse-down bubbles.
+                                window.prevent_default();
                             }) {
                                 log::debug!(
                                     "Dependency analyzer closed during context menu: {error:#}"
