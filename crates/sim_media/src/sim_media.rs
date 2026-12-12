@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod native_node_payload;
 pub mod png;
 pub mod text_rendering;
+mod three_d;
 pub mod video;
 
 pub use bounding_boxes::*;
@@ -19,6 +20,7 @@ pub use metadata::*;
 pub use native_node_payload::*;
 pub use png::*;
 pub use text_rendering::*;
+pub use three_d::*;
 pub use video::*;
 
 pub fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, image::ImageError> {

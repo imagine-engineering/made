@@ -1644,6 +1644,10 @@ pub enum NativeCameraRole {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NativeCameraProjection {
+    Viewer {
+        fov_degrees: f64,
+        orthographic: bool,
+    },
     Perspective {
         fov_degrees: f32,
         aspect_ratio: f32,
@@ -1674,7 +1678,7 @@ pub struct NativeCameraPayload {
     role: NativeCameraRole,
     position: [f32; 3],
     target: [f32; 3],
-    zoom: f32,
+    zoom: f64,
     orientation_wxyz: Option<[f32; 4]>,
     projection: NativeCameraProjection,
     width: u32,
@@ -1694,6 +1698,56 @@ impl NativeCameraPayload {
         width: u32,
         height: u32,
     ) -> Result<Self, NativeMediaPayloadError> {
+        Self::checked_projection(
+            role,
+            position,
+            target,
+            f64::from(zoom),
+            orientation_wxyz,
+            projection,
+            width,
+            height,
+        )
+    }
+
+    pub fn viewer(
+        position: [f32; 3],
+        target: [f32; 3],
+        orientation_wxyz: [f32; 4],
+        zoom: f64,
+        fov_degrees: f64,
+        orthographic: bool,
+    ) -> Result<Self, NativeMediaPayloadError> {
+        Self::checked_projection(
+            NativeCameraRole::Load3D,
+            position,
+            target,
+            zoom,
+            Some(orientation_wxyz),
+            NativeCameraProjection::Viewer {
+                fov_degrees,
+                orthographic,
+            },
+            1,
+            1,
+        )
+    }
+
+    fn checked_projection(
+        role: NativeCameraRole,
+        position: [f32; 3],
+        target: [f32; 3],
+        zoom: f64,
+        orientation_wxyz: Option<[f32; 4]>,
+        projection: NativeCameraProjection,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, NativeMediaPayloadError> {
+        if matches!(projection, NativeCameraProjection::Viewer { .. })
+            && (role != NativeCameraRole::Load3D || (width, height) != (1, 1))
+        {
+            return Err(NativeMediaPayloadError::InvalidCamera);
+        }
         validate_camera(
             &position,
             &target,
@@ -1743,7 +1797,7 @@ impl NativeCameraPayload {
         &self.target
     }
 
-    pub const fn zoom(&self) -> f32 {
+    pub const fn zoom(&self) -> f64 {
         self.zoom
     }
 
@@ -3232,7 +3286,7 @@ fn project_encoded_h264_mp4(
 fn validate_camera(
     position: &[f32; 3],
     target: &[f32; 3],
-    zoom: f32,
+    zoom: f64,
     orientation_wxyz: Option<&[f32; 4]>,
     projection: NativeCameraProjection,
     width: u32,
@@ -3260,6 +3314,9 @@ fn validate_camera(
                 .zip(target)
                 .all(|(position, target)| position == target)
         || match projection {
+            NativeCameraProjection::Viewer { fov_degrees, .. } => {
+                !(1.0..=120.0).contains(&fov_degrees) || orientation_wxyz.is_none()
+            }
             NativeCameraProjection::Perspective {
                 fov_degrees,
                 aspect_ratio,
@@ -3301,7 +3358,7 @@ fn project_camera<Payload>(
     role: NativeCameraRole,
     position: &[f32; 3],
     target: &[f32; 3],
-    zoom: f32,
+    zoom: f64,
     orientation_wxyz: Option<&[f32; 4]>,
     camera_projection: NativeCameraProjection,
     width: u32,
@@ -3309,9 +3366,12 @@ fn project_camera<Payload>(
 ) -> Result<([u8; 32], u64), NativeMediaPayloadError> {
     let mut projection = Projection::new::<Payload>(b"zed.sim.media.camera.v1")?;
     projection.hasher.update([camera_role_tag(role)]);
-    for value in position.iter().chain(target).chain(std::iter::once(&zoom)) {
+    for value in position.iter().chain(target) {
         projection.hasher.update(value.to_bits().to_le_bytes());
     }
+    projection
+        .hasher
+        .update((zoom as f32).to_bits().to_le_bytes());
     match orientation_wxyz {
         Some(orientation) => {
             projection.hasher.update([1]);
@@ -3322,6 +3382,16 @@ fn project_camera<Payload>(
         None => projection.hasher.update([0]),
     }
     match camera_projection {
+        NativeCameraProjection::Viewer {
+            fov_degrees,
+            orthographic,
+        } => {
+            projection.hasher.update([2, u8::from(orthographic)]);
+            projection.hasher.update(zoom.to_bits().to_le_bytes());
+            projection
+                .hasher
+                .update(fov_degrees.to_bits().to_le_bytes());
+        }
         NativeCameraProjection::Perspective {
             fov_degrees,
             aspect_ratio,

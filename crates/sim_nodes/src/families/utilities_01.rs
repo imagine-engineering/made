@@ -296,7 +296,7 @@ impl NativeNode for Utility {
             Self::CreateList => "source-d27a5381-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
             Self::CustomCombo => "source-2cb1ce14-v1",
-            Self::PreviewAny => "source-06539abd-v2",
+            Self::PreviewAny => "source-06539abd-v3",
             Self::ResolutionSelector => "source-2c6ca2d3-v1",
         }
     }
@@ -488,13 +488,28 @@ fn preview_any(
                     NativeHandleStoreError::Cancelled => interrupted("PreviewAny"),
                     _ => invalid(error.to_string()),
                 })?;
-            let NativeStoredPayload::Tensor(tensor) = resolved.as_ref() else {
-                return Err(invalid(
-                    "PreviewAny requires a tensor or a serializable value",
-                ));
-            };
-            crate::text_format::preview_float_tensor(tensor.tensor(), &context.cancellation)
-                .map_err(format_error)?
+            match resolved.as_ref() {
+                NativeStoredPayload::Tensor(tensor) => {
+                    crate::text_format::preview_float_tensor(tensor.tensor(), &context.cancellation)
+                        .map_err(format_error)?
+                }
+                NativeStoredPayload::Camera(camera) => {
+                    let info = camera
+                        .viewer_info()
+                        .ok_or_else(|| invalid("Expected viewer camera information"))?;
+                    crate::generated_text_01::dump_json(
+                        &info,
+                        4,
+                        &context.cancellation,
+                        "PreviewAny",
+                    )?
+                }
+                _ => {
+                    return Err(invalid(
+                        "PreviewAny requires a tensor or a serializable value",
+                    ));
+                }
+            }
         }
     };
     let ui = json!({"text": [&text]});

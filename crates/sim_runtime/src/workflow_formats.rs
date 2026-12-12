@@ -1643,6 +1643,25 @@ pub fn graph_to_prompt(
                         .map(|input| input.name.clone())
                         .collect()
                 });
+            let structured_names = if widget_values.iter().any(|widget| {
+                widget
+                    .identifier
+                    .as_ref()
+                    .is_some_and(|name| name.contains('.'))
+            }) {
+                let values = widget_values
+                    .iter()
+                    .map(|widget| widget.prompt_value.clone())
+                    .collect::<Vec<_>>();
+                crate::graph::source_widget_names(&class_type, &values).map_err(|error| {
+                    WorkflowFormatError::PromptProjection {
+                        path: format!("$.nodes[{node_index}].{NATIVE_WIDGETS_FIELD}"),
+                        reason: error.to_string(),
+                    }
+                })?
+            } else {
+                None
+            };
             for (index, widget) in widget_values.iter().enumerate() {
                 if class_type == "CustomCombo" {
                     let name = crate::graph::custom_combo_widget_name(index);
@@ -1663,6 +1682,9 @@ pub fn graph_to_prompt(
                             .inputs
                             .iter()
                             .any(|input| input.name == *identifier)
+                            && !(identifier.contains('.')
+                                && structured_names.as_ref().and_then(|names| names.get(index))
+                                    == Some(identifier))
                     }) {
                         return Err(WorkflowFormatError::PromptProjection {
                             path: format!(

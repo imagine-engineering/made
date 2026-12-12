@@ -343,13 +343,13 @@ fn structured_option_from_expression(
         .ok_or(NativeSchemaError::InvalidMetadata(
             "structured_input_option",
         ))?;
-    let mut fields = BTreeMap::<Vec<String>, NativeStructuredInputField>::new();
+    let mut fields = StructuredFields::default();
     for item in items {
         collect_structured_input_fields(item, &[], &mut fields)?;
     }
     Ok(NativeStructuredInputOption {
         selector,
-        fields: fields.into_values().collect(),
+        fields: fields.ordered,
     })
 }
 
@@ -387,10 +387,17 @@ fn structured_option_selector(value: &JsonValue) -> Result<String, NativeSchemaE
     }
 }
 
+// Positional workflow widgets follow declaration order, including nested autogrow fields.
+#[derive(Default)]
+struct StructuredFields {
+    ordered: Vec<NativeStructuredInputField>,
+    indices: BTreeMap<Vec<String>, usize>,
+}
+
 fn collect_structured_input_fields(
     expression: &JsonValue,
     prefix: &[String],
-    fields: &mut BTreeMap<Vec<String>, NativeStructuredInputField>,
+    fields: &mut StructuredFields,
 ) -> Result<(), NativeSchemaError> {
     let object = expression
         .as_object()
@@ -426,12 +433,13 @@ fn collect_structured_input_fields(
         required,
         lazy,
     };
-    if let Some(existing) = fields.get(&path) {
-        if existing != &field {
+    if let Some(index) = fields.indices.get(&path) {
+        if fields.ordered.get(*index) != Some(&field) {
             return Err(NativeSchemaError::InvalidMetadata("structured_input_field"));
         }
     } else {
-        fields.insert(path.clone(), field);
+        fields.indices.insert(path, fields.ordered.len());
+        fields.ordered.push(field);
     }
     Ok(())
 }
@@ -439,7 +447,7 @@ fn collect_structured_input_fields(
 fn collect_named_autogrow_fields(
     call: &serde_json::Map<String, JsonValue>,
     prefix: &[String],
-    fields: &mut BTreeMap<Vec<String>, NativeStructuredInputField>,
+    fields: &mut StructuredFields,
 ) -> Result<(), NativeSchemaError> {
     let invalid = || NativeSchemaError::InvalidMetadata("structured_autogrow_input");
     let template = call_keyword_value(call, "template")
@@ -524,9 +532,10 @@ fn collect_named_autogrow_fields(
             required: !group_optional && !input_optional && index < minimum as usize,
             lazy,
         };
-        if fields.insert(path, field).is_some() {
+        if fields.indices.insert(path, fields.ordered.len()).is_some() {
             return Err(NativeSchemaError::DuplicateField(name.to_owned()));
         }
+        fields.ordered.push(field);
     }
     Ok(())
 }

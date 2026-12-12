@@ -442,7 +442,7 @@ fn resize_inputs(
         ));
     }
     let input = required_image_or_mask_handle(inputs.get("input"), "input")?;
-    let fields = structured_fields(inputs.get("resize_type"))?;
+    let fields = structured_fields(inputs.get("resize_type"), "resize_type")?;
     let mode = resize_mode(inputs.get("scale_method"))?;
     validate_resize_fields(&fields)?;
     Ok(ResizeInputs {
@@ -452,38 +452,39 @@ fn resize_inputs(
     })
 }
 
-fn structured_fields(
+pub(crate) fn structured_fields(
     value: Option<&NativeValue>,
+    port: &str,
 ) -> Result<BTreeMap<String, NativeValue>, NativeNodeFailure> {
-    let value = value.ok_or_else(|| invalid_inputs("resize_type is required"))?;
+    let value = value.ok_or_else(|| invalid_inputs(format!("{port} is required")))?;
     if let Some(structured) = NativeStructuredValue::from_native_value(value)
         .map_err(|error| invalid_inputs(error.to_string()))?
     {
         if structured.type_name() != "COMFY_DYNAMICCOMBO_V3" {
-            return Err(invalid_inputs(
-                "resize_type must use the COMFY_DYNAMICCOMBO_V3 structured type",
-            ));
+            return Err(invalid_inputs(format!(
+                "{port} must use the COMFY_DYNAMICCOMBO_V3 structured type"
+            )));
         }
         return Ok(structured.fields().clone());
     }
     let NativeValue::PreservedUnknown { type_name, value } = value else {
-        return Err(invalid_inputs("resize_type must be a structured value"));
+        return Err(invalid_inputs(format!("{port} must be a structured value")));
     };
     if type_name != "COMFY_DYNAMICCOMBO_V3" {
-        return Err(invalid_inputs(
-            "resize_type must use the COMFY_DYNAMICCOMBO_V3 structured type",
-        ));
+        return Err(invalid_inputs(format!(
+            "{port} must use the COMFY_DYNAMICCOMBO_V3 structured type"
+        )));
     }
     let Value::Object(fields) = value else {
-        return Err(invalid_inputs("resize_type must contain an object"));
+        return Err(invalid_inputs(format!("{port} must contain an object")));
     };
     fields
         .iter()
-        .map(|(name, value)| Ok((name.clone(), json_native_value(value)?)))
+        .map(|(name, value)| Ok((name.clone(), json_native_value(value, port)?)))
         .collect()
 }
 
-fn json_native_value(value: &Value) -> Result<NativeValue, NativeNodeFailure> {
+fn json_native_value(value: &Value, port: &str) -> Result<NativeValue, NativeNodeFailure> {
     let value = match value {
         Value::Null => NativePrimitive::Null,
         Value::Bool(value) => NativePrimitive::Boolean(*value),
@@ -497,15 +498,17 @@ fn json_native_value(value: &Value) -> Result<NativeValue, NativeNodeFailure> {
                     value
                         .as_f64()
                         .filter(|value| value.is_finite())
-                        .ok_or_else(|| invalid_inputs("resize_type contains an invalid number"))?,
+                        .ok_or_else(|| {
+                            invalid_inputs(format!("{port} contains an invalid number"))
+                        })?,
                 )
             }
         }
         Value::String(value) => NativePrimitive::String(value.clone()),
         Value::Array(_) | Value::Object(_) => {
-            return Err(invalid_inputs(
-                "resize_type contains an unsupported nested literal",
-            ));
+            return Err(invalid_inputs(format!(
+                "{port} contains an unsupported nested literal"
+            )));
         }
     };
     Ok(NativeValue::Primitive { value })

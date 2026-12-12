@@ -286,6 +286,15 @@ enum ProviderNativePayload {
         semantic_digest_sha256: String,
         abi_bytes: Vec<u8>,
     },
+    // Postcard encodes variants by ordinal. Viewer lenses also retain double precision.
+    ViewerCamera {
+        position: [f32; 3],
+        target: [f32; 3],
+        orientation_wxyz: [f32; 4],
+        zoom: f64,
+        fov_degrees: f64,
+        orthographic: bool,
+    },
 }
 
 const fn default_video_bit_depth() -> u8 {
@@ -364,13 +373,27 @@ impl ProviderNativePayload {
                 format: payload.format().extension().to_owned(),
                 bytes: payload.bytes().to_vec(),
             },
-            NativeStoredPayload::Camera(payload) => Self::Camera {
-                source_type_id: payload.source_type_id().to_owned(),
-                position: *payload.position(),
-                target: *payload.target(),
-                zoom: payload.zoom(),
-                orientation_wxyz: payload.orientation_wxyz().copied(),
-                projection: match payload.projection() {
+            NativeStoredPayload::Camera(payload) => {
+                let projection = match payload.projection() {
+                    NativeCameraProjection::Viewer {
+                        fov_degrees,
+                        orthographic,
+                    } => {
+                        payload
+                            .validate()
+                            .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
+                        return Ok(Self::ViewerCamera {
+                            position: *payload.position(),
+                            target: *payload.target(),
+                            orientation_wxyz: payload
+                                .orientation_wxyz()
+                                .copied()
+                                .ok_or(ProviderMaterializationError::InvalidNativePayload)?,
+                            zoom: payload.zoom(),
+                            fov_degrees,
+                            orthographic,
+                        });
+                    }
                     NativeCameraProjection::Perspective {
                         fov_degrees,
                         aspect_ratio,
@@ -397,10 +420,18 @@ impl ProviderNativePayload {
                         near,
                         far,
                     },
-                },
-                width: payload.dimensions().0,
-                height: payload.dimensions().1,
-            },
+                };
+                Self::Camera {
+                    source_type_id: payload.source_type_id().to_owned(),
+                    position: *payload.position(),
+                    target: *payload.target(),
+                    zoom: payload.zoom() as f32,
+                    orientation_wxyz: payload.orientation_wxyz().copied(),
+                    projection,
+                    width: payload.dimensions().0,
+                    height: payload.dimensions().1,
+                }
+            }
             NativeStoredPayload::Provider(payload) => Self::ProviderTask {
                 semantic_digest_sha256: payload.semantic_digest_sha256().to_owned(),
                 abi_bytes: payload.abi_bytes().to_vec(),
@@ -481,6 +512,24 @@ impl ProviderNativePayload {
                 if bytes.is_empty() || bytes.len() > MAX_PROVIDER_MATERIALIZATION_RESPONSE_BYTES {
                     return Err(ProviderMaterializationError::InvalidNativePayload);
                 }
+            }
+            Self::ViewerCamera {
+                position,
+                target,
+                orientation_wxyz,
+                zoom,
+                fov_degrees,
+                orthographic,
+            } => {
+                NativeCameraPayload::viewer(
+                    *position,
+                    *target,
+                    *orientation_wxyz,
+                    *zoom,
+                    *fov_degrees,
+                    *orthographic,
+                )
+                .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?;
             }
             Self::Camera { source_type_id, .. } => {
                 camera_role(source_type_id)?;
@@ -608,6 +657,31 @@ impl ProviderNativePayload {
                         file_3d_role(source_type_id)?,
                         file_3d_format(format)?,
                         bytes.clone(),
+                    )
+                    .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?,
+                ))
+            }
+            Self::ViewerCamera {
+                position,
+                target,
+                orientation_wxyz,
+                zoom,
+                fov_degrees,
+                orthographic,
+            } => {
+                require_expected_type(
+                    expected_type,
+                    NativeHandleKind::ThreeD,
+                    NativeCameraRole::Load3D.source_type_id(),
+                )?;
+                NativeStoredPayload::Camera(Arc::new(
+                    NativeCameraPayload::viewer(
+                        *position,
+                        *target,
+                        *orientation_wxyz,
+                        *zoom,
+                        *fov_degrees,
+                        *orthographic,
                     )
                     .map_err(|_| ProviderMaterializationError::InvalidNativePayload)?,
                 ))

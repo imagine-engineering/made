@@ -6096,6 +6096,13 @@ pub(crate) fn positional_widget_names(
     if values.is_empty() || node.contains_key(NATIVE_WIDGETS_FIELD) || class_type == "CustomCombo" {
         return Ok(None);
     }
+    source_widget_names(class_type, values)
+}
+
+pub(crate) fn source_widget_names(
+    class_type: &str,
+    values: &[Value],
+) -> Result<Option<Vec<String>>, sim_nodes::NodeRegistryError> {
     let catalog = match sim_nodes::built_in_source_schema(class_type) {
         Ok(catalog) => catalog,
         Err(sim_nodes::NodeRegistryError::MissingSourceProjection(_)) => return Ok(None),
@@ -6103,39 +6110,62 @@ pub(crate) fn positional_widget_names(
     };
     // Legacy workflows store widget values in order, omitting socket-only inputs.
     // Dynamic extensions can insert controls, so require an exact count.
-    let names = catalog
-        .inputs
-        .into_iter()
-        .filter_map(|input| {
-            use sim_nodes::{NativeInputRequirement, NativeSourceValueClass};
-            let schema = input.schema;
-            if !matches!(
-                input.requirement,
-                NativeInputRequirement::Required | NativeInputRequirement::Optional
-            ) || schema.force_input
-                || schema.raw_link
-            {
-                return None;
+    let mut names = Vec::new();
+    for input in catalog.inputs {
+        use sim_nodes::NativeInputRequirement;
+        let schema = input.schema;
+        if !matches!(
+            input.requirement,
+            NativeInputRequirement::Required | NativeInputRequirement::Optional
+        ) || !is_source_widget(&schema)
+        {
+            continue;
+        }
+        let selector = values.get(names.len()).and_then(Value::as_str);
+        names.push(schema.name.clone());
+        if !schema
+            .source_type_names
+            .iter()
+            .any(|name| name == "COMFY_DYNAMICCOMBO_V3")
+        {
+            continue;
+        }
+        // Other extensions can supply dynamic options the native catalog cannot resolve.
+        let Ok(options) = schema.structured_options() else {
+            return Ok(None);
+        };
+        let Some(active) = options
+            .into_iter()
+            .find(|option| Some(option.selector.as_str()) == selector)
+        else {
+            return Ok(None);
+        };
+        for field in active.fields {
+            if is_source_widget(&field.schema) {
+                names.push(format!("{}.{}", schema.name, field.path.join(".")));
             }
-            let widget = schema.widget_type.is_some()
-                || !schema.choices.is_empty()
-                || !schema.source_type_names.is_empty()
-                    && schema.source_type_names.iter().all(|name| {
-                        matches!(name.as_str(), "BOUNDING_BOXES" | "CURVE")
-                            || sim_nodes::native_source_type_projection(name).is_ok_and(
-                                |projection| {
-                                    matches!(
-                                        projection.value_class(),
-                                        NativeSourceValueClass::Primitive(_)
-                                            | NativeSourceValueClass::SchemaScalar
-                                    )
-                                },
-                            )
-                    });
-            widget.then_some(schema.name)
-        })
-        .collect::<Vec<_>>();
+        }
+    }
     Ok((names.len() == values.len()).then_some(names))
+}
+
+fn is_source_widget(schema: &sim_nodes::NativeInputSchemaMetadata) -> bool {
+    use sim_nodes::NativeSourceValueClass;
+    !schema.force_input
+        && !schema.raw_link
+        && (schema.widget_type.is_some()
+            || !schema.choices.is_empty()
+            || !schema.source_type_names.is_empty()
+                && schema.source_type_names.iter().all(|name| {
+                    matches!(name.as_str(), "BOUNDING_BOXES" | "CURVE")
+                        || sim_nodes::native_source_type_projection(name).is_ok_and(|projection| {
+                            matches!(
+                                projection.value_class(),
+                                NativeSourceValueClass::Primitive(_)
+                                    | NativeSourceValueClass::SchemaScalar
+                            )
+                        })
+                }))
 }
 
 pub(crate) fn custom_combo_widget_name(index: usize) -> String {

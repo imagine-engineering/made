@@ -1,0 +1,94 @@
+{
+  "version": 0.4,
+  "last_node_id": 8,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": "7",
+      "type": "CreateCameraInfo",
+      "pos": [
+        40,
+        55
+      ],
+      "size": [
+        325,
+        480
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "camera_info",
+          "type": "LOAD3D_CAMERA",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "quaternion",
+        1,
+        2,
+        3,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        47.25,
+        1.125,
+        "orthographic"
+      ]
+    },
+    {
+      "id": "8",
+      "type": "PreviewAny",
+      "pos": [
+        415,
+        55
+      ],
+      "size": [
+        400,
+        525
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [
+      1,
+      "7",
+      0,
+      "8",
+      0,
+      "LOAD3D_CAMERA"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {}
+}

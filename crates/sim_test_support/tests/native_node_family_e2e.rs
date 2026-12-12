@@ -11728,3 +11728,197 @@ fn task585_splat_transforms_preserve_anisotropic_covariance_and_padded_batches()
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct CameraReference {
+    inputs: BTreeMap<String, Value>,
+    position: [f32; 3],
+    target: [f32; 3],
+    quaternion: [f32; 4],
+    fov: f64,
+    zoom: f64,
+    projection: String,
+    preview: Option<String>,
+}
+
+#[test]
+fn task584_camera_modes_match_source_and_reject_inactive_fields() -> Result<(), Box<dyn Error>> {
+    use sim_media::{NativeCameraProjection, NativeCameraRole};
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "CreateCameraInfo";
+    let descriptor = registry
+        .descriptor(name)
+        .ok_or("missing camera descriptor")?;
+    descriptor.validate_exact_schema_v2()?;
+    assert_eq!(descriptor.inputs.len(), 8);
+    assert!(
+        descriptor
+            .inputs
+            .iter()
+            .all(|port| port.required && !port.lazy && port.allows_literal)
+    );
+    let implementation = registry.node(name).ok_or("missing camera implementation")?;
+    let cases: Vec<CameraReference> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-comfy-node-0115/camera-info.json"
+    ))?;
+    assert_eq!(cases.len(), 7);
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    for (index, case) in cases.into_iter().enumerate() {
+        let mut literal = case.inputs.clone();
+        let mode = literal.remove("mode").ok_or("missing camera mode")?;
+        let fields = mode.as_object().ok_or("invalid mode")?;
+        let mut inputs = literal
+            .iter()
+            .map(|(name, value)| Ok((name.clone(), numeric_fixture_value(value)?)))
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+        for (field, value) in fields {
+            literal.insert(
+                if field == "mode" {
+                    field.to_owned()
+                } else {
+                    format!("mode.{field}")
+                },
+                value.clone(),
+            );
+        }
+        let compile = |literal| -> Result<CompiledPlan, Box<dyn Error>> {
+            Ok(
+                sim_runtime::PromptCompiler::new(&registry).compile(serde_json::from_value(
+                    json!({"prompt":{
+                        "1":{"class_type":name,"inputs":literal},
+                        "8":{"class_type":"PreviewAny","inputs":{"source":["1",0]}}
+                    }}),
+                )?)?,
+            )
+        };
+        let plan = compile(literal.clone())?;
+        let restored: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        restored.validate_integrity()?;
+        let inactive = if fields.contains_key("yaw") {
+            "position_x"
+        } else {
+            "yaw"
+        };
+        literal.insert(format!("mode.{inactive}"), json!(1.0));
+        assert!(compile(literal).is_err());
+        let attempt = AttemptId(Uuid::from_u128(0x58410 + index as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(1, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let invoke = |inputs, token| -> Result<_, Box<dyn Error>> {
+            let context =
+                image_test_context(name, token, attempt, &backend, &authority, &generation)?;
+            Ok(smol::block_on(implementation.execute(context, inputs)))
+        };
+        let dynamic = |value| NativeValue::PreservedUnknown {
+            type_name: "COMFY_DYNAMICCOMBO_V3".into(),
+            value,
+        };
+        let mut invalid = mode.clone();
+        invalid
+            .as_object_mut()
+            .ok_or("mode object")?
+            .insert(inactive.into(), json!(0.));
+        inputs.insert("mode".into(), dynamic(invalid));
+        assert!(invoke(inputs.clone(), token.clone())?.is_err());
+        inputs.insert("mode".into(), dynamic(mode));
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            invoke(inputs.clone(), cancelled)?,
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = invoke(inputs, token.clone())??
+        else {
+            return Err("missing camera result".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        let [NativeValue::Handle { value }] = outputs.as_slice() else {
+            return Err("missing camera handle".into());
+        };
+        let resolved = store.resolve(value, value.handle_type(), &token)?;
+        let NativeStoredPayload::Camera(camera) = resolved.as_ref() else {
+            return Err("expected camera".into());
+        };
+        assert_eq!(camera.role(), NativeCameraRole::Load3D);
+        let transport = sim_runtime::ProviderTransportValue::from_native_payload(
+            "LOAD3D_CAMERA",
+            sim_plugin_sdk::ValueFamily::Artifact,
+            resolved.as_ref(),
+        )?;
+        let round_trip = transport.materialize_native_payload(
+            value.handle_type(),
+            "plugin.fixture",
+            &image_test_context(
+                name,
+                token.clone(),
+                attempt,
+                &backend,
+                &authority,
+                &generation,
+            )?,
+        )?;
+        assert_eq!(
+            round_trip.digest_sha256(),
+            resolved.as_ref().digest_sha256()
+        );
+        let near = |actual: &[f32], expected: &[f32]| {
+            assert_eq!(actual.len(), expected.len());
+            for (value, reference) in actual.iter().zip(expected) {
+                assert!(
+                    (value - reference).abs() < 2e-6 + reference.abs() * 1e-6,
+                    "{value} != {reference} for mode {index}"
+                );
+            }
+        };
+        near(camera.position(), &case.position);
+        near(camera.target(), &case.target);
+        near(
+            camera.orientation_wxyz().ok_or("missing orientation")?,
+            &case.quaternion,
+        );
+        assert_eq!(camera.zoom(), case.zoom);
+        let NativeCameraProjection::Viewer {
+            fov_degrees,
+            orthographic,
+        } = camera.projection()
+        else {
+            return Err("expected a viewer camera".into());
+        };
+        assert_eq!(orthographic, case.projection == "orthographic");
+        assert_eq!(fov_degrees, case.fov);
+        if let Some(text) = case.preview {
+            let verify = |plan| {
+                verify_preview_plan(
+                    plan,
+                    json!({"text":[text]}),
+                    numeric_fixture_value(&json!(text))?,
+                )
+            };
+            verify(plan)?;
+            let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+                "../fixtures/nodes/three-d-comfy-node-0115/camera-workflow.json"
+            ))?;
+            let frontend = generated_native_frontend_descriptors(None)?;
+            let saved =
+                sim_runtime::GraphDocument::from_workflow(&workflow)?.to_workflow_bytes()?;
+            for document in [
+                workflow,
+                sim_runtime::WorkflowFormatDocument::parse(&saved)?,
+            ] {
+                let submission = graph_to_prompt(&document, &frontend, "camera")?;
+                verify(compile_generated_native_prompt(submission, None)?)?;
+            }
+        }
+    }
+    Ok(())
+}
