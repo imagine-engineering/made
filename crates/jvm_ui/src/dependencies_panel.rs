@@ -10887,6 +10887,7 @@ impl DependenciesPanel {
         label: String,
     ) -> impl IntoElement {
         h_flex()
+            .debug_selector(|| "groovy-selected-row-actions".into())
             .key_context("GroovyDependenciesPanelControls")
             .flex_shrink_0()
             .pr_1()
@@ -16707,6 +16708,19 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn assert_row_menu_anchor(panel: &Entity<DependenciesPanel>, cx: &mut gpui::VisualTestContext) {
+        let button = cx
+            .debug_bounds("groovy-selected-row-actions")
+            .expect("selected row actions");
+        let anchor = panel.read_with(cx, |panel, _| {
+            panel.graph_context_menu.as_ref().expect("row menu").1
+        });
+        assert!(
+            (anchor.y - button.center().y).abs() <= px(1.),
+            "menu anchor {anchor:?} should align with the selected row button {button:?}"
+        );
+    }
+
     fn open_selected_row_menu(panel: &Entity<DependenciesPanel>, cx: &mut gpui::VisualTestContext) {
         panel.update_in(cx, |panel, window, cx| {
             panel.host.reveal_selection(ScrollStrategy::Center);
@@ -17461,6 +17475,7 @@ mod tests {
                         focus_tree_control(cx, &label);
                         press_tree_key(cx, "enter");
                         settle_tool_menu(cx);
+                        assert_row_menu_anchor(&panel, cx);
                         confirm_open_menu_item(cx, "Add to Queue");
                     } else {
                         invoke_selected_row_command(&panel, cx, "Add to Queue");
@@ -19001,6 +19016,7 @@ mod tests {
                 ] {
                     select(cx);
                     open_selected_row_menu(&panel, cx);
+                    assert_row_menu_anchor(&panel, cx);
                     select_open_menu_item(cx, "Collect offline graph");
                     let item = cx
                         .debug_bounds("MENU_ITEM-Collect offline graph")
@@ -19067,6 +19083,7 @@ mod tests {
                 0,
                 "opening the menu is read-only"
             );
+            assert_row_menu_anchor(&panel, cx);
             confirm_open_menu_item(cx, "Collect offline graph");
             assert_eq!(commands.load(Ordering::SeqCst), 1);
             assert!(panel.read_with(cx, |panel, cx| panel.graph_query_is_pending(cx)));

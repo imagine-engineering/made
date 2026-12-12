@@ -112,7 +112,8 @@ fn selected_dependency_row_menu_position(tree: &LanguageToolTreeHost) -> Option<
     let index = tree.selected_index()?;
     let scroll = tree.scroll_handle().0.borrow();
     let bounds = scroll.base_handle.bounds();
-    let row_height = scroll.last_item_size?.item.height;
+    // UniformList records the viewport in ItemSize::item and all rows in contents.
+    let row_height = scroll.last_item_size?.contents.height / tree.visible_rows().len() as f32;
     let row_center =
         bounds.top() + scroll.base_handle.offset().y + row_height * (index as f32 + 0.5);
     Some(point(
