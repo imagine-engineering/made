@@ -295,6 +295,7 @@ impl PickerDelegate for DependencySearch {
             _ => {
                 if let Some(entry) = self.entry(self.selected_index) {
                     (self.reveal)(&entry.id, cx);
+                    cx.defer_in(window, |picker, window, cx| picker.dismiss(window, cx));
                 }
                 return;
             }
@@ -2263,9 +2264,27 @@ mod tests {
             });
             search.picker(window, cx)
         });
+        let dismissals = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|_, cx| {
+            let dismissals = dismissals.clone();
+            cx.subscribe(&picker, move |_, _: &gpui::DismissEvent, _| {
+                dismissals.set(dismissals.get() + 1);
+            })
+            .detach();
+        });
         picker.update_in(cx, |picker, window, cx| {
+            window.activate_window();
             window.activate_a11y_for_test();
             picker.focus(window, cx);
+            picker.set_query("no-such-coordinate", window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_action(cx.build_action("menu::Confirm", None).expect("confirm"), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(dismissals.get(), 0);
+        picker.update_in(cx, |picker, window, cx| {
             picker.set_query("ORG.EXAMPLE:CORE:1.0", window, cx);
         });
         cx.run_until_parked();
@@ -2297,14 +2316,22 @@ mod tests {
         select(cx, "menu::SelectFirst", "Previous results");
         select(cx, "menu::SelectLast", "Next results");
         assert!(revealed.borrow().is_empty());
+        assert_eq!(dismissals.get(), 0);
         select(cx, "menu::SelectLast", "35 of 35 · core:1.0");
         assert_eq!(*revealed.borrow(), ["placement-34"]);
+        assert_eq!(dismissals.get(), 1);
+        cx.update(|window, cx| {
+            window.blur();
+            window.draw(cx).clear(cx);
+        });
         picker.update_in(cx, |picker, window, cx| {
+            picker.focus(window, cx);
             picker.set_query("core", window, cx);
         });
         cx.run_until_parked();
         select(cx, "menu::SelectFirst", "1 of 35 · core:1.0");
         assert_eq!(*revealed.borrow(), ["placement-34", "placement-0"]);
+        assert_eq!(dismissals.get(), 2);
     }
 
     fn fixture_graph() -> crate::dependency_graph_canvas::CanvasGraph {

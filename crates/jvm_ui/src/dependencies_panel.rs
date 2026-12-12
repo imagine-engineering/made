@@ -18883,6 +18883,15 @@ mod tests {
                             window.dispatch_action(confirm, cx);
                         });
                         cx.run_until_parked();
+                        cx.update(|window, cx| {
+                            window.draw(cx).clear(cx);
+                            let tree: serde_json::Value = serde_json::from_str(
+                                &window.debug_a11y_tree_json().expect("diagram toolbar"),
+                            )
+                            .expect("accessibility JSON");
+                            let focus = tree["gpui_focus"].as_str().expect("keyboard focus");
+                            assert_eq!(tree["nodes"][focus]["aria"]["label"], control_label);
+                        });
                     };
                 search_and_confirm(
                     cx,

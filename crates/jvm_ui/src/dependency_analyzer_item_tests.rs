@@ -860,6 +860,10 @@ async fn analyzer_item_filters_usages_and_state_survive_tab_switches(cx: &mut Te
         window.dispatch_action(confirm, cx);
     });
     cx.run_until_parked();
+    assert!(
+        search_is_focused(cx),
+        "confirmation returns focus to analyzer search"
+    );
     second.read_with(cx, |item, _| {
         assert_eq!(item.filter(), DependencyAnalyzerFilter::Unresolved);
         assert_eq!(item.selected_key(), Some("n-late"));
