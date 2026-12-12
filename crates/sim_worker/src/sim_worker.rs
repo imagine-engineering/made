@@ -1815,7 +1815,15 @@ fn write_execution_event(
     let kind = match event.kind {
         AttemptEventKind::Started => NativeImageWorkerProgressKind::Started,
         AttemptEventKind::Progress { completed, total } => {
-            NativeImageWorkerProgressKind::Progress { completed, total }
+            if let Some(dimensions) = event.data.as_ref().and_then(|data| data.get("image_size")) {
+                NativeImageWorkerProgressKind::ImageSize {
+                    completed,
+                    total,
+                    dimensions: serde_json::from_value(dimensions.clone())?,
+                }
+            } else {
+                NativeImageWorkerProgressKind::Progress { completed, total }
+            }
         }
         AttemptEventKind::CacheHit => NativeImageWorkerProgressKind::CacheHit,
         AttemptEventKind::OutputPrepared { transaction_id } => {

@@ -3196,9 +3196,19 @@ pub struct NativeImageWorkerProgress {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum NativeImageWorkerProgressKind {
     Started,
-    Progress { completed: u64, total: u64 },
+    Progress {
+        completed: u64,
+        total: u64,
+    },
     CacheHit,
-    OutputPrepared { transaction_id: Uuid },
+    OutputPrepared {
+        transaction_id: Uuid,
+    },
+    ImageSize {
+        completed: u64,
+        total: u64,
+        dimensions: [u64; 3],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18970,7 +18980,16 @@ impl NativeControllerState {
             }
             (active.profile_id, active.prompt_id, active.attempt_id)
         };
+        let mut data = None;
         let kind = match progress.kind {
+            NativeImageWorkerProgressKind::ImageSize {
+                completed,
+                total,
+                dimensions,
+            } => {
+                data = Some(json!({"image_size": dimensions}));
+                AttemptEventKind::Progress { completed, total }
+            }
             NativeImageWorkerProgressKind::Started => AttemptEventKind::Started,
             NativeImageWorkerProgressKind::Progress { completed, total } => {
                 AttemptEventKind::Progress { completed, total }
@@ -18989,7 +19008,7 @@ impl NativeControllerState {
             attempt_id,
             progress.node_id,
             kind,
-            None,
+            data,
         )
     }
 

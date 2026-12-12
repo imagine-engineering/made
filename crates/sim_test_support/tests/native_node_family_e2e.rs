@@ -10335,3 +10335,359 @@ fn task679_curve_reaches_shader_through_persisted_graph_and_cache() -> Result<()
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct ImageCreationCase {
+    inputs: BTreeMap<String, Value>,
+    shape: [u64; 4],
+    dimensions: [u64; 3],
+    digest: String,
+}
+
+#[derive(Deserialize)]
+struct ImageScalingCase {
+    name: String,
+    inputs: BTreeMap<String, Value>,
+    source: [u64; 4],
+    shape: [u64; 4],
+    stride: usize,
+    samples: Vec<f32>,
+}
+
+#[test]
+fn task597_creation_and_task614_scaling_match_pinned_sources() -> Result<(), Box<dyn Error>> {
+    let creation = include_bytes!("../fixtures/nodes/image-comfy-node-0160/creation.json");
+    let scaling = include_bytes!("../fixtures/nodes/image-upscaling-comfy-node-0262/scaling.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(creation)),
+        "c84a5230428635a8209753dd396173d9acc54daef343888f4dc471e306a1837f"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(scaling)),
+        "25ff0bda416f6b37fafc39862653a261062e2dbc33fc2d2ed3301367a879c9f4"
+    );
+    let registry = generated_native_node_registry_projection(None)?;
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let attempt = AttemptId(Uuid::from_u128(0x59701));
+    let generation = NativeHandleStoreGeneration::with_capacities(96, memory_limit as usize)?;
+    let store = generation.handle_store_for_attempt(attempt);
+    let cancellation = CancellationToken::default();
+    let context = |name: &str, token| -> Result<_, Box<dyn Error>> {
+        let scratch = authority.authorize_workspace(memory_limit)?;
+        let node_id = NodeId::from(name);
+        let identity = sim_nodes::NativeNodeServiceIdentity::checked(
+            Uuid::from_u128(0x59702),
+            attempt,
+            node_id.clone(),
+        )?;
+        let compute = sim_nodes::NativeNodeComputeSession::checked(
+            identity,
+            backend.clone(),
+            StreamId::DEFAULT,
+            &scratch,
+        )?;
+        Ok(sim_nodes::NativeNodeContext::new_with_services(
+            PromptId(Uuid::from_u128(0x59703)),
+            attempt,
+            node_id,
+            token,
+            scratch,
+            store.clone(),
+            sim_nodes::NativeNodeServices::checked(None, None, Some(compute))?,
+        )?)
+    };
+    let execute = |name: &str,
+                   inputs: BTreeMap<String, NativeValue>|
+     -> Result<Vec<NativeValue>, Box<dyn Error>> {
+        let implementation = registry.node(name).ok_or("missing image binding")?;
+        let context = context(name, cancellation.clone())?;
+        assert!(
+            implementation
+                .demanded_lazy_inputs(&context, &inputs)?
+                .is_empty()
+        );
+        let result = smol::block_on(implementation.execute(context, inputs))?;
+        result.validate()?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = result
+        else {
+            return Err("missing image outputs".into());
+        };
+        assert!(effects.is_empty() && ui.is_none());
+        Ok(outputs)
+    };
+    let image = |outputs: &[NativeValue]| -> Result<ImageTensor, Box<dyn Error>> {
+        let [NativeValue::Handle { value }] = outputs else {
+            return Err("expected one image".into());
+        };
+        let resolved = store.resolve(
+            value,
+            &NativeHandleType::new(NativeHandleKind::Image, "IMAGE")?,
+            &cancellation,
+        )?;
+        let NativeStoredPayload::Tensor(tensor) = resolved.as_ref() else {
+            return Err("expected tensor".into());
+        };
+        Ok(tensor.image().ok_or("missing image")?.clone())
+    };
+    let inputs = |values: BTreeMap<String, Value>| {
+        values
+            .into_iter()
+            .map(|(name, value)| Ok((name, numeric_fixture_value(&value)?)))
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()
+    };
+    for name in [
+        "EmptyImage",
+        "GetImageSize",
+        "ImageScaleBy",
+        "ImageScaleToMaxDimension",
+        "ImageScaleToTotalPixels",
+    ] {
+        let descriptor = registry
+            .descriptor(name)
+            .ok_or("missing image descriptor")?;
+        descriptor.validate_exact_schema_v2()?;
+        assert_eq!(
+            descriptor.cache,
+            sim_nodes::NativeCachePolicy::InputIdentity
+        );
+        assert_eq!(descriptor.effect, sim_nodes::NativeEffectClass::Pure);
+        assert!(
+            descriptor
+                .inputs
+                .iter()
+                .all(|port| !port.lazy && port.cardinality == NativePortCardinality::Mapped)
+        );
+        let token = CancellationToken::default();
+        assert!(token.cancel());
+        assert!(matches!(
+            smol::block_on(
+                registry
+                    .node(name)
+                    .ok_or("node")?
+                    .execute(context(name, token)?, BTreeMap::new())
+            ),
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        assert!(execute(name, BTreeMap::new()).is_err());
+    }
+    for case in serde_json::from_slice::<Vec<ImageCreationCase>>(creation)? {
+        let outputs = execute("EmptyImage", inputs(case.inputs)?)?;
+        let tensor = image(&outputs)?;
+        assert_eq!(tensor.tensor().descriptor().shape(), case.shape);
+        let mut digest = Sha256::new();
+        for sample in tensor.as_f32_slice()? {
+            digest.update(sample.to_le_bytes());
+        }
+        assert_eq!(format!("{:x}", digest.finalize()), case.digest);
+        let size = execute(
+            "GetImageSize",
+            BTreeMap::from([("image".into(), outputs.first().ok_or("image")?.clone())]),
+        )?;
+        assert_eq!(
+            size,
+            case.dimensions.map(|value| NativeValue::Primitive {
+                value: NativePrimitive::UnsignedInteger(value)
+            })
+        );
+    }
+    for case in serde_json::from_slice::<Vec<ImageScalingCase>>(scaling)? {
+        let [batch, height, width, channels] = case.source;
+        let pixels = (0..case.source.iter().product::<u64>())
+            .map(|index| ((index * 37 + 13) % 256) as f32 / 255.)
+            .collect::<Vec<_>>();
+        let execution = backend.execution_context(
+            StreamId::DEFAULT,
+            authority.authorize_workspace(memory_limit)?,
+            &cancellation,
+        );
+        let source = ImageTensor::from_f32(
+            &backend, &execution, batch, height, width, channels, &pixels,
+        )?;
+        let value = store.publish(
+            NativeStoredPayload::Tensor(Arc::new(NativeTensorPayload::from_image(
+                NativeTensorRole::Image,
+                source,
+            )?)),
+            &cancellation,
+        )?;
+        let mut parameters = inputs(case.inputs)?;
+        parameters.insert("image".into(), NativeValue::Handle { value });
+        let output = image(&execute(&case.name, parameters.clone())?)?;
+        assert_eq!(output.tensor().descriptor().shape(), case.shape);
+        let actual = output.as_f32_slice()?.iter().step_by(case.stride);
+        assert_eq!(actual.len(), case.samples.len());
+        let maximum_error = actual
+            .zip(case.samples)
+            .map(|(left, right)| (left - right).abs())
+            .reduce(f32::max)
+            .ok_or("no samples")?;
+        assert!(output.as_f32_slice()?.iter().all(|value| value.is_finite()));
+        assert!(
+            maximum_error <= 0.00001,
+            "{} {:?} {:?} max error {maximum_error}",
+            case.name,
+            case.source,
+            parameters.get("upscale_method")
+        );
+        let (field, invalid) = match case.name.as_str() {
+            "ImageScaleBy" => ("scale_by", json!(0.01)),
+            "ImageScaleToMaxDimension" => ("largest_size", json!(0)),
+            _ => ("resolution_steps", json!(256)),
+        };
+        parameters.insert(field.to_owned(), numeric_fixture_value(&invalid)?);
+        assert!(execute(&case.name, parameters).is_err());
+    }
+    for (width, height, batch, color) in [
+        (0, 1, 1, 0),
+        (1, 16385, 1, 0),
+        (1, 1, 4097, 0),
+        (1, 1, 1, 0x1000000),
+        (16384, 16384, 4096, 0),
+    ] {
+        assert!(
+            execute(
+                "EmptyImage",
+                inputs(serde_json::from_value(
+                    json!({"width":width,"height":height,"batch_size":batch,"color":color})
+                )?)?
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn task597_size_and_task614_scales_survive_replay_and_restart() -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/image-comfy-node-0160/size-workflow.json"
+    ))?;
+    assert!(
+        workflow.validation_issues().is_empty(),
+        "{:?}",
+        workflow.validation_issues()
+    );
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let mut submission = graph_to_prompt(&workflow, &frontend, "task597-size")?;
+    let plan = compile_generated_native_prompt(submission.clone(), None)?;
+    let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+    persisted.validate_integrity()?;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(64 * 1024 * 1024)?;
+    let backend = Arc::new(backend);
+    let executor = || {
+        NativeImageExecutor::new_with_generated_registry(
+            PROFILE_ID,
+            BTreeMap::new(),
+            true,
+            backend.clone(),
+        )
+    };
+    let run = |executor: &NativeImageExecutor, plan: &CompiledPlan, attempt| {
+        Ok::<_, Box<dyn Error>>(executor.execute_blocking(
+            plan,
+            AttemptId(Uuid::from_u128(attempt)),
+            CancellationToken::default(),
+            0,
+            authority.authorize_workspace(32 * 1024 * 1024)?,
+        )?)
+    };
+    let original = executor()?;
+    let first = run(&original, &plan, 0x59710)?;
+    let cached = run(&original, &persisted, 0x59711)?;
+    let recovered = run(&executor()?, &persisted, 0x59712)?;
+    for result in [&first, &cached, &recovered] {
+        assert_eq!(
+            result.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            result.report.error
+        );
+        let progress = result
+            .report
+            .events
+            .iter()
+            .filter_map(|event| {
+                Some((
+                    event.node_id.as_ref()?,
+                    event.data.as_ref()?.get("image_size")?,
+                ))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(progress, vec![(&NodeId::from("5"), &json!([304, 208, 1]))]);
+        assert_eq!(
+            result.report.ui_outputs.get(&NodeId::from("6")),
+            Some(&json!({"text":["304"]}))
+        );
+        let [proposal] = result.output_proposals.as_slice() else {
+            return Err("expected one PNG".into());
+        };
+        let png = sim_media::decode_png(proposal.output().content(), PngLimits::default())?;
+        assert_eq!((png.width, png.height), (304, 208));
+        assert!(
+            png.pixels_bhwc
+                .chunks_exact(3)
+                .all(|pixel| pixel == [32. / 255., 169. / 255., 237. / 255.])
+        );
+    }
+    assert!(cached.report.cache_hits > first.report.cache_hits);
+    let nodes = &mut submission.prompt.0;
+    nodes.remove(&NodeId::from("7"));
+    nodes
+        .get_mut(&NodeId::from("1"))
+        .ok_or("empty image")?
+        .inputs
+        .insert("width".into(), json!(["10", 0]));
+    for (identifier, width) in [("8", 9), ("9", 6)] {
+        nodes.insert(
+            NodeId::from(identifier),
+            sim_types::PromptNode {
+                class_type: "ComfyNumberConvert".into(),
+                inputs: BTreeMap::from([("value".into(), json!(width))]),
+                unknown: BTreeMap::new(),
+            },
+        );
+    }
+    nodes.insert(
+        NodeId::from("10"),
+        sim_types::PromptNode {
+            class_type: "CreateList".into(),
+            inputs: BTreeMap::from([
+                ("inputs.input0".into(), json!(["8", 1])),
+                ("inputs.input1".into(), json!(["9", 1])),
+            ]),
+            unknown: BTreeMap::new(),
+        },
+    );
+    let mapped = compile_generated_native_prompt(submission, None)?;
+    for attempt in [0x59713, 0x59714] {
+        let result = run(&original, &mapped, attempt)?;
+        assert_eq!(
+            result.report.state,
+            AttemptState::Succeeded,
+            "{:?}",
+            result.report.error
+        );
+        assert_eq!(
+            result.report.ui_outputs.get(&NodeId::from("6")),
+            Some(&json!([{"text":["304"]},{"text":["256"]}]))
+        );
+        assert_eq!(
+            result
+                .report
+                .events
+                .iter()
+                .find_map(|event| event.data.as_ref()?.get("image_size")),
+            Some(&json!([256, 256, 1]))
+        );
+    }
+    Ok(())
+}

@@ -5198,6 +5198,27 @@ impl ExecutionEngine {
     }
 }
 
+fn image_size_progress(outputs: &[NativeValue]) -> Option<Value> {
+    fn dimension(output: &NativeValue) -> Option<u64> {
+        // A mapped invocation replaces the previous message on the same node.
+        let value = match native_list_values(output) {
+            Some(values) => values.last()?,
+            None => output,
+        };
+        match value {
+            NativeValue::Primitive {
+                value: sim_nodes::NativePrimitive::UnsignedInteger(value),
+            } => Some(*value),
+            _ => None,
+        }
+    }
+    let [width, height, batch] = outputs else {
+        return None;
+    };
+    let dimensions = [dimension(width)?, dimension(height)?, dimension(batch)?];
+    Some(serde_json::json!({"image_size": dimensions}))
+}
+
 fn emit_progress(
     plan: &CompiledPlan,
     state: &mut RunState,
@@ -5213,10 +5234,17 @@ fn emit_progress(
     .map_err(|_| ExecutionError::ProgressOverflow)?;
     let total = u64::try_from(plan.static_required_nodes.len())
         .map_err(|_| ExecutionError::ProgressOverflow)?;
-    state.emit(
+    let data = plan
+        .nodes
+        .get(&node_id)
+        .filter(|node| node.class_type == "GetImageSize")
+        .and_then(|_| state.outputs.get(&node_id))
+        .and_then(|outputs| image_size_progress(outputs));
+    state.emit_with_data(
         event_bus,
         Some(node_id),
         AttemptEventKind::Progress { completed, total },
+        data,
     )
 }
 
@@ -5638,6 +5666,16 @@ impl RunState {
         node_id: Option<NodeId>,
         kind: AttemptEventKind,
     ) -> Result<(), ExecutionError> {
+        self.emit_with_data(event_bus, node_id, kind, None)
+    }
+
+    fn emit_with_data(
+        &mut self,
+        event_bus: Option<&ExecutionEventBus>,
+        node_id: Option<NodeId>,
+        kind: AttemptEventKind,
+        data: Option<Value>,
+    ) -> Result<(), ExecutionError> {
         let event = AttemptEvent {
             profile_id: self.profile_id,
             prompt_id: self.prompt_id,
@@ -5646,7 +5684,7 @@ impl RunState {
             node_id,
             at: Utc::now(),
             kind,
-            data: None,
+            data,
         };
         self.next_sequence = self
             .next_sequence

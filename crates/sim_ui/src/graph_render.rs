@@ -2414,7 +2414,7 @@ fn render_node(
         })
         .collect::<Vec<_>>();
     let text_output = execution
-        .filter(|_| node.type_identifier == "PreviewAny")
+        .filter(|_| matches!(node.type_identifier.as_str(), "PreviewAny" | "GetImageSize"))
         .and_then(|attempt| {
             attempt
                 .text_outputs
@@ -2483,7 +2483,11 @@ fn render_node(
                             move || format!("SIM-TEXT-PREVIEW-{identifier}")
                         })
                         .role(Role::Status)
-                        .aria_label(format!("Preview as Text: {text}"))
+                        .aria_label(if node.type_identifier == "GetImageSize" {
+                            format!("Image size: {text}")
+                        } else {
+                            format!("Preview as Text: {text}")
+                        })
                         .bg(rgb(0x20242c))
                         .rounded_sm()
                         .p(px(6.0 * node_scale))

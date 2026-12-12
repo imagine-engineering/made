@@ -1,0 +1,303 @@
+{
+  "version": 0.4,
+  "last_node_id": 7,
+  "last_link_id": 6,
+  "nodes": [
+    {
+      "id": "1",
+      "type": "EmptyImage",
+      "pos": [
+        20,
+        60
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "type": "IMAGE",
+          "name": "IMAGE",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {},
+      "widgets_values": [
+        9,
+        6,
+        1,
+        2140653
+      ]
+    },
+    {
+      "id": "2",
+      "type": "ImageScaleBy",
+      "pos": [
+        320,
+        60
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "type": "IMAGE",
+          "name": "IMAGE",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "nearest-exact",
+        2.5
+      ]
+    },
+    {
+      "id": "3",
+      "type": "ImageScaleToMaxDimension",
+      "pos": [
+        620,
+        60
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "type": "IMAGE",
+          "name": "IMAGE",
+          "links": [
+            3
+          ]
+        }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "nearest-exact",
+        99
+      ]
+    },
+    {
+      "id": "4",
+      "type": "ImageScaleToTotalPixels",
+      "pos": [
+        920,
+        60
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "type": "IMAGE",
+          "name": "IMAGE",
+          "links": [
+            4,
+            6
+          ]
+        }
+      ],
+      "properties": {},
+      "widgets_values": [
+        "nearest-exact",
+        0.0625,
+        16
+      ]
+    },
+    {
+      "id": "5",
+      "type": "GetImageSize",
+      "pos": [
+        620,
+        330
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "type": "INT",
+          "name": "width",
+          "links": [
+            5
+          ]
+        },
+        {
+          "type": "INT",
+          "name": "height",
+          "links": []
+        },
+        {
+          "type": "INT",
+          "name": "batch_size",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    },
+    {
+      "id": "6",
+      "type": "PreviewAny",
+      "pos": [
+        920,
+        330
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "type": "STRING",
+          "name": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    },
+    {
+      "id": "7",
+      "type": "SaveImage",
+      "pos": [
+        1220,
+        60
+      ],
+      "size": [
+        267,
+        195
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 6
+        }
+      ],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "task614-size"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      "1",
+      0,
+      "2",
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      "2",
+      0,
+      "3",
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      "3",
+      0,
+      "4",
+      0,
+      "IMAGE"
+    ],
+    [
+      4,
+      "4",
+      0,
+      "5",
+      0,
+      "IMAGE"
+    ],
+    [
+      5,
+      "5",
+      0,
+      "6",
+      0,
+      "INT"
+    ],
+    [
+      6,
+      "4",
+      0,
+      "7",
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {}
+}

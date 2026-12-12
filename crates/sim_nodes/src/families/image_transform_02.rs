@@ -589,7 +589,7 @@ fn selector(fields: &BTreeMap<String, NativeValue>) -> Result<&str, NativeNodeFa
     }
 }
 
-fn resize_mode(value: Option<&NativeValue>) -> Result<ResizeMode, NativeNodeFailure> {
+pub(crate) fn resize_mode(value: Option<&NativeValue>) -> Result<ResizeMode, NativeNodeFailure> {
     match value {
         Some(NativeValue::Primitive {
             value: NativePrimitive::String(value),
@@ -1088,7 +1088,7 @@ fn required_image_or_mask_handle<'a>(
     Ok(value)
 }
 
-fn required_exact_handle<'a>(
+pub(crate) fn required_exact_handle<'a>(
     value: Option<&'a NativeValue>,
     name: &str,
     kind: NativeHandleKind,
@@ -1105,7 +1105,7 @@ fn required_exact_handle<'a>(
     Ok(value)
 }
 
-fn bounded_unsigned(
+pub(crate) fn bounded_unsigned(
     value: Option<&NativeValue>,
     name: &str,
     minimum: u64,
@@ -1129,7 +1129,7 @@ fn bounded_unsigned(
     Ok(value)
 }
 
-fn bounded_number(
+pub(crate) fn bounded_number(
     value: Option<&NativeValue>,
     name: &str,
     minimum: f64,
@@ -1174,7 +1174,7 @@ fn checked_dimension(value: f64, name: &str) -> Result<u64, NativeNodeFailure> {
     Ok(value as u64)
 }
 
-fn resolve_tensor(
+pub(crate) fn resolve_tensor(
     context: &NativeNodeContext,
     handle: &NativeOpaqueHandle,
     class_type: &str,
@@ -1247,7 +1247,7 @@ fn image_from_payload(
     ImageTensor::from_tensor(tensor).map_err(|error| resize_failure(RESIZE_CLASS_TYPE, error))
 }
 
-fn publish_image(
+pub(crate) fn publish_image(
     context: &NativeNodeContext,
     image: ImageTensor,
     role: NativeTensorRole,
@@ -1278,7 +1278,7 @@ fn values_outcome(handle: NativeOpaqueHandle) -> Result<NativeNodeOutcome, Nativ
     Ok(outcome)
 }
 
-fn check_cancellation(
+pub(crate) fn check_cancellation(
     context: &NativeNodeContext,
     class_type: &str,
 ) -> Result<(), NativeNodeFailure> {
@@ -1305,7 +1305,7 @@ fn compute_failure(error: NativeNodeContractError) -> NativeNodeFailure {
     resize_failure(RESIZE_CLASS_TYPE, error)
 }
 
-fn invalid_inputs(message: impl Into<String>) -> NativeNodeFailure {
+pub(crate) fn invalid_inputs(message: impl Into<String>) -> NativeNodeFailure {
     NativeNodeFailure {
         code: "invalid_node_inputs".to_owned(),
         message: message.into(),
@@ -1314,7 +1314,7 @@ fn invalid_inputs(message: impl Into<String>) -> NativeNodeFailure {
     }
 }
 
-fn resize_failure(class_type: &str, error: impl std::fmt::Display) -> NativeNodeFailure {
+pub(crate) fn resize_failure(class_type: &str, error: impl std::fmt::Display) -> NativeNodeFailure {
     let message = error.to_string();
     if message.to_ascii_lowercase().contains("cancelled") {
         return interrupted_failure(class_type);

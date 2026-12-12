@@ -147,6 +147,15 @@ impl AttemptPresentation {
                 };
                 if let Some(node_id) = &event.node_id {
                     self.node_progress.insert(node_id.clone(), progress.clone());
+                    if let Some(size) = event.data.as_ref().and_then(|data| data.get("image_size"))
+                        && let Ok([width, height, batch]) =
+                            serde_json::from_value::<[u64; 3]>(size.clone())
+                    {
+                        self.text_outputs.insert(
+                            node_id.clone(),
+                            format!("width: {width}, height: {height}\n batch size: {batch}"),
+                        );
+                    }
                 }
                 self.progress = Some(progress);
             }
@@ -3460,6 +3469,58 @@ mod tests {
             kind,
             data: None,
         }
+    }
+
+    #[test]
+    fn image_size_progress_is_bounded_scoped_and_replayable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile_id = profile(1);
+        let prompt_id = PromptId(Uuid::from_u128(597));
+        let attempt_id = AttemptId(Uuid::from_u128(598));
+        let mut record = AttemptRecord::queued(profile_id, prompt_id, attempt_id);
+        record.apply(event(
+            profile_id,
+            prompt_id,
+            attempt_id,
+            0,
+            None,
+            AttemptEventKind::Started,
+        ))?;
+        for (sequence, node, size) in [
+            (1, "size", serde_json::json!([3, 5, 2])),
+            (2, "unrelated", serde_json::json!([7, 8, "9"])),
+            (3, "malformed", serde_json::json!([1, 2, 3, 4])),
+        ] {
+            let mut progress = event(
+                profile_id,
+                prompt_id,
+                attempt_id,
+                sequence,
+                Some(NodeId::from(node)),
+                AttemptEventKind::Progress {
+                    completed: sequence,
+                    total: 3,
+                },
+            );
+            progress.data = Some(serde_json::json!({"image_size":size}));
+            record.apply(progress)?;
+        }
+        let expected = BTreeMap::from([(
+            NodeId::from("size"),
+            "width: 3, height: 5\n batch size: 2".to_owned(),
+        )]);
+        assert_eq!(reduce_record(&record).text_outputs, expected);
+        record.apply(event(
+            profile_id,
+            prompt_id,
+            attempt_id,
+            4,
+            None,
+            AttemptEventKind::Succeeded,
+        ))?;
+        let restored: AttemptRecord = serde_json::from_slice(&serde_json::to_vec(&record)?)?;
+        assert_eq!(reduce_record(&restored).text_outputs, expected);
+        Ok(())
     }
 
     #[test]

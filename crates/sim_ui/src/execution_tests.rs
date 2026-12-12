@@ -2407,11 +2407,26 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
             AttemptEventKind::Started,
         ))
         .expect("start preview");
-    let mut completed = event(
+    let mut size_progress = event(
         profile_id,
         prompt_id,
         attempt_id,
         1,
+        Some(NodeId::from("size")),
+        AttemptEventKind::Progress {
+            completed: 1,
+            total: 2,
+        },
+    );
+    size_progress.data = Some(json!({"image_size":[304,208,1]}));
+    service
+        .apply_event(size_progress)
+        .expect("image size progress");
+    let mut completed = event(
+        profile_id,
+        prompt_id,
+        attempt_id,
+        2,
         None,
         AttemptEventKind::Succeeded,
     );
@@ -2442,10 +2457,22 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
             source: sim_runtime::NodeCreationSource::Library,
         })
         .expect("add preview");
+    graph
+        .apply(GraphCommand::AddNode {
+            node: GraphNode::new(
+                GraphIdentifier::from("size"),
+                "GetImageSize",
+                "Get Image Size",
+                GraphPoint { x: 400., y: 100. },
+            ),
+            source: sim_runtime::NodeCreationSource::Library,
+        })
+        .expect("add image size");
     let (item, cx) =
         cx.add_window_view(|_, cx| GraphWorkspaceItem::new(graph, WeakEntity::new_invalid(), cx));
     let selector = "SIM-TEXT-PREVIEW-preview";
     assert!(cx.debug_bounds(selector).is_none());
+    assert!(cx.debug_bounds("SIM-TEXT-PREVIEW-size").is_none());
     item.update(cx, |item, cx| {
         item.associate_execution_attempt(attempt_id, cx)
     });
@@ -2453,6 +2480,7 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
     let node = cx
         .debug_bounds("SIM-NODE-preview")
         .expect("preview node bounds");
+    assert!(cx.debug_bounds("SIM-TEXT-PREVIEW-size").is_some());
     let text = cx.debug_bounds(selector).expect("visible preview text");
     assert!(text.size.height > gpui::px(0.0));
     assert!(text.bottom() <= node.bottom());
@@ -2480,6 +2508,7 @@ fn preview_text_is_scoped_to_its_attempt_and_node(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds(selector).is_none());
+    assert!(cx.debug_bounds("SIM-TEXT-PREVIEW-size").is_none());
 }
 
 fn native_image_graph_fixture(
