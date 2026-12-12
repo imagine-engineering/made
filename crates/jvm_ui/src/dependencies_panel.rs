@@ -703,6 +703,11 @@ impl BuildViewOption {
     }
 }
 
+enum RowOperation {
+    Preparing { _launch: gpui::Task<()> },
+    Submitted(task::StructuredTaskHandle),
+}
+
 pub struct DependenciesPanel {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
@@ -717,7 +722,8 @@ pub struct DependenciesPanel {
     graph_selections: HashMap<LanguageToolNodeId, GraphSelection>,
     operation_selections: HashMap<LanguageToolNodeId, JvmBuildOperationReceipt>,
     operation_notice: Option<String>,
-    running_operations: Vec<(LanguageToolNodeId, task::StructuredTaskHandle)>,
+    next_operation_id: u64,
+    running_operations: BTreeMap<u64, (LanguageToolNodeId, RowOperation)>,
     ordered_operations: Vec<JvmBuildOperationReceipt>,
     ordered_launch: Option<gpui::Task<()>>,
     ordered_task: Option<task::StructuredTaskHandle>,
@@ -3173,7 +3179,8 @@ impl DependenciesPanel {
                     graph_selections: HashMap::new(),
                     operation_selections: HashMap::new(),
                     operation_notice: None,
-                    running_operations: Vec::new(),
+                    next_operation_id: 0,
+                    running_operations: BTreeMap::new(),
                     ordered_operations: Vec::new(),
                     ordered_launch: None,
                     ordered_task: None,
@@ -4493,7 +4500,7 @@ impl DependenciesPanel {
         }
         let is_queue_row = id == ordered_operation_root_id();
         let cancel_ordered = self.can_cancel_ordered_operations();
-        let cancel_operation = Self::cancellable_operation(&self.running_operations, &id).cloned();
+        let cancel_operation = self.operation_cancel_targets().get(&id).copied();
         let operation = self.operation_selections.get(&id);
         let is_operation_row = operation.is_some() || cancel_operation.is_some();
         let can_run_operation =
@@ -4646,9 +4653,12 @@ impl DependenciesPanel {
             menu.map(|menu| {
                 let mut menu = menu;
                 if is_operation_row {
-                    if let Some(handle) = cancel_operation {
+                    if let Some((_, operation_id)) = cancel_operation {
+                        let panel = panel.clone();
                         menu = menu.entry("Cancel build operation", None, move |_, cx| {
-                            handle.cancel(cx);
+                            panel
+                                .update(cx, |panel, cx| panel.cancel_operation(operation_id, cx))
+                                .log_err();
                         });
                     }
                     if can_run_operation {
@@ -5756,46 +5766,106 @@ impl DependenciesPanel {
                 })??;
             Ok::<_, anyhow::Error>((row, launch))
         })();
-        self.operation_notice = Some(match result {
-            Ok((row, launch)) => {
-                cx.spawn(async move |panel, cx| {
-                    let result = launch.handle().await;
+        match result {
+            Ok((row, launch)) => self.track_operation_launch(row, launch, cx),
+            Err(error) => {
+                self.operation_notice = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn track_operation_launch(
+        &mut self,
+        row: LanguageToolNodeId,
+        launch: JvmOperationLaunch,
+        cx: &mut Context<Self>,
+    ) {
+        // A row can be launched again while its old menu is still open.
+        let operation_id = self.next_operation_id;
+        self.next_operation_id = self.next_operation_id.wrapping_add(1);
+        match launch {
+            JvmOperationLaunch::Submitted(handle) => {
+                self.track_submitted_operation(operation_id, row, handle, cx);
+            }
+            JvmOperationLaunch::Pending(launch) => {
+                self.operation_notice =
+                    Some("Preparing the offline command on the project host.".into());
+                let request = cx.spawn(async move |panel, cx| {
+                    let result = launch.await;
                     panel
                         .update(cx, |panel, cx| {
+                            let Some((row, _)) = panel.running_operations.remove(&operation_id)
+                            else {
+                                return;
+                            };
                             match result {
-                                Ok(handle) if !handle.state().is_terminal() => {
-                                    Self::observe_build_task(&handle, cx);
-                                    panel.running_operations.push((row, handle));
+                                Ok(handle) => {
+                                    panel.track_submitted_operation(operation_id, row, handle, cx)
                                 }
-                                Ok(_) => {}
                                 Err(error) => panel.operation_notice = Some(error.to_string()),
                             }
                             cx.notify();
                         })
                         .log_err();
-                })
-                .detach();
-                "Build operation sent to Tasks. Follow terminal output for the outcome.".into()
+                });
+                self.running_operations.insert(
+                    operation_id,
+                    (row, RowOperation::Preparing { _launch: request }),
+                );
             }
-            Err(error) => error.to_string(),
-        });
+        }
         cx.notify();
     }
 
-    fn cancellable_operation<'a>(
-        operations: &'a [(LanguageToolNodeId, task::StructuredTaskHandle)],
-        row: &LanguageToolNodeId,
-    ) -> Option<&'a task::StructuredTaskHandle> {
-        operations
-            .iter()
-            .filter(|(task_row, _)| task_row == row)
-            .filter_map(|(_, handle)| match handle.state() {
-                task::StructuredTaskState::Running { .. } => Some((true, handle)),
-                task::StructuredTaskState::Queued => Some((false, handle)),
-                _ => None,
-            })
-            .max_by_key(|(running, _)| *running)
-            .map(|(_, handle)| handle)
+    fn track_submitted_operation(
+        &mut self,
+        operation_id: u64,
+        row: LanguageToolNodeId,
+        handle: task::StructuredTaskHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation_notice =
+            Some("Build operation sent to Tasks. Follow terminal output for the outcome.".into());
+        if !handle.state().is_terminal() {
+            Self::observe_build_task(&handle, cx);
+            self.running_operations
+                .insert(operation_id, (row, RowOperation::Submitted(handle)));
+        }
+    }
+
+    fn operation_cancel_targets(&self) -> HashMap<LanguageToolNodeId, (bool, u64)> {
+        let mut targets = HashMap::new();
+        for (&id, (row, operation)) in &self.running_operations {
+            let running = match operation {
+                RowOperation::Preparing { .. } => false,
+                RowOperation::Submitted(handle) => match handle.state() {
+                    task::StructuredTaskState::Running { .. } => true,
+                    task::StructuredTaskState::Queued => false,
+                    _ => continue,
+                },
+            };
+            // Prefer a running process, then the most recent launch for this row.
+            let target = targets.entry(row.clone()).or_insert((running, id));
+            *target = (*target).max((running, id));
+        }
+        targets
+    }
+
+    fn cancel_operation(&mut self, operation_id: u64, cx: &mut Context<Self>) {
+        let Some((_, operation)) = self.running_operations.remove(&operation_id) else {
+            return;
+        };
+        match operation {
+            RowOperation::Preparing { .. } => {
+                self.operation_notice =
+                    Some("Build operation cancelled before the Task started.".into());
+            }
+            RowOperation::Submitted(handle) => {
+                handle.cancel(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn observe_build_task(handle: &task::StructuredTaskHandle, cx: &mut Context<Self>) {
@@ -5807,7 +5877,10 @@ impl DependenciesPanel {
                     panel.update(cx, |panel, cx| {
                         panel
                             .running_operations
-                            .retain(|(_, handle)| !handle.state().is_terminal());
+                            .retain(|_, (_, operation)| match operation {
+                                RowOperation::Preparing { .. } => true,
+                                RowOperation::Submitted(handle) => !handle.state().is_terminal(),
+                            });
                         cx.notify();
                     });
                 }
@@ -10706,7 +10779,7 @@ impl DependenciesPanel {
         let label = if id == &ordered_operation_root_id() && !self.ordered_operations.is_empty() {
             format!("Queue actions ({})", self.ordered_operations.len())
         } else if let Some(receipt) = self.operation_selections.get(id) {
-            if Self::cancellable_operation(&self.running_operations, id).is_some()
+            if self.operation_cancel_targets().contains_key(id)
                 || !self.operation_host_is_available(receipt, cx)
             {
                 return None;
@@ -10933,7 +11006,7 @@ impl Render for DependenciesPanel {
         let menu_panel = cx.weak_entity();
         let selected_actions = self.selected_row_actions(cx);
         let actions_panel = cx.weak_entity();
-        let running_operations = self.running_operations.clone();
+        let cancel_targets = self.operation_cancel_targets();
         let tree_focus = self.focus_handle.clone();
         v_flex()
             .id("groovy-dependencies-panel")
@@ -11155,7 +11228,8 @@ impl Render for DependenciesPanel {
                             label.clone(),
                         ).into_any_element());
                     }
-                    let handle = Self::cancellable_operation(&running_operations, &row.id)?.clone();
+                    let &(_, operation_id) = cancel_targets.get(&row.id)?;
+                    let panel = actions_panel.clone();
                     let focus = tree_focus.clone();
                     let label = format!("Cancel {}", row.label);
                     Some(
@@ -11175,7 +11249,7 @@ impl Render for DependenciesPanel {
                                     .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         focus.focus(window, cx);
-                                        handle.cancel(cx);
+                                        panel.update(cx, |panel, cx| panel.cancel_operation(operation_id, cx)).log_err();
                                     }),
                             )
                             .into_any_element(),
@@ -17860,6 +17934,104 @@ mod tests {
             );
             return;
         }
+        let first = selections.first().expect("first operation").0.clone();
+        let start_pending = |cx: &mut gpui::VisualTestContext| {
+            let (release, wait) = oneshot::channel::<task::StructuredTaskHandle>();
+            let label = panel.update(cx, |panel, cx| {
+                panel.host.expand_all();
+                panel.host.select(first.clone());
+                panel.host.reveal_selection(ScrollStrategy::Center);
+                let index = panel.host.selected_index().expect("selected operation");
+                let row = panel
+                    .host
+                    .visible_rows()
+                    .get(index)
+                    .expect("visible operation");
+                let label = format!("Cancel {}", row.label);
+                panel.track_operation_launch(
+                    first.clone(),
+                    JvmOperationLaunch::Pending(async move { Ok(wait.await?) }.boxed_local()),
+                    cx,
+                );
+                label
+            });
+            cx.run_until_parked();
+            (release, label)
+        };
+        let handle = || task::StructuredTaskHandle::new(task::TaskId("groovy-test".into()));
+        let (release, label) = start_pending(cx);
+        focus_tree_control(cx, &label);
+        press_tree_key(cx, "enter");
+        cx.run_until_parked();
+        assert!(
+            release.send(handle()).is_err(),
+            "a cancelled plan must be dropped"
+        );
+        assert!(panel.read_with(cx, |panel, _| panel.running_operations.is_empty()));
+        let (release, _) = start_pending(cx);
+        invoke_selected_row_command(&panel, cx, "Cancel build operation");
+        cx.run_until_parked();
+        assert!(release.send(handle()).is_err());
+        assert!(panel.read_with(cx, |panel, _| panel.running_operations.is_empty()));
+
+        let (release, _) = start_pending(cx);
+        open_selected_row_menu(&panel, cx);
+        let submitted = handle();
+        release.send(submitted.clone()).expect("host plan accepted");
+        cx.run_until_parked();
+        confirm_open_menu_item(cx, "Cancel build operation");
+        assert!(matches!(
+            submitted.state(),
+            task::StructuredTaskState::Cancelled {
+                termination_confirmed: true,
+                ..
+            }
+        ));
+        let (release, _) = start_pending(cx);
+        open_selected_row_menu(&panel, cx);
+        drop(release);
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.running_operations.is_empty()));
+        let (retry, _) = start_pending(cx);
+        confirm_open_menu_item(cx, "Cancel build operation");
+        let retried = handle();
+        retry
+            .send(retried.clone())
+            .expect("stale menu must leave retry alone");
+        cx.run_until_parked();
+        assert_eq!(retried.state(), task::StructuredTaskState::Queued);
+        invoke_selected_row_command(&panel, cx, "Cancel build operation");
+        assert!(retried.state().is_terminal());
+        assert!(panel.read_with(cx, |panel, _| panel.running_operations.is_empty()));
+
+        let running = handle();
+        cx.update(|_, cx| assert!(running.mark_running(None, cx)));
+        panel.update(cx, |panel, cx| {
+            panel.track_operation_launch(
+                first.clone(),
+                JvmOperationLaunch::Submitted(running.clone()),
+                cx,
+            );
+        });
+        let (pending, label) = start_pending(cx);
+        focus_tree_control(cx, &label);
+        press_tree_key(cx, "enter");
+        cx.run_until_parked();
+        assert!(matches!(
+            running.state(),
+            task::StructuredTaskState::Cancelled {
+                termination_confirmed: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.running_operations.len()),
+            1
+        );
+        invoke_selected_row_command(&panel, cx, "Cancel build operation");
+        assert!(pending.send(handle()).is_err());
+        assert!(events.lock().expect("events").is_empty());
+
         for (id, receipt) in &selections {
             panel.update(cx, |panel, cx| {
                 panel.host.expand_all();

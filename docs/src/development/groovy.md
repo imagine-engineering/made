@@ -527,9 +527,13 @@ one of those results opens its Usages pane.
 ### Ordered offline operations {#ordered-offline-operations}
 
 Select a task, phase, or goal and use the ellipsis at the end of its row.
-Choose **Run offline through Tasks** to run it in the Task terminal. While that operation is active,
-use the stop button on its row or choose **Cancel build operation** from that
-row's menu. Use **Add to Queue** from the same menu. Open **Ordered operations**
+Choose **Run offline through Tasks** to run it in the Task terminal. Use the
+stop button on its row or choose **Cancel build operation** from that row's
+menu. Both controls work while the project host prepares the command and
+after the Task starts. If the same row has a running Task and a pending
+request, the stop button targets the running Task first.
+
+Use **Add to Queue** from the same menu. Open **Ordered operations**
 from the panel menu or use the ordered-operations control in the diagram or
 analyzer toolbar. Select the queue row and use its ellipsis to remove the
 last operation, clear the queue, or run the current order offline. The queue stays available when you switch between Dependencies,
