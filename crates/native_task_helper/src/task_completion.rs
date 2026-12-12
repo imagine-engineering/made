@@ -106,14 +106,7 @@ impl TaskBuildInvocation {
                 return Err(invalid());
             }
         }
-        if self.environment.contains_key(TASK_COMPLETION_TOKEN_ENV)
-            || self.environment.contains_key(TASK_BUILD_INVOCATION_ENV)
-            || self.environment.contains_key(TASK_NATIVE_INVOCATION_ENV)
-            || self
-                .environment
-                .contains_key(TASK_CARGO_RUNTIME_ENDPOINT_ENV)
-            || self.environment.contains_key(TASK_CARGO_RUNTIME_TOKEN_ENV)
-        {
+        if !valid_build_environment_keys(&self.environment) {
             return Err(invalid());
         }
         Ok(())
@@ -179,6 +172,32 @@ where
     deserializer.deserialize_seq(Arguments)
 }
 
+fn valid_build_environment_keys(environment: &std::collections::BTreeMap<String, String>) -> bool {
+    const RESERVED: [&str; 5] = [
+        TASK_COMPLETION_TOKEN_ENV,
+        TASK_BUILD_INVOCATION_ENV,
+        TASK_NATIVE_INVOCATION_ENV,
+        TASK_CARGO_RUNTIME_ENDPOINT_ENV,
+        TASK_CARGO_RUNTIME_TOKEN_ENV,
+    ];
+    #[cfg(windows)]
+    {
+        // Use the launcher's native Unicode key comparison without copying private values.
+        let mut command = std::process::Command::new("");
+        for key in RESERVED
+            .into_iter()
+            .chain(environment.keys().map(String::as_str))
+        {
+            command.env(key, "");
+        }
+        command.get_envs().count() == RESERVED.len() + environment.len()
+    }
+    #[cfg(not(windows))]
+    {
+        RESERVED.iter().all(|key| !environment.contains_key(*key))
+    }
+}
+
 fn deserialize_build_environment<'de, D>(
     deserializer: D,
 ) -> Result<std::collections::BTreeMap<String, String>, D::Error>
@@ -214,6 +233,11 @@ where
                     return Err(A::Error::custom("Build environment exceeds its bounds"));
                 }
                 environment.insert(key, value);
+            }
+            if !valid_build_environment_keys(&environment) {
+                return Err(A::Error::custom(
+                    "Reserved or duplicate Build environment key",
+                ));
             }
             Ok(environment)
         }
@@ -487,6 +511,36 @@ mod tests {
     }
 
     #[test]
+    fn task_completion_environment_preserves_native_key_identity() {
+        let mut selected = invocation();
+        selected.environment.insert("Path".into(), "first".into());
+        selected.environment.insert("Café".into(), "literal".into());
+        let encoded = selected.encode_helper_environment().expect("unique keys");
+        let decoded: TaskBuildInvocation = serde_json::from_str(&encoded).expect("unique keys");
+        assert_eq!(decoded.environment(), selected.environment());
+
+        for alias in [
+            "PATH".to_owned(),
+            "CAFÉ".to_owned(),
+            TASK_COMPLETION_TOKEN_ENV.to_lowercase(),
+            TASK_BUILD_INVOCATION_ENV.to_lowercase(),
+            TASK_NATIVE_INVOCATION_ENV.to_lowercase(),
+            TASK_CARGO_RUNTIME_ENDPOINT_ENV.to_lowercase(),
+            TASK_CARGO_RUNTIME_TOKEN_ENV.to_lowercase(),
+        ] {
+            let mut changed = selected.clone();
+            changed.environment.insert(alias.clone(), "second".into());
+            assert_eq!(changed.validate().is_err(), cfg!(windows), "{alias}");
+            let raw = serde_json::to_vec(&changed).expect("wire fixture");
+            assert_eq!(
+                serde_json::from_slice::<TaskBuildInvocation>(&raw).is_err(),
+                cfg!(windows),
+                "{alias}"
+            );
+        }
+    }
+
+    #[test]
     fn task_completion_invocation_rejects_reserved_oversized_duplicate_and_unknown_data() {
         for reserved in [
             TASK_COMPLETION_TOKEN_ENV,
@@ -506,6 +560,8 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidInput
             );
+            let raw = serde_json::to_vec(&value).expect("wire fixture");
+            assert!(serde_json::from_slice::<TaskBuildInvocation>(&raw).is_err());
         }
         let original = invocation();
         for arguments in [
