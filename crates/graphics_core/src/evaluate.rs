@@ -300,6 +300,8 @@ fn evaluate_source_node<'node, Output, Evaluation: Future<Output = Output>>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StringOperation {
+    FormatNumber,
+    Capitalization,
     Split,
     Join,
     FindIndex,
@@ -330,6 +332,14 @@ impl StringOperation {
             return None;
         };
         [
+            (
+                graphite_std::text_nodes::format_number::IDENTIFIER,
+                Self::FormatNumber,
+            ),
+            (
+                graphite_std::text_nodes::string_capitalization::IDENTIFIER,
+                Self::Capitalization,
+            ),
             (
                 graphite_std::text_nodes::string_split::IDENTIFIER,
                 Self::Split,
@@ -440,9 +450,12 @@ impl StringOperation {
 
     pub(crate) fn validate_integer(self, value: i64, limit: usize) -> Result<(), &'static str> {
         match self {
+            Self::FormatNumber if value < 0 => Err("Decimal Places cannot be negative."),
             Self::Repeat if value < 1 => Err("Count must be at least 1."),
             Self::Truncate | Self::Pad if value < 0 => Err("Length cannot be negative."),
-            Self::Repeat | Self::Pad if !usize::try_from(value).is_ok_and(|size| size <= limit) => {
+            Self::FormatNumber | Self::Repeat | Self::Pad
+                if !usize::try_from(value).is_ok_and(|size| size <= limit) =>
+            {
                 Err("The requested expansion exceeds the string preview limit.")
             }
             _ => Ok(()),
@@ -490,11 +503,50 @@ impl StringOperation {
                 return Err("This preview requires a literal number.");
             };
             if !value.is_finite() {
-                return Err("Use a finite fallback number.");
+                return Err("Use a finite number.");
             }
             Ok(Input(Item::new_from_element(*value)))
         };
         let result = match (self, node.inputs.as_slice()) {
+            (
+                Self::FormatNumber,
+                [
+                    value,
+                    places,
+                    decimal,
+                    fixed,
+                    grouping,
+                    separator,
+                    threshold,
+                ],
+            ) => {
+                let format = graphite_std::text_nodes::FormatNumberNode::new(
+                    number(value)?,
+                    integer(places)?,
+                    text(decimal)?,
+                    flag(fixed)?,
+                    flag(grouping)?,
+                    text(separator)?,
+                    flag(threshold)?,
+                );
+                Ok(TaggedValue::String(
+                    format.eval(Context::default()).await.into_element(),
+                ))
+            }
+            (Self::Capitalization, [string, choice, enabled, joiner]) => {
+                let Some(TaggedValue::StringCapitalization(style)) = choice.as_value() else {
+                    return Err("Choose a literal capitalization style.");
+                };
+                let convert = graphite_std::text_nodes::StringCapitalizationNode::new(
+                    text(string)?,
+                    Input(Item::new_from_element(*style)),
+                    flag(enabled)?,
+                    text(joiner)?,
+                );
+                Ok(TaggedValue::String(
+                    convert.eval(Context::default()).await.into_element(),
+                ))
+            }
             (Self::FindIndex, [string, substring, from_end]) => {
                 let node =
                     StringFindIndexNode::new(text(string)?, text(substring)?, flag(from_end)?);

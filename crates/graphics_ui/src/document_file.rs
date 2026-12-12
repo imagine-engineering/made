@@ -81,6 +81,7 @@ use graphite_editor::messages::{
 };
 use graphite_graph_craft::document::value::{DAffine2, DVec2, RenderOutputType, UVec2};
 use graphite_resource::ResourceId;
+use graphite_std::text_nodes::StringCapitalization;
 use graphite_std::vector::misc::{
     ArcType as ShapeArcType, GridType as ShapeGridType, SpiralType as ShapeSpiralType,
 };
@@ -2561,13 +2562,19 @@ fn opacity_track_percent(bounds: gpui::Bounds<gpui::Pixels>, pointer: gpui::Pixe
 }
 
 struct StringDraft {
+    _places_subscription: Option<Subscription>,
     identity: Arc<()>,
     inputs: Vec<GddStringInput>,
     editors: BTreeMap<usize, (Entity<Editor>, String)>,
 }
 
 impl StringDraft {
-    fn new(inputs: &[GddStringInput], window: &mut Window, cx: &mut App) -> Self {
+    fn new(
+        node: &GddGraphNode,
+        window: &mut Window,
+        cx: &mut Context<GraphiteDocumentItem>,
+    ) -> Self {
+        let inputs = node.string_inputs();
         let mut editors = BTreeMap::new();
         for (index, input) in inputs.iter().enumerate() {
             let value = match &input.value {
@@ -2575,7 +2582,9 @@ impl StringDraft {
                 GddStringValue::Integer(value) => value.to_string(),
                 GddStringValue::Number(value) => value.to_string(),
                 GddStringValue::DefaultText => String::new(),
-                GddStringValue::StringList(_) | GddStringValue::Flag(_) => continue,
+                GddStringValue::StringList(_)
+                | GddStringValue::Capitalization(_)
+                | GddStringValue::Flag(_) => continue,
             };
             let editor = cx.new(|cx| {
                 let mut editor = if input.multiline || value.contains(['\r', '\n']) {
@@ -2593,11 +2602,71 @@ impl StringDraft {
             let initial = editor.read(cx).text(cx);
             editors.insert(index, (editor, initial));
         }
+        let places_subscription = if node.is_format_number() {
+            editors.get(&1).map(|(editor, _)| {
+                cx.subscribe(editor, |_, _, event, cx| {
+                    if matches!(event, editor::EditorEvent::Edited { .. }) {
+                        cx.notify();
+                    }
+                })
+            })
+        } else {
+            None
+        };
         Self {
             identity: Arc::new(()),
             inputs: inputs.to_vec(),
             editors,
+            _places_subscription: places_subscription,
         }
+    }
+
+    fn simple_case(&self) -> bool {
+        self.inputs.get(1).is_some_and(|input| {
+            !input.exposed
+                && matches!(
+                    input.value,
+                    GddStringValue::Capitalization(
+                        StringCapitalization::LowerCase | StringCapitalization::UpperCase
+                    )
+                )
+        })
+    }
+
+    fn disabled(&self, node: &GddGraphNode, index: usize, cx: &App) -> bool {
+        if node.is_format_number() {
+            return match index {
+                2 | 3 => self.editors.get(&1).is_some_and(|(editor, _)| {
+                    editor.read(cx).text(cx).trim().parse::<i64>() == Ok(0)
+                }),
+                5 | 6 => {
+                    !self
+                        .inputs
+                        .get(4)
+                        .is_some_and(|input| input.value == GddStringValue::Flag(true))
+                        && !self.inputs.get(5).is_some_and(|input| input.exposed)
+                }
+                _ => false,
+            };
+        }
+        if self
+            .inputs
+            .get(1)
+            .is_some_and(|input| matches!(input.value, GddStringValue::Capitalization(_)))
+        {
+            return match index {
+                2 => self.simple_case(),
+                3 => {
+                    self.simple_case()
+                        || !self
+                            .inputs
+                            .get(2)
+                            .is_some_and(|input| input.value == GddStringValue::Flag(true))
+                }
+                _ => false,
+            };
+        }
+        false
     }
 
     fn values(&self, cx: &App) -> Result<Vec<GddStringInput>, String> {
@@ -2620,6 +2689,9 @@ impl StringDraft {
                     ),
                     GddStringValue::DefaultText | GddStringValue::Text(_) => {
                         GddStringValue::Text(text)
+                    }
+                    GddStringValue::Capitalization(_) => {
+                        return Err("Choose a capitalization style.".to_owned());
                     }
                     GddStringValue::StringList(_) => {
                         return Err("Choose a String Split output.".to_owned());
@@ -16446,8 +16518,8 @@ canvas.resize_armed = !canvas.resize_armed;
                 form.output_preview = NodeOutputPreview::Hidden;
             }
             form.selected = Some(index);
-            form.string_draft = (!node.string_inputs().is_empty())
-                .then(|| StringDraft::new(node.string_inputs(), window, cx));
+            form.string_draft =
+                (!node.string_inputs().is_empty()).then(|| StringDraft::new(node, window, cx));
             if form
                 .retained_artwork_fill
                 .is_some_and(|(id, _)| id != node.storage_id())
@@ -19533,6 +19605,18 @@ canvas.resize_armed = !canvas.resize_armed;
         }
     }
 
+    fn active_string_draft(&mut self, identity: &Arc<()>) -> Option<&mut StringDraft> {
+        if self.copy_task.is_some() {
+            return None;
+        }
+        let NodeCopyPanel::Ready(form) = &mut self.node_copy else {
+            return None;
+        };
+        form.string_draft
+            .as_mut()
+            .filter(|draft| Arc::ptr_eq(&draft.identity, identity))
+    }
+
     fn change_string_draft(
         &mut self,
         identity: &Arc<()>,
@@ -19541,16 +19625,8 @@ canvas.resize_armed = !canvas.resize_armed;
         selected: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.copy_task.is_some() {
-            return;
-        }
-        let NodeCopyPanel::Ready(form) = &mut self.node_copy else {
-            return;
-        };
-        let Some(input) = form
-            .string_draft
-            .as_mut()
-            .filter(|draft| Arc::ptr_eq(identity, &draft.identity))
+        let Some(input) = self
+            .active_string_draft(identity)
             .and_then(|draft| draft.inputs.get_mut(index))
         else {
             return;
@@ -21532,6 +21608,107 @@ canvas.resize_armed = !canvas.resize_armed;
             )
     }
 
+    fn render_capitalization(
+        &self,
+        draft: &StringDraft,
+        style: StringCapitalization,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        use StringCapitalization::*;
+        let label = |choice| match choice {
+            LowerCase => "lower case",
+            UpperCase => "UPPER CASE",
+            CapitalCase => "Capital Case",
+            HeadlineCase => "Headline Case",
+            SentenceCase => "Sentence case",
+            CamelCase => "camel Case",
+        };
+        let item = cx.entity().downgrade();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for choice in [
+                LowerCase,
+                UpperCase,
+                CapitalCase,
+                HeadlineCase,
+                SentenceCase,
+                CamelCase,
+            ] {
+                let identity = draft.identity.clone();
+                let item = item.clone();
+                menu = menu.custom_entry(
+                    move |_, _| {
+                        div()
+                            .debug_selector(move || format!("GRAPHITE-GDD-CASE-{choice:?}"))
+                            .p_2()
+                            .child(Label::new(label(choice)))
+                            .into_any_element()
+                    },
+                    move |_, cx| {
+                        if let Some(item) = item.upgrade() {
+                            item.update(cx, |item, cx| {
+                                if let Some(draft) = item.active_string_draft(&identity)
+                                    && let Some(input) = draft.inputs.get_mut(1)
+                                    && !input.exposed
+                                {
+                                    input.value = GddStringValue::Capitalization(choice);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            menu
+        });
+        div()
+            .debug_selector(|| "GRAPHITE-GDD-CASE-STYLE".into())
+            .child(DropdownMenu::new("graphite-case-style", label(style), menu))
+    }
+
+    fn render_joiner_presets(
+        &self,
+        draft: &StringDraft,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let disabled = self.copy_task.is_some() || draft.simple_case();
+        h_flex().gap_1().flex_wrap().children(
+            [
+                ("Empty", ""),
+                ("Space", " "),
+                ("Kebab", "-"),
+                ("Snake", "_"),
+            ]
+            .into_iter()
+            .map(|(label, joiner)| {
+                let identity = draft.identity.clone();
+                let id = format!("GRAPHITE-GDD-JOINER-{label}");
+                div()
+                    .debug_selector({
+                        let id = id.clone();
+                        move || id.clone()
+                    })
+                    .child(
+                        Button::new(id, label)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |item, _, window, cx| {
+                                if let Some(draft) = item.active_string_draft(&identity)
+                                    && !draft.simple_case()
+                                    && let Some((editor, _)) = draft.editors.get(&3)
+                                    && let Some(enabled) = draft.inputs.get_mut(2)
+                                {
+                                    enabled.value = GddStringValue::Flag(true);
+                                    editor.update(cx, |editor, cx| {
+                                        editor.set_text(joiner, window, cx)
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }),
+        )
+    }
+
     fn render_string_source(
         &self,
         form: &NodeCopyForm,
@@ -21585,10 +21762,7 @@ canvas.resize_armed = !canvas.resize_armed;
                     move |_, cx| {
                         if let Some(item) = item.upgrade() {
                             item.update(cx, |item, cx| {
-                                if item.copy_task.is_none()
-                                    && let NodeCopyPanel::Ready(form) = &mut item.node_copy
-                                    && let Some(draft) = form.string_draft.as_mut()
-                                    && Arc::ptr_eq(&draft.identity, &identity)
+                                if let Some(draft) = item.active_string_draft(&identity)
                                     && let Some(input) = draft.inputs.first_mut()
                                 {
                                     input.value = value.clone();
@@ -21629,6 +21803,7 @@ canvas.resize_armed = !canvas.resize_armed;
                 panel = panel.child(self.render_string_source(form, node, draft, window, cx));
                 continue;
             }
+            let inactive = draft.disabled(node, index, cx);
             let toggle =
                 |exposure: bool, value: bool, label: SharedString, cx: &mut Context<Self>| {
                     let identity = identity.clone();
@@ -21644,7 +21819,7 @@ canvas.resize_armed = !canvas.resize_armed;
                                 .label(label)
                                 .label_position(SwitchLabelPosition::End)
                                 .tab_index(0isize)
-                                .disabled(disabled)
+                                .disabled(disabled || (!exposure && inactive))
                                 .on_click(cx.listener(move |item, choice: &ToggleState, _, cx| {
                                     item.change_string_draft(
                                         &identity,
@@ -21666,6 +21841,9 @@ canvas.resize_armed = !canvas.resize_armed;
                 continue;
             }
             match &input.value {
+                GddStringValue::Capitalization(style) => {
+                    panel = panel.child(self.render_capitalization(draft, *style, window, cx));
+                }
                 GddStringValue::DefaultText
                 | GddStringValue::Text(_)
                 | GddStringValue::Integer(_)
@@ -21678,7 +21856,14 @@ canvas.resize_armed = !canvas.resize_armed;
                                     .id(id.clone())
                                     .aria_label(input.name)
                                     .debug_selector(move || id.clone())
-                                    .child(editor.clone()),
+                                    .when_else(
+                                        inactive,
+                                        |row| {
+                                            row.opacity(0.5)
+                                                .child(Label::new(editor.read(cx).text(cx)))
+                                        },
+                                        |row| row.child(editor.clone()),
+                                    ),
                             ),
                         );
                     }
@@ -21688,6 +21873,14 @@ canvas.resize_armed = !canvas.resize_armed;
                     panel = panel.child(toggle(false, *value, input.name.into(), cx))
                 }
             }
+        }
+        if draft
+            .inputs
+            .get(1)
+            .is_some_and(|input| matches!(input.value, GddStringValue::Capitalization(_)))
+            && draft.inputs.get(3).is_some_and(|input| !input.exposed)
+        {
+            panel = panel.child(self.render_joiner_presets(draft, cx));
         }
         panel.child(
             div()
@@ -27101,6 +27294,204 @@ pub(crate) mod tests {
         );
     }
 
+    async fn open_string_draft<'a>(
+        cx: &'a mut TestAppContext,
+        path: &std::path::Path,
+        original: &[u8],
+    ) -> (
+        Entity<GraphiteDocumentItem>,
+        Arc<dyn project::Fs>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let (workspace, window) = native_workspace(cx).await;
+        let filesystem = workspace.read_with(window, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        filesystem.write(path, original).await.expect("save source");
+        window.run_until_parked();
+        let item = workspace
+            .update_in(window, |workspace, window, cx| {
+                workspace.open_abs_path(path.to_path_buf(), Default::default(), window, cx)
+            })
+            .await
+            .expect("open source")
+            .downcast::<GraphiteDocumentItem>()
+            .expect("Graphite Inspector");
+        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
+        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
+        window.run_until_parked();
+        paint(window);
+        (item, filesystem, window)
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_177_workspace_chooses_a_capitalization_and_joiner(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::text_nodes::string_capitalization;
+        let original = string_graph_archive(DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(
+                string_capitalization::IDENTIFIER,
+            ),
+            inputs: vec![
+                NodeInput::value(TaggedValue::String("hello world".into()), true),
+                NodeInput::value(
+                    TaggedValue::StringCapitalization(StringCapitalization::LowerCase),
+                    false,
+                ),
+                NodeInput::value(TaggedValue::Bool(false), false),
+                NodeInput::value(TaggedValue::String(String::new()), false),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let path = PathBuf::from("/project/text-capitalization.gdd.zip");
+        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let draft = form.string_draft.as_ref().expect("draft");
+            let node = form.selected_node().expect("selection");
+            assert!(draft.disabled(node, 2, cx) && draft.disabled(node, 3, cx));
+        });
+        click(window, "GRAPHITE-GDD-CASE-STYLE");
+        paint(window);
+        click(window, "GRAPHITE-GDD-CASE-CapitalCase");
+        paint(window);
+        click(window, "GRAPHITE-GDD-JOINER-Snake");
+        paint(window);
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let draft = form.string_draft.as_ref().expect("draft");
+            let node = form.selected_node().expect("selection");
+            assert!(!draft.disabled(node, 2, cx) && !draft.disabled(node, 3, cx));
+            assert!(!item.is_dirty(cx));
+        });
+        click(window, "GRAPHITE-GDD-APPLY-STRING");
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
+                panic!("capitalized output")
+            };
+            assert_eq!(text, r#""Hello_World""#);
+            assert!(item.is_dirty(cx));
+        });
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_gra_node_175_workspace_formats_a_number_with_grouping(cx: &mut TestAppContext) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeInput, value::TaggedValue,
+        };
+        use graphite_std::text_nodes::format_number;
+        let original = string_graph_archive(DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(format_number::IDENTIFIER),
+            inputs: vec![
+                NodeInput::value(TaggedValue::Number(12345.5), true),
+                NodeInput::value(TaggedValue::Integer(2), false),
+                NodeInput::value(TaggedValue::String(".".into()), false),
+                NodeInput::value(TaggedValue::Bool(true), false),
+                NodeInput::value(TaggedValue::Bool(false), false),
+                NodeInput::value(TaggedValue::String(",".into()), false),
+                NodeInput::value(TaggedValue::Bool(false), false),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let path = PathBuf::from("/project/format-number.gdd.zip");
+        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
+        let baseline = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
+
+        paint(window);
+
+        item.update_in(window, |item, window, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let draft = form.string_draft.as_ref().expect("draft");
+            let node = form.selected_node().expect("selection");
+            assert!(draft.disabled(node, 5, cx) && draft.disabled(node, 6, cx));
+            draft
+                .editors
+                .get(&1)
+                .expect("places")
+                .0
+                .update(cx, |editor, cx| editor.set_text("0", window, cx));
+            assert!(draft.disabled(node, 2, cx) && draft.disabled(node, 3, cx));
+        });
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-GDD-STRING-FLAG-4");
+        paint(window);
+        for (count, expected) in [
+            ("2.5", Some("whole number")),
+            ("-1", Some("negative")),
+            ("9223372036854775807", Some("limit")),
+            ("3", None),
+        ] {
+            item.update_in(window, |item, window, cx| {
+                let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                    panic!("Format Number")
+                };
+                let draft = form.string_draft.as_ref().expect("draft");
+                draft
+                    .editors
+                    .get(&1)
+                    .expect("places")
+                    .0
+                    .update(cx, |editor, cx| {
+                        editor.set_text(count.to_owned(), window, cx)
+                    });
+            });
+            click(window, "GRAPHITE-GDD-APPLY-STRING");
+            window.run_until_parked();
+            paint(window);
+            if let Some(expected) = expected {
+                item.read_with(window, |item, cx| {
+                    assert!(
+                        item.copy_feedback
+                            .as_ref()
+                            .is_some_and(|(message, _)| message.contains(expected))
+                    );
+                    assert!(Arc::ptr_eq(&baseline, &item.model.read(cx).revision));
+                    assert!(!item.is_dirty(cx));
+                });
+            }
+        }
+        click(window, "GRAPHITE-GDD-PREVIEW-STRING");
+        window.run_until_parked();
+        item.read_with(window, |item, cx| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            let NodeOutputPreview::ReadyText(text) = &form.output_preview else {
+                panic!("formatted output")
+            };
+            assert_eq!(text, r#""12,345.500""#);
+            assert!(item.is_dirty(cx));
+        });
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
     #[gpui::test]
     async fn at_gra_node_186_workspace_corrects_an_invalid_repeat_count(cx: &mut TestAppContext) {
         use graphite_graph_craft::document::{
@@ -27118,28 +27509,8 @@ pub(crate) mod tests {
             ..Default::default()
         })
         .await;
-        let (workspace, window) = native_workspace(cx).await;
-        let filesystem = workspace.read_with(window, |workspace, cx| {
-            workspace.project().read(cx).fs().clone()
-        });
         let path = PathBuf::from("/project/f-text-repeat.gdd.zip");
-        filesystem
-            .write(&path, &original)
-            .await
-            .expect("save source");
-        window.run_until_parked();
-        let item = workspace
-            .update_in(window, |workspace, window, cx| {
-                workspace.open_abs_path(path.clone(), Default::default(), window, cx)
-            })
-            .await
-            .expect("open source")
-            .downcast::<GraphiteDocumentItem>()
-            .expect("Graphite Inspector");
-        choose_copy_node(window, "GRAPHITE-GDD-NODE-COPY-ITEM-0");
-        click(window, "GRAPHITE-GDD-EDIT-WORKING-COPY");
-        window.run_until_parked();
-        paint(window);
+        let (item, filesystem, window) = open_string_draft(cx, &path, &original).await;
         let baseline = item.read_with(window, |item, cx| item.model.read(cx).revision.clone());
 
         paint(window);

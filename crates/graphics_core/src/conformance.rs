@@ -410,6 +410,105 @@ fn at_gra_node_182_190_nc23_split_and_join_list_boundaries() {
 }
 
 #[test]
+fn at_gra_node_175_177_nc23_formats_text_with_original_properties() {
+    use crate::evaluate::StringOperation;
+    use graphite_graph_craft::document::{
+        DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+    };
+    use graphite_std::text_nodes::{StringCapitalization::*, format_number, string_capitalization};
+    let text = |s: &str| NodeInput::value(TaggedValue::String(s.into()), false);
+    let flag = |v| NodeInput::value(TaggedValue::Bool(v), false);
+    let integer = |v| NodeInput::value(TaggedValue::Integer(v), false);
+    let number = |v| NodeInput::value(TaggedValue::Number(v), false);
+    let evaluate = |identifier, inputs| {
+        let node = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(identifier),
+            inputs,
+            ..Default::default()
+        };
+        let operation = StringOperation::from_node(&node).expect("pinned identifier");
+        futures::executor::block_on(operation.evaluate(&node, 64))
+    };
+    for (value, places, fixed, grouping, threshold, expected) in [
+        (-12345.5, 3, true, true, true, "-12_345,500"),
+        (1234., 2, false, true, true, "1234"),
+        (1234., 2, true, true, false, "1_234,00"),
+        (10000., 0, true, true, true, "10_000"),
+        (12345.5, 5, false, false, false, "12345,5"),
+    ] {
+        assert_eq!(
+            evaluate(
+                format_number::IDENTIFIER,
+                vec![
+                    number(value),
+                    integer(places),
+                    text(","),
+                    flag(fixed),
+                    flag(grouping),
+                    text("_"),
+                    flag(threshold)
+                ]
+            ),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for (value, places) in [(0., -1), (1., 65), (1., i64::MAX), (f64::INFINITY, 2)] {
+        assert!(
+            evaluate(
+                format_number::IDENTIFIER,
+                vec![
+                    number(value),
+                    integer(places),
+                    text("."),
+                    flag(true),
+                    flag(false),
+                    text(","),
+                    flag(false)
+                ]
+            )
+            .is_err()
+        );
+    }
+    for (value, style, enabled, joiner, expected) in [
+        ("MIX_ed", LowerCase, true, "-", "mix_ed"),
+        ("straße", UpperCase, true, "_", "STRASSE"),
+        ("hello world", CapitalCase, true, "_", "Hello_World"),
+        (
+            "on the origin of species",
+            HeadlineCase,
+            true,
+            "-",
+            "On-the-Origin-of-Species",
+        ),
+        ("hello WORLD", SentenceCase, true, " ", "Hello world"),
+        ("hello world", CamelCase, true, "", "helloWorld"),
+        ("hello_world", CapitalCase, false, "-", "Hello_World"),
+    ] {
+        assert_eq!(
+            evaluate(
+                string_capitalization::IDENTIFIER,
+                vec![
+                    text(value),
+                    NodeInput::value(TaggedValue::StringCapitalization(style), false),
+                    flag(enabled),
+                    text(joiner)
+                ]
+            ),
+            Ok(TaggedValue::String(expected.into()))
+        );
+    }
+    for style in [NodeInput::node(NodeId(7), 0), text("UpperCase")] {
+        assert!(
+            evaluate(
+                string_capitalization::IDENTIFIER,
+                vec![text("example"), style, flag(false), text("")]
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn at_gra_node_181_184_185_186_187_189_192_193_nc23_string_operations() {
     use crate::evaluate::StringOperation;
     use graphite_graph_craft::document::{

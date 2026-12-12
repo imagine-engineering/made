@@ -7071,6 +7071,7 @@ impl From<TaggedValue> for GddStringOutput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GddStringValue {
+    Capitalization(graphite_std::text_nodes::StringCapitalization),
     StringList(Option<NodeId>),
     Integer(i64),
     Number(f64),
@@ -7094,6 +7095,7 @@ impl GddStringInput {
             GddStringValue::StringList(None) | GddStringValue::DefaultText => {
                 return NodeInput::type_default(graphite_core_types::list!(String), self.exposed);
             }
+            GddStringValue::Capitalization(value) => TaggedValue::StringCapitalization(*value),
             GddStringValue::Integer(value) => TaggedValue::Integer(*value),
             GddStringValue::Number(value) => TaggedValue::Number(*value),
             GddStringValue::Text(value) => TaggedValue::String(value.clone()),
@@ -7173,6 +7175,10 @@ fn string_inputs(document: &DocumentNode) -> Option<Vec<GddStringInput>> {
                 (TaggedValue::Number(_), TaggedValue::Number(value)) if value.is_finite() => {
                     GddStringValue::Number(*value)
                 }
+                (
+                    TaggedValue::StringCapitalization(_),
+                    TaggedValue::StringCapitalization(value),
+                ) => GddStringValue::Capitalization(*value),
                 (TaggedValue::Bool(_), TaggedValue::Bool(value)) => GddStringValue::Flag(*value),
                 _ => return None,
             };
@@ -7706,6 +7712,10 @@ impl GddGraphNode {
                 self.string_inputs.first().map(|input| &input.value),
                 Some(GddStringValue::StringList(None))
             )
+    }
+
+    pub fn is_format_number(&self) -> bool {
+        self.string_operation == Some(crate::evaluate::StringOperation::FormatNumber)
     }
 
     pub fn can_preview_string_output(&self) -> bool {
@@ -20647,7 +20657,7 @@ impl InspectedGddV1 {
                     .map_err(GddArchiveError::InvalidGraphStringInput)?,
                 GddStringValue::Number(value) if !value.is_finite() => {
                     return Err(GddArchiveError::InvalidGraphStringInput(
-                        "Use a finite fallback number.",
+                        "Use a finite number.",
                     ));
                 }
                 _ => {}
@@ -20672,6 +20682,10 @@ impl InspectedGddV1 {
                         | (
                             GddStringValue::StringList(None),
                             GddStringValue::StringList(Some(_))
+                        )
+                        | (
+                            GddStringValue::Capitalization(_),
+                            GddStringValue::Capitalization(_)
                         )
                         | (GddStringValue::Integer(_), GddStringValue::Integer(_))
                         | (GddStringValue::Number(_), GddStringValue::Number(_))
@@ -45797,6 +45811,31 @@ mod tests {
                     string_truncate::IDENTIFIER,
                     vec![Text("👩‍💻界π".into()), Integer(2), Text("…".into())],
                     TaggedValue::String("👩‍💻…".into()),
+                ),
+                (
+                    graphite_std::text_nodes::format_number::IDENTIFIER,
+                    vec![
+                        Number(-12345.5),
+                        Integer(3),
+                        Text(",".into()),
+                        Flag(true),
+                        Flag(true),
+                        Text("_".into()),
+                        Flag(true),
+                    ],
+                    TaggedValue::String("-12_345,500".into()),
+                ),
+                (
+                    graphite_std::text_nodes::string_capitalization::IDENTIFIER,
+                    vec![
+                        Text("hello world".into()),
+                        GddStringValue::Capitalization(
+                            graphite_std::text_nodes::StringCapitalization::CamelCase,
+                        ),
+                        Flag(true),
+                        Text("-".into()),
+                    ],
+                    TaggedValue::String("hello-World".into()),
                 ),
                 (
                     string_to_number::IDENTIFIER,

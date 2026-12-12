@@ -2344,6 +2344,130 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_175_177_1_checks_number_and_capitalization_properties() {
+        use graphite_std::text_nodes::{
+            StringCapitalization, format_number, string_capitalization,
+        };
+        for (identifier, name, properties) in [
+            (
+                format_number::IDENTIFIER,
+                "text_nodes::FormatNumberNode",
+                "format_number_properties",
+            ),
+            (
+                string_capitalization::IDENTIFIER,
+                "text_nodes::StringCapitalizationNode",
+                "string_capitalization_properties",
+            ),
+        ] {
+            assert_eq!(identifier.as_str(), name);
+            let metadata = registered_node(name).expect("registered node").metadata;
+            assert_eq!(metadata.properties, Some(properties));
+            assert!(
+                metadata.context_features.is_empty() && !metadata.inject_scope && !metadata.memoize
+            );
+            for (index, field) in metadata.fields.iter().enumerate() {
+                assert!(!field.hidden && !field.exposed && !field.multiline);
+                assert!(matches!(
+                    field.widget_override,
+                    RegistryWidgetOverride::None
+                ));
+                assert_eq!(
+                    field.number_hard_min,
+                    (identifier == format_number::IDENTIFIER && index == 1).then_some(0.)
+                );
+                assert_eq!(field.number_hard_max, None);
+            }
+        }
+        let text = |s: &str| NodeInput::value(TaggedValue::String(s.into()), false);
+        let flag = |v| NodeInput::value(TaggedValue::Bool(v), false);
+        check_registered_proto_node(
+            format_number::IDENTIFIER,
+            "Format Number",
+            "Text",
+            &[
+                "Number",
+                "Decimal Places",
+                "Decimal Separator",
+                "Fixed Decimals",
+                "Use Thousands Separator",
+                "Thousands Separator",
+                "Start at 10,000",
+            ],
+            &[
+                ranked_signature(
+                    [
+                        item!(f64),
+                        item!(i64),
+                        item!(String),
+                        item!(bool),
+                        item!(bool),
+                        item!(String),
+                        item!(bool),
+                    ],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [
+                        list!(f64),
+                        list!(i64),
+                        list!(String),
+                        list!(bool),
+                        list!(bool),
+                        list!(String),
+                        list!(bool),
+                    ],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[
+                NodeInput::value(TaggedValue::Number(0.), true),
+                NodeInput::value(TaggedValue::Integer(2), false),
+                text("."),
+                flag(true),
+                flag(false),
+                text(","),
+                flag(false),
+            ],
+        );
+        check_registered_proto_node(
+            string_capitalization::IDENTIFIER,
+            "String Capitalization",
+            "Text",
+            &["String", "Capitalization", "Use Joiner", "Joiner"],
+            &[
+                ranked_signature(
+                    [
+                        item!(String),
+                        item!(StringCapitalization),
+                        item!(bool),
+                        item!(String),
+                    ],
+                    concrete!(Item<String>),
+                ),
+                ranked_signature(
+                    [
+                        list!(String),
+                        list!(StringCapitalization),
+                        list!(bool),
+                        list!(String),
+                    ],
+                    concrete!(List<String>),
+                ),
+            ],
+            &[
+                NodeInput::value(TaggedValue::String(String::new()), true),
+                NodeInput::value(
+                    TaggedValue::StringCapitalization(StringCapitalization::LowerCase),
+                    false,
+                ),
+                flag(false),
+                text(""),
+            ],
+        );
+    }
+
+    #[test]
     fn at_gra_node_182_190_1_checks_string_list_boundaries() {
         use graphite_std::text_nodes::{string_join, string_split};
         let text =
