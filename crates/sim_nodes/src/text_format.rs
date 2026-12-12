@@ -538,7 +538,7 @@ fn json_repr(value: &Value, ascii_only: bool) -> Result<String, NativeTextFormat
     })
 }
 
-fn quoted(value: &str, ascii_only: bool) -> String {
+pub(crate) fn quoted(value: &str, ascii_only: bool) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {
         '"'
     } else {

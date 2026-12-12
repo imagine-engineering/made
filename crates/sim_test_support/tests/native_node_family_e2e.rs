@@ -8596,6 +8596,207 @@ fn task679_color_picker_matches_pinned_source_and_cancellation() -> Result<(), B
     Ok(())
 }
 
+fn numeric_fixture_value(value: &Value) -> Result<NativeValue, Box<dyn Error>> {
+    let value = match value {
+        Value::Bool(value) => NativePrimitive::Boolean(*value),
+        Value::String(value) => NativePrimitive::String(value.clone()),
+        Value::Number(number) => {
+            if let Some(value) = number.as_i64() {
+                NativePrimitive::Integer(value)
+            } else if let Some(value) = number.as_u64() {
+                NativePrimitive::UnsignedInteger(value)
+            } else {
+                NativePrimitive::Number(number.as_f64().ok_or("invalid numeric fixture")?)
+            }
+        }
+        _ => return Err("expected a primitive utility fixture".into()),
+    };
+    Ok(NativeValue::Primitive { value })
+}
+
+#[test]
+fn task679_numeric_utilities_match_pinned_source_and_cancellation() -> Result<(), Box<dyn Error>> {
+    let source_bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/numeric-utilities-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(source_bytes)),
+        "8a6d9d4f588f09d9171035f2b119c3ec3655950e96c43b7002bf317bc2b8ca1d"
+    );
+    let source: Value = serde_json::from_slice(source_bytes)?;
+    verify_numeric_source(&generated_native_node_registry_projection(None)?, &source)?;
+    let provider = Arc::new(NativeDiffusionFixture::checked_in());
+    verify_numeric_source(
+        &generated_native_node_registry_projection(Some(provider))?,
+        &source,
+    )
+}
+
+fn verify_numeric_source(
+    registry: &sim_runtime::NativeNodeRegistry,
+    source: &Value,
+) -> Result<(), Box<dyn Error>> {
+    let (_, authority) = CpuWorkspaceAuthority::create_backend(1)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67903));
+    let generation = NativeHandleStoreGeneration::with_capacities(1, 1)?;
+    let store = generation.handle_store_for_attempt(attempt);
+    for (name, count) in [("ComfyNumberConvert", 33), ("ResolutionSelector", 56)] {
+        let node = registry.node(name).ok_or("missing utility binding")?;
+        let descriptor = registry
+            .descriptor(name)
+            .ok_or("missing utility descriptor")?;
+        descriptor.validate_exact_schema_v2()?;
+        assert_eq!(
+            descriptor.cache,
+            sim_nodes::NativeCachePolicy::InputIdentity
+        );
+        assert_eq!(descriptor.effect, sim_nodes::NativeEffectClass::Pure);
+        assert!(!descriptor.output_node);
+        let context = |cancellation| {
+            Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+                PromptId(Uuid::from_u128(0x67904)),
+                attempt,
+                NodeId(name.to_owned()),
+                cancellation,
+                authority.authorize_workspace(0)?,
+                store.clone(),
+            )?)
+        };
+        let inputs = |case: &Value| {
+            descriptor
+                .inputs
+                .iter()
+                .map(|input| {
+                    Ok((
+                        input.name.clone(),
+                        numeric_fixture_value(&case[&input.name])?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()
+        };
+        let cases = source[name].as_array().ok_or("missing numeric cases")?;
+        assert_eq!(cases.len(), count);
+        if name == "ResolutionSelector" {
+            let ratio = descriptor
+                .source_schema
+                .as_ref()
+                .and_then(|schema| schema.inputs.first())
+                .ok_or("missing ratio schema")?;
+            let labels = cases
+                .iter()
+                .step_by(7)
+                .map(|case| sim_nodes::NativeSchemaValue::String {
+                    value: case["aspect_ratio"]
+                        .as_str()
+                        .expect("ratio label")
+                        .to_owned(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ratio.choices, labels);
+            assert_eq!(ratio.default.as_ref(), labels.first());
+        }
+        for case in cases {
+            let result =
+                smol::block_on(node.execute(context(CancellationToken::default())?, inputs(case)?));
+            if let Some(expected) = case["error"].as_str() {
+                let failure = result.expect_err("malformed numeric input");
+                assert_eq!(failure.message, expected, "{case}");
+                assert_eq!(failure.kind, NativeNodeFailureKind::Failure);
+                continue;
+            }
+            let NativeNodeOutcome::Values {
+                outputs,
+                ui,
+                effects,
+            } = result?
+            else {
+                return Err("utility produced no values".into());
+            };
+            let expected = case["outputs"]
+                .as_array()
+                .ok_or("missing utility outputs")?
+                .iter()
+                .map(numeric_fixture_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(outputs, expected, "{case}");
+            if let Some(NativeValue::Primitive {
+                value: NativePrimitive::Number(number),
+            }) = outputs.first()
+            {
+                assert_eq!(
+                    number.to_bits(),
+                    case["outputs"][0]
+                        .as_f64()
+                        .ok_or("missing FLOAT")?
+                        .to_bits()
+                );
+            }
+            assert!(ui.is_none() && effects.is_empty());
+        }
+        let invalid = if name == "ResolutionSelector" {
+            vec![
+                json!({"aspect_ratio":"1:1", "megapixels":1.0, "multiple":8}),
+                json!({"aspect_ratio":"1:1 (Square)", "megapixels":16.01, "multiple":8}),
+                json!({"aspect_ratio":"1:1 (Square)", "megapixels":0.09, "multiple":8}),
+                json!({"aspect_ratio":"1:1 (Square)", "megapixels":1.0, "multiple":7}),
+                json!({"aspect_ratio":"1:1 (Square)", "megapixels":1.0, "multiple":129}),
+            ]
+        } else {
+            vec![
+                json!({"value":"18446744073709551616"}),
+                json!({"value":"-9223372036854775809"}),
+                json!({"value":"1e40"}),
+                json!({"value":"\n".repeat(600_000) + "abc"}),
+            ]
+        };
+        for case in invalid {
+            let failure = smol::block_on(
+                node.execute(context(CancellationToken::default())?, inputs(&case)?),
+            )
+            .expect_err("out of range native input");
+            failure.validate()?;
+            assert_eq!(failure.code, "invalid_node_inputs");
+        }
+        let cancellation = CancellationToken::default();
+        assert!(cancellation.cancel());
+        let failure = smol::block_on(node.execute(
+            context(cancellation)?,
+            inputs(cases.first().ok_or("no cases")?)?,
+        ))
+        .expect_err("cancelled utility");
+        assert_eq!(failure.kind, NativeNodeFailureKind::Interrupted);
+    }
+    Ok(())
+}
+
+#[test]
+fn task679_numeric_workflow_preserves_links_cache_and_png_output() -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/numeric-utilities-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-numeric")?;
+    let plan = compile_generated_native_prompt(submission, None)?;
+    for (target, input, origin, port) in [
+        ("6", "megapixels", "7", 0),
+        ("2", "width", "6", 0),
+        ("2", "height", "6", 1),
+    ] {
+        assert!(matches!(
+            plan.nodes.get(&NodeId::from(target)).and_then(|node| node.inputs.get(input)),
+            Some(InputBinding::Link { source, output_index, .. }) if source == &NodeId::from(origin) && *output_index == port
+        ));
+    }
+    verify_utility_workflow(
+        plan,
+        (768, 512),
+        vec![
+            numeric_fixture_value(&json!(768))?,
+            numeric_fixture_value(&json!(512))?,
+        ],
+    )
+}
+
 #[test]
 fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Result<(), Box<dyn Error>>
 {
@@ -8611,6 +8812,22 @@ fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Resul
         plan.nodes.get(&NodeId::from("2")).and_then(|node| node.inputs.get("width")),
         Some(InputBinding::Link { source, output_index: 0, .. }) if source == &color_node
     ));
+    let expected_color = vec![
+        NativeValue::Primitive {
+            value: NativePrimitive::Integer(32),
+        },
+        NativeValue::Primitive {
+            value: NativePrimitive::String("#000020".to_owned()),
+        },
+    ];
+    verify_utility_workflow(plan, (32, 16), expected_color)
+}
+
+fn verify_utility_workflow(
+    plan: CompiledPlan,
+    dimensions: (u32, u32),
+    expected_values: Vec<NativeValue>,
+) -> Result<(), Box<dyn Error>> {
     let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
     persisted.validate_integrity()?;
 
@@ -8649,14 +8866,6 @@ fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Resul
     let recovered = run(&replacement, &persisted, 0x67912)?;
     assert!(cached.report.cache_hits > first.report.cache_hits);
 
-    let expected_color = vec![
-        NativeValue::Primitive {
-            value: NativePrimitive::Integer(32),
-        },
-        NativeValue::Primitive {
-            value: NativePrimitive::String("#000020".to_owned()),
-        },
-    ];
     let mut first_pngs = Vec::new();
     for (index, execution) in [first, cached, recovered].into_iter().enumerate() {
         assert_eq!(
@@ -8666,8 +8875,8 @@ fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Resul
             execution.report.error
         );
         assert_eq!(
-            execution.report.outputs.get(&color_node),
-            Some(&expected_color)
+            execution.report.outputs.get(&NodeId::from("6")),
+            Some(&expected_values)
         );
         assert_eq!(execution.output_proposals.len(), 2);
         let pngs: Vec<_> = execution
@@ -8677,7 +8886,7 @@ fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Resul
             .collect();
         for png in &pngs {
             let image = sim_media::decode_png(png, PngLimits::default())?;
-            assert_eq!((image.width, image.height), (32, 16));
+            assert_eq!((image.width, image.height), dimensions);
         }
         if index == 0 {
             first_pngs = pngs;

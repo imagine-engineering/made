@@ -949,7 +949,7 @@ impl CatalogNodeSchemaMetadata {
                 extra: schema.extra.clone(),
             })
             .collect();
-        let value = NativeDescriptorSchemaMetadata {
+        let mut value = NativeDescriptorSchemaMetadata {
             node: self.node.clone(),
             inputs: self
                 .inputs
@@ -959,6 +959,22 @@ impl CatalogNodeSchemaMetadata {
             dynamic_inputs: dynamic_inputs.to_vec(),
             outputs,
         };
+        // The catalog preserves enum expressions. Resolve only this pinned definition
+        // so unknown COMBO expressions stay opaque and the catalog remains intact.
+        if self.definition_sha256
+            == "96ccd3a185d475358b83229029ecd6f71dbde87a995522298ba71e1595c7d767"
+            && self.node.feature_id.as_deref() == Some("COMFY-NODE-0545")
+            && let Some(input) = value.inputs.first_mut()
+            && input.name == "aspect_ratio"
+        {
+            input.choices = crate::generated_utilities_01::ASPECT_RATIOS
+                .iter()
+                .map(|(label, _, _)| NativeSchemaValue::String {
+                    value: (*label).to_owned(),
+                })
+                .collect();
+            input.default = input.choices.first().cloned();
+        }
         value.validate()?;
         Ok(value)
     }
