@@ -1,7 +1,7 @@
 use crate::{
     NativeNode, NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext,
     NativeNodeContractError, NativeNodeFailure, NativeNodeOutcome, NativeValue,
-    generated_image_01::{image_binding, input_image},
+    generated_image_01::input_image,
     generated_image_transform_02::{
         bounded_number, bounded_unsigned, check_cancellation, invalid_inputs, publish_image,
         resize_failure, resize_mode,
@@ -25,7 +25,9 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
         (Scale::Pixels, "Scale Image to Total Pixels"),
     ]
     .into_iter()
-    .map(|(node, name)| image_binding(node, name, "image/upscaling", &["IMAGE"], &[]))
+    .map(|(node, name)| {
+        NativeNodeBinding::mapped_pure(node, name, "image/upscaling", &["IMAGE"], &[])
+    })
     .collect()
 }
 

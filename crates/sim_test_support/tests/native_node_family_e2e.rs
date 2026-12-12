@@ -10908,3 +10908,189 @@ fn task605_draw_boxes_matches_pillow_batches_and_clipping() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct SplatCountCase {
+    batch: u64,
+    padded: u64,
+    counts: Option<Vec<u64>>,
+    count: u64,
+    text: String,
+    node_id: String,
+}
+
+impl SplatCountCase {
+    fn payload(
+        &self,
+        backend: &CpuBackend,
+        execution: &ExecutionContext<'_>,
+    ) -> Result<sim_media::NativeSplatPayload, Box<dyn Error>> {
+        let tensor = |shape: &[u64], data: &[f32]| {
+            tensor_from_f32_with_context_exact_native(
+                backend,
+                shape,
+                data,
+                DType::F32,
+                backend.device(),
+                execution,
+            )
+        };
+        let mut scales = Vec::new();
+        let mut rotations = Vec::new();
+        for batch in 0..self.batch {
+            let count = self
+                .counts
+                .as_ref()
+                .and_then(|counts| counts.get(batch as usize))
+                .copied()
+                .unwrap_or(self.padded);
+            for item in 0..self.padded {
+                let active = if item < count { 1.0 } else { 0.0 };
+                scales.extend([active; 3]);
+                rotations.extend([active, 0.0, 0.0, 0.0]);
+            }
+        }
+        let shape = |channels| [self.batch, self.padded, channels];
+        Ok(sim_media::NativeSplatPayload::checked(
+            sdpose_tensor(backend, &shape(3), execution)?,
+            tensor(&shape(3), &scales)?,
+            tensor(&shape(4), &rotations)?,
+            sdpose_tensor(backend, &shape(1), execution)?,
+            sdpose_tensor(backend, &[self.batch, self.padded, 1, 3], execution)?,
+            self.counts.clone(),
+        )?)
+    }
+}
+
+#[derive(Debug, Default)]
+struct RecordedProgress(std::sync::OnceLock<(AttemptId, NodeId, String)>);
+
+impl sim_nodes::NativeProgressSink for RecordedProgress {
+    fn publish(
+        &self,
+        context: &sim_nodes::NativeNodeContext,
+        text: sim_nodes::NativeProgressText,
+    ) -> Result<(), NativeNodeFailure> {
+        self.0
+            .set((
+                context.attempt_id,
+                context.node_id.clone(),
+                text.as_str().to_owned(),
+            ))
+            .map_err(|_| NativeNodeFailure {
+                kind: NativeNodeFailureKind::Failure,
+                code: "duplicate_progress".into(),
+                message: "Expected a single count message".into(),
+                retryable: false,
+            })
+    }
+}
+
+#[test]
+fn task585_splat_count_preserves_active_rows_handles_and_hidden_identity()
+-> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "GetSplatCount";
+    let descriptor = registry
+        .descriptor(name)
+        .ok_or("missing count descriptor")?;
+    descriptor.validate_exact_schema_v2()?;
+    assert_eq!(
+        descriptor.cache,
+        sim_nodes::NativeCachePolicy::InputIdentity
+    );
+    let [input] = descriptor.inputs.as_slice() else {
+        return Err("unexpected splat input schema".into());
+    };
+    assert!(!input.allows_literal && input.required && !input.lazy);
+    assert_eq!(input.cardinality, NativePortCardinality::Mapped);
+    let implementation = registry.node(name).ok_or("missing count node")?;
+    let cases: Vec<SplatCountCase> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-splat-comfy-node-0172/splat-count.json"
+    ))?;
+    assert_eq!(cases.len(), 7);
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(memory_limit)?,
+        &token,
+    );
+    for (ordinal, case) in cases.into_iter().enumerate() {
+        let attempt = AttemptId(Uuid::from_u128(0x58500 + ordinal as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(1, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let value = store.publish(
+            NativeStoredPayload::Splat(Arc::new(case.payload(&backend, &execution)?)),
+            &token,
+        )?;
+        let handle = NativeValue::Handle { value };
+        let inputs = BTreeMap::from([("splat".to_owned(), handle.clone())]);
+        let progress = Arc::new(RecordedProgress::default());
+        let context = |generation, token| {
+            Ok::<_, Box<dyn Error>>(
+                image_test_context(
+                    &case.node_id,
+                    token,
+                    attempt,
+                    &backend,
+                    &authority,
+                    generation,
+                )?
+                .with_progress_sink(progress.clone()),
+            )
+        };
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            smol::block_on(
+                implementation.execute(context(&generation, cancelled)?, inputs.clone())
+            ),
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        let restart = NativeHandleStoreGeneration::new()?;
+        assert!(
+            smol::block_on(
+                implementation.execute(context(&restart, token.clone())?, inputs.clone())
+            )
+            .is_err()
+        );
+        assert!(
+            smol::block_on(
+                implementation.execute(context(&generation, token.clone())?, BTreeMap::new())
+            )
+            .is_err()
+        );
+        assert!(progress.0.get().is_none());
+        let outcome =
+            smol::block_on(implementation.execute(context(&generation, token.clone())?, inputs))?;
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = outcome
+        else {
+            return Err("count failed".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        assert_eq!(
+            outputs,
+            [
+                handle,
+                NativeValue::Primitive {
+                    value: NativePrimitive::UnsignedInteger(case.count)
+                }
+            ]
+        );
+        assert_eq!(
+            progress.0.get(),
+            Some(&(attempt, NodeId(case.node_id), case.text))
+        );
+    }
+    Ok(())
+}

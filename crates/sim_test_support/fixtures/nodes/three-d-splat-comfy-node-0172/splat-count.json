@@ -1,0 +1,72 @@
+[
+  {
+    "batch": 1,
+    "padded": 1,
+    "counts": null,
+    "count": 1,
+    "text": "1 splats",
+    "node_id": "group:206"
+  },
+  {
+    "batch": 4,
+    "padded": 3,
+    "counts": null,
+    "count": 12,
+    "text": "12 splats",
+    "node_id": "group:206"
+  },
+  {
+    "batch": 2,
+    "padded": 7,
+    "counts": [
+      7,
+      7
+    ],
+    "count": 14,
+    "text": "14 splats",
+    "node_id": "group:206"
+  },
+  {
+    "batch": 3,
+    "padded": 5,
+    "counts": [
+      5,
+      2,
+      0
+    ],
+    "count": 7,
+    "text": "7 splats",
+    "node_id": "group:206"
+  },
+  {
+    "batch": 2,
+    "padded": 2,
+    "counts": [
+      0,
+      0
+    ],
+    "count": 0,
+    "text": "0 splats",
+    "node_id": "group:206"
+  },
+  {
+    "batch": 3,
+    "padded": 500,
+    "counts": [
+      350,
+      12,
+      490
+    ],
+    "count": 852,
+    "text": "852 splats",
+    "node_id": "group:206"
+  },
+  {
+    "batch": 3,
+    "padded": 412,
+    "counts": null,
+    "count": 1236,
+    "text": "1,236 splats",
+    "node_id": "group:206"
+  }
+]

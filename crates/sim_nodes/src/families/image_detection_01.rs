@@ -2,7 +2,7 @@ use crate::{
     NativeHandleKind, NativeNode, NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext,
     NativeNodeContractError, NativeNodeFailure, NativeNodeFailureKind, NativeNodeOutcome,
     NativeStoredPayload, NativeValue,
-    generated_image_01::{image_binding, input_image},
+    generated_image_01::input_image,
     generated_image_transform_02::{
         check_cancellation, invalid_inputs, publish_image, required_exact_handle, resolve_tensor,
     },
@@ -15,7 +15,7 @@ pub const NODE_DESCRIPTOR_IDS: &[&str] = &["DrawBBoxes"];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
 
 fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractError> {
-    Ok(vec![image_binding(
+    Ok(vec![NativeNodeBinding::mapped_pure(
         DrawBoxes,
         "Draw BBoxes",
         "image/detection",

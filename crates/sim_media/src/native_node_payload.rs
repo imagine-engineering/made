@@ -1881,7 +1881,7 @@ impl NativeSplatPayload {
 
     pub fn splat_count(&self) -> u64 {
         self.counts.as_deref().map_or_else(
-            || self.positions.descriptor().shape()[1],
+            || self.batch_count() * self.positions.descriptor().shape()[1],
             |counts| counts.iter().copied().sum(),
         )
     }
