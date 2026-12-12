@@ -1,0 +1,197 @@
+{
+  "version": 0.4,
+  "last_node_id": 10,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": "7",
+      "type": "ComfyNumberConvert",
+      "pos": [
+        40,
+        55
+      ],
+      "size": [
+        230,
+        130
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "FLOAT",
+          "type": "FLOAT",
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "INT",
+          "type": "INT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "value"
+        ]
+      },
+      "widgets_values": [
+        "314.125"
+      ]
+    },
+    {
+      "id": "9",
+      "type": "ComfyNumberConvert",
+      "pos": [
+        40,
+        255
+      ],
+      "size": [
+        230,
+        130
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "FLOAT",
+          "type": "FLOAT",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "INT",
+          "type": "INT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "value"
+        ]
+      },
+      "widgets_values": [
+        "-42.5"
+      ]
+    },
+    {
+      "id": "10",
+      "order": 2,
+      "type": "ComfyMathExpression",
+      "pos": [
+        340,
+        125
+      ],
+      "size": [
+        300,
+        190
+      ],
+      "mode": 0,
+      "flags": {},
+      "inputs": [
+        {
+          "name": "values.a",
+          "type": "FLOAT",
+          "link": 1
+        },
+        {
+          "name": "values.b",
+          "type": "FLOAT",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "type": "FLOAT",
+          "name": "FLOAT",
+          "links": [
+            3
+          ]
+        },
+        {
+          "type": "INT",
+          "name": "INT",
+          "links": []
+        },
+        {
+          "type": "BOOLEAN",
+          "name": "BOOL",
+          "links": []
+        }
+      ],
+      "properties": {
+        "widget_input_names": [
+          "expression"
+        ]
+      },
+      "widgets_values": [
+        "sum(values)"
+      ]
+    },
+    {
+      "id": "8",
+      "type": "PreviewAny",
+      "pos": [
+        720,
+        125
+      ],
+      "size": [
+        340,
+        155
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {},
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [
+      1,
+      "7",
+      0,
+      "10",
+      0,
+      "FLOAT"
+    ],
+    [
+      2,
+      "9",
+      0,
+      "10",
+      1,
+      "FLOAT"
+    ],
+    [
+      3,
+      "10",
+      0,
+      "8",
+      0,
+      "FLOAT"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {}
+}

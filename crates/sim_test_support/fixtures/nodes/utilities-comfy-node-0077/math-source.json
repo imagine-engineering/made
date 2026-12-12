@@ -1,0 +1,586 @@
+{
+  "inputs": {
+    "a": -7,
+    "b": 2,
+    "c": true,
+    "z": 0.125
+  },
+  "cases": [
+    {
+      "expression": "a + b",
+      "result": [
+        -5.0,
+        -5,
+        true
+      ]
+    },
+    {
+      "expression": "-a ** b",
+      "result": [
+        -49.0,
+        -49,
+        true
+      ]
+    },
+    {
+      "expression": "2 ** 3 ** 2",
+      "result": [
+        512.0,
+        512,
+        true
+      ]
+    },
+    {
+      "expression": "a / b",
+      "result": [
+        -3.5,
+        -3,
+        true
+      ]
+    },
+    {
+      "expression": "a // b",
+      "result": [
+        -4.0,
+        -4,
+        true
+      ]
+    },
+    {
+      "expression": "a % b",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "b % a",
+      "result": [
+        -5.0,
+        -5,
+        true
+      ]
+    },
+    {
+      "expression": "a / -b",
+      "result": [
+        3.5,
+        3,
+        true
+      ]
+    },
+    {
+      "expression": "a * (b + c) - z",
+      "result": [
+        -21.125,
+        -21,
+        true
+      ]
+    },
+    {
+      "expression": "a < b <= b",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "a != b",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "not c",
+      "result": [
+        0.0,
+        0,
+        false
+      ]
+    },
+    {
+      "expression": "c and z",
+      "result": [
+        0.125,
+        0,
+        true
+      ]
+    },
+    {
+      "expression": "a or 1/0",
+      "result": [
+        -7.0,
+        -7,
+        true
+      ]
+    },
+    {
+      "expression": "a if c else 1 / 0",
+      "result": [
+        -7.0,
+        -7,
+        true
+      ]
+    },
+    {
+      "expression": "b in values",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "a not in values",
+      "result": [
+        0.0,
+        0,
+        false
+      ]
+    },
+    {
+      "expression": "sum(values)",
+      "result": [
+        -3.875,
+        -3,
+        true
+      ]
+    },
+    {
+      "expression": "sum(a,b,c,z)",
+      "result": [
+        -3.875,
+        -3,
+        true
+      ]
+    },
+    {
+      "expression": "sum()",
+      "result": [
+        0.0,
+        0,
+        false
+      ]
+    },
+    {
+      "expression": "min(values)",
+      "result": [
+        -7.0,
+        -7,
+        true
+      ]
+    },
+    {
+      "expression": "max(a,b,c)",
+      "result": [
+        2.0,
+        2,
+        true
+      ]
+    },
+    {
+      "expression": "values[0] + values[-1]",
+      "result": [
+        -6.875,
+        -6,
+        true
+      ]
+    },
+    {
+      "expression": "abs(a)",
+      "result": [
+        7.0,
+        7,
+        true
+      ]
+    },
+    {
+      "expression": "round(2.5)",
+      "result": [
+        2.0,
+        2,
+        true
+      ]
+    },
+    {
+      "expression": "round(3.5)",
+      "result": [
+        4.0,
+        4,
+        true
+      ]
+    },
+    {
+      "expression": "round(2.675, 2)",
+      "result": [
+        2.67,
+        2,
+        true
+      ]
+    },
+    {
+      "expression": "round(150, -2)",
+      "result": [
+        200.0,
+        200,
+        true
+      ]
+    },
+    {
+      "expression": "pow(b,-3)",
+      "result": [
+        0.125,
+        0,
+        true
+      ]
+    },
+    {
+      "expression": "sqrt(9)",
+      "result": [
+        3.0,
+        3,
+        true
+      ]
+    },
+    {
+      "expression": "ceil(z)",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "floor(-z)",
+      "result": [
+        -1.0,
+        -1,
+        true
+      ]
+    },
+    {
+      "expression": "log(8, b)",
+      "result": [
+        3.0,
+        3,
+        true
+      ]
+    },
+    {
+      "expression": "log2(8)",
+      "result": [
+        3.0,
+        3,
+        true
+      ]
+    },
+    {
+      "expression": "log10(1000)",
+      "result": [
+        3.0,
+        3,
+        true
+      ]
+    },
+    {
+      "expression": "sin(0)+cos(0)+tan(0)",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "int(-2.9)",
+      "result": [
+        -2.0,
+        -2,
+        true
+      ]
+    },
+    {
+      "expression": "float(c)",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "a & b",
+      "result": [
+        0.0,
+        0,
+        false
+      ]
+    },
+    {
+      "expression": "a | b",
+      "result": [
+        -5.0,
+        -5,
+        true
+      ]
+    },
+    {
+      "expression": "a ^ b",
+      "result": [
+        -5.0,
+        -5,
+        true
+      ]
+    },
+    {
+      "expression": "~b",
+      "result": [
+        -3.0,
+        -3,
+        true
+      ]
+    },
+    {
+      "expression": "b << 3",
+      "result": [
+        16.0,
+        16,
+        true
+      ]
+    },
+    {
+      "expression": "a >> 2",
+      "result": [
+        -2.0,
+        -2,
+        true
+      ]
+    },
+    {
+      "expression": "0x10 + 1_000",
+      "result": [
+        1016.0,
+        1016,
+        true
+      ]
+    },
+    {
+      "expression": "1e-3 + .5",
+      "result": [
+        0.501,
+        0,
+        true
+      ]
+    },
+    {
+      "expression": "True",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "False",
+      "result": [
+        0.0,
+        0,
+        false
+      ]
+    },
+    {
+      "expression": "a == -7 and b != 3",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "pow(1,4000)",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "1 ** 4000000",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": " ( b + 3 ) ",
+      "result": [
+        5.0,
+        5,
+        true
+      ]
+    },
+    {
+      "expression": "a +\n b",
+      "error": "SyntaxError"
+    },
+    {
+      "expression": "(a +\n b)",
+      "result": [
+        -5.0,
+        -5,
+        true
+      ]
+    },
+    {
+      "expression": "missing",
+      "error": "NameNotDefined"
+    },
+    {
+      "expression": "1 / 0",
+      "error": "ZeroDivisionError"
+    },
+    {
+      "expression": "a // 0",
+      "error": "ZeroDivisionError"
+    },
+    {
+      "expression": "b % 0",
+      "error": "ZeroDivisionError"
+    },
+    {
+      "expression": "sqrt(a)",
+      "error": "ValueError"
+    },
+    {
+      "expression": "log(0)",
+      "error": "ValueError"
+    },
+    {
+      "expression": "pow(2,4001)",
+      "error": "ValueError"
+    },
+    {
+      "expression": "2 ** 4000001",
+      "error": "NumberTooHigh"
+    },
+    {
+      "expression": "1e500",
+      "error": "ValueError"
+    },
+    {
+      "expression": "-0.0 == 0",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "-0.0 == 0.0",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "9007199254740993 > 9007199254740992.0",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "9007199254740992.0 < 9007199254740993",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "-1.125 < -1",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "2.5 > 2",
+      "result": [
+        1.0,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "1.0 // 0.1",
+      "result": [
+        9.0,
+        9,
+        true
+      ]
+    },
+    {
+      "expression": "a % -2",
+      "result": [
+        -1.0,
+        -1,
+        true
+      ]
+    },
+    {
+      "expression": "2 << 3",
+      "result": [
+        16.0,
+        16,
+        true
+      ]
+    },
+    {
+      "expression": "round(1.25, 1)",
+      "result": [
+        1.2,
+        1,
+        true
+      ]
+    },
+    {
+      "expression": "values",
+      "error": "ValueError"
+    },
+    {
+      "expression": "values[4]",
+      "error": "IndexError"
+    },
+    {
+      "expression": "sum(b)",
+      "result": [
+        2.0,
+        2,
+        true
+      ]
+    },
+    {
+      "expression": "min()",
+      "error": "TypeError"
+    },
+    {
+      "expression": "  ",
+      "error": "ValueError"
+    },
+    {
+      "expression": "a +",
+      "error": "SyntaxError"
+    },
+    {
+      "expression": "unknown(b)",
+      "error": "FunctionNotDefined"
+    }
+  ]
+}

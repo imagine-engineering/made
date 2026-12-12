@@ -8960,6 +8960,141 @@ fn task679_tensor_previews_match_source_and_reject_foreign_handles() -> Result<(
 }
 
 #[test]
+fn task679_math_matches_pinned_source_and_limits() -> Result<(), Box<dyn Error>> {
+    let bytes = include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/math-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "a18ca1e1072da1ba1f3bf3225b114cf0182fd6f88f109c791f77f885059ca69b"
+    );
+    let fixture: Value = serde_json::from_slice(bytes)?;
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry
+        .node("ComfyMathExpression")
+        .ok_or("missing math node")?;
+    let descriptor = registry
+        .descriptor("ComfyMathExpression")
+        .ok_or("missing math descriptor")?;
+    let [dynamic] = descriptor.dynamic_inputs.as_slice() else {
+        return Err("expected one math input group".into());
+    };
+    assert_eq!((dynamic.minimum_count, dynamic.maximum_count), (1, 26));
+    assert_eq!(dynamic.input.cardinality, NativePortCardinality::Mapped);
+    let (_, authority) = CpuWorkspaceAuthority::create_backend(1)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67955));
+    let generation = NativeHandleStoreGeneration::with_capacities(1, 1)?;
+    let store = generation.handle_store_for_attempt(attempt);
+    let context = |cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67956)),
+            attempt,
+            NodeId::from("10"),
+            cancellation,
+            authority.authorize_workspace(0)?,
+            store.clone(),
+        )?)
+    };
+    let mut inputs = BTreeMap::new();
+    for (name, value) in fixture["inputs"].as_object().ok_or("missing variables")? {
+        inputs.insert(format!("values.{name}"), numeric_fixture_value(value)?);
+    }
+    let cases = fixture["cases"].as_array().ok_or("missing math cases")?;
+    assert_eq!(cases.len(), 80);
+    for case in cases {
+        inputs.insert(
+            "expression".to_owned(),
+            numeric_fixture_value(&case["expression"])?,
+        );
+        let outcome =
+            smol::block_on(node.execute(context(CancellationToken::default())?, inputs.clone()));
+        if case.get("error").is_some() {
+            assert_eq!(
+                outcome
+                    .expect_err(&format!("invalid expression {case}"))
+                    .code,
+                "invalid_node_inputs",
+                "{case}"
+            );
+            continue;
+        }
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = outcome.map_err(|error| format!("{case}: {error}"))?
+        else {
+            return Err("unexpected math outcome".into());
+        };
+        let expected = case["result"]
+            .as_array()
+            .ok_or("missing math result")?
+            .iter()
+            .map(numeric_fixture_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(outputs, expected, "{case}");
+        assert!(ui.is_none() && effects.is_empty());
+    }
+    for expression in [
+        "a.real".to_owned(),
+        "other(a)".to_owned(),
+        "a; b".to_owned(),
+        "a+".repeat(80) + "b",
+        "a".repeat(16_385),
+        "2 ** 10000".to_owned(),
+        "2 << 128".to_owned(),
+    ] {
+        inputs.insert(
+            "expression".to_owned(),
+            numeric_fixture_value(&json!(expression))?,
+        );
+        let error =
+            smol::block_on(node.execute(context(CancellationToken::default())?, inputs.clone()))
+                .expect_err("unsupported expression");
+        assert_eq!(error.code, "invalid_node_inputs");
+    }
+    let cancelled = CancellationToken::default();
+    assert!(cancelled.cancel());
+    let error =
+        smol::block_on(node.execute(context(cancelled)?, inputs)).expect_err("cancelled math");
+    assert_eq!(error.kind, NativeNodeFailureKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn task679_math_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/math-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-math")?;
+    let plan = compile_generated_native_prompt(submission.clone(), None)?;
+    verify_preview_plan(
+        plan,
+        json!({"text":["271.625"]}),
+        numeric_fixture_value(&json!("271.625"))?,
+    )?;
+    let mut mapped = submission;
+    let node = mapped
+        .prompt
+        .0
+        .get_mut(&NodeId::from("10"))
+        .ok_or("missing math")?;
+    node.inputs.insert("values.a".to_owned(), json!([1, 2, 3]));
+    node.inputs.insert("values.b".to_owned(), json!([100]));
+    let plan = compile_generated_native_prompt(mapped, None)?;
+    verify_preview_plan(
+        plan,
+        json!([{"text":["101.0"]},{"text":["102.0"]},{"text":["103.0"]}]),
+        NativeValue::List {
+            values: ["101.0", "102.0", "103.0"]
+                .into_iter()
+                .map(|text| numeric_fixture_value(&json!(text)))
+                .collect::<Result<_, _>>()?,
+        },
+    )
+}
+
+#[test]
 fn task679_create_list_matches_source_and_enforces_port_bounds() -> Result<(), Box<dyn Error>> {
     let bytes =
         include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/create-list-source.json");

@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "ColorToRGBInt",
+    "ComfyMathExpression",
     "ComfyNumberConvert",
     "CreateList",
     "CurveEditor",
@@ -40,6 +41,7 @@ pub(crate) const ASPECT_RATIOS: &[(&str, f64, f64)] = &[
 #[derive(Clone, Copy, Debug)]
 enum Utility {
     ColorPicker,
+    MathExpression,
     NumberConvert,
     CreateList,
     CurveEditor,
@@ -51,6 +53,7 @@ enum Utility {
 fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractError> {
     [
         Utility::ColorPicker,
+        Utility::MathExpression,
         Utility::NumberConvert,
         Utility::CreateList,
         Utility::CurveEditor,
@@ -68,6 +71,18 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
         .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
     let (input_names, output_names, aliases): (&[&str], &[&str], &[&str]) = match node {
         Utility::ColorPicker => (&["color"], &["rgb_int", "hex"], &[]),
+        Utility::MathExpression => (
+            &["expression"],
+            &["FLOAT", "INT", "BOOL"],
+            &[
+                "expression",
+                "formula",
+                "calculate",
+                "calculator",
+                "eval",
+                "math",
+            ],
+        ),
         Utility::NumberConvert => (
             &["value"],
             &["FLOAT", "INT"],
@@ -135,7 +150,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 required: source.requirement == NativeInputRequirement::Required,
                 hidden: false,
                 lazy: false,
-                cardinality: if matches!(node, Utility::PreviewAny) {
+                cardinality: if matches!(node, Utility::PreviewAny | Utility::MathExpression) {
                     NativePortCardinality::Mapped
                 } else {
                     NativePortCardinality::Scalar
@@ -162,8 +177,12 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                     required: true,
                     hidden: false,
                     lazy: false,
-                    cardinality: NativePortCardinality::List,
-                    allows_literal: false,
+                    cardinality: if matches!(node, Utility::MathExpression) {
+                        NativePortCardinality::Mapped
+                    } else {
+                        NativePortCardinality::List
+                    },
+                    allows_literal: matches!(node, Utility::MathExpression),
                 },
             })
         })
@@ -226,6 +245,7 @@ impl NativeNode for Utility {
     fn class_type(&self) -> &str {
         match self {
             Self::ColorPicker => "ColorToRGBInt",
+            Self::MathExpression => "ComfyMathExpression",
             Self::NumberConvert => "ComfyNumberConvert",
             Self::CreateList => "CreateList",
             Self::CurveEditor => "CurveEditor",
@@ -238,6 +258,7 @@ impl NativeNode for Utility {
     fn implementation_version(&self) -> &str {
         match self {
             Self::ColorPicker => "source-61e37fc0-v1",
+            Self::MathExpression => "source-b117db3e-v1",
             Self::NumberConvert => "source-3249f74c-v1",
             Self::CreateList => "source-d27a5381-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
@@ -278,6 +299,7 @@ impl Utility {
         };
         let outputs = match self {
             Self::CreateList => return create_list(context, inputs),
+            Self::MathExpression => return crate::math_expression::execute(context, inputs),
             Self::ImageHistogram => return image_histogram(context, inputs),
             Self::PreviewAny => return preview_any(context, inputs),
             Self::CurveEditor => return curve_editor(inputs),
@@ -536,7 +558,7 @@ fn image_histogram(
     })
 }
 
-fn interrupted(name: &str) -> NativeNodeFailure {
+pub(crate) fn interrupted(name: &str) -> NativeNodeFailure {
     NativeNodeFailure {
         code: "execution_interrupted".to_owned(),
         message: format!("{name} execution was interrupted"),
@@ -573,7 +595,9 @@ fn resolution(
     }))
 }
 
-fn convert_number(input: NativePrimitive) -> Result<[NativePrimitive; 2], NativeNodeFailure> {
+pub(crate) fn convert_number(
+    input: NativePrimitive,
+) -> Result<[NativePrimitive; 2], NativeNodeFailure> {
     let (number, integer) = match input {
         NativePrimitive::Boolean(value) => {
             (f64::from(value), NativePrimitive::Integer(i64::from(value)))
@@ -668,7 +692,7 @@ fn truncated_integer(number: f64) -> Result<NativePrimitive, NativeNodeFailure> 
     }
 }
 
-fn invalid(message: impl Into<String>) -> NativeNodeFailure {
+pub(crate) fn invalid(message: impl Into<String>) -> NativeNodeFailure {
     NativeNodeFailure {
         code: "invalid_node_inputs".to_owned(),
         message: message.into(),

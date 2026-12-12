@@ -1,5 +1,6 @@
 pub mod descriptor;
 pub mod execution;
+mod math_expression;
 pub mod object_info;
 pub mod provider_contracts;
 pub mod registry_generator;

@@ -959,6 +959,16 @@ impl CatalogNodeSchemaMetadata {
             dynamic_inputs: dynamic_inputs.to_vec(),
             outputs,
         };
+        // Autogrow names are qualified by their input group on the prompt wire.
+        if self.definition_sha256
+            == "1b00132e2b0ab32d3ccc31fc31af5e4f6054b17cb023570ffa8c639dd0df760a"
+            && self.node.feature_id.as_deref() == Some("COMFY-NODE-0083")
+            && let [dynamic] = value.dynamic_inputs.as_mut_slice()
+        {
+            for name in &mut dynamic.names {
+                name.insert_str(0, "values.");
+            }
+        }
         // The catalog omits TemplatePrefix defaults and the enclosing Autogrow group.
         if self.definition_sha256
             == "a563dd2ebfe932b78b30940c7930b21d1b603ff5fca6e04cbb2756d50bb46c79"
