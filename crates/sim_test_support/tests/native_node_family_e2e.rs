@@ -11507,3 +11507,224 @@ fn task585_splat_merge_validates_dynamic_inputs_on_compile_and_restore()
     }
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct SplatTransformCase {
+    source: SplatBatch,
+    translate: [f64; 3],
+    rotate: [f64; 3],
+    scale: [f64; 3],
+    output: SplatBatch,
+    covariance: Vec<f32>,
+}
+
+impl SplatTransformCase {
+    fn compare(
+        &self,
+        actual: &sim_media::NativeSplatPayload,
+        backend: &CpuBackend,
+        execution: &ExecutionContext<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            actual.positions().descriptor().shape(),
+            &[self.output.batch, self.output.width, 3]
+        );
+        for batch in 0..usize::try_from(self.output.batch)? {
+            let expected = self
+                .output
+                .counts
+                .as_ref()
+                .map_or(Some(self.output.width), |counts| counts.get(batch).copied());
+            assert_eq!(actual.active_splat_count(batch), expected);
+        }
+        let read = |tensor| tensor_to_f32_with_context_exact_native(backend, tensor, execution);
+        let [positions, scales, rotations, opacity, harmonics] = &self.output.fields;
+        let near = |left: &[f32], right: &[f32]| {
+            assert_eq!(left.len(), right.len());
+            for (value, expected) in left.iter().zip(right) {
+                assert!(
+                    (value - expected).abs() <= 2e-6 + 2e-5 * expected.abs(),
+                    "{value} != {expected} for scale {:?}",
+                    self.scale
+                );
+            }
+        };
+        near(&read(actual.positions())?, positions);
+        assert_eq!(&read(actual.opacity())?, opacity);
+        assert_eq!(&read(actual.spherical_harmonics())?, harmonics);
+        let radii = read(actual.scales())?;
+        let quaternions = read(actual.rotations())?;
+        near(&radii, scales);
+        if self.scale[0] == self.scale[1] && self.scale[1] == self.scale[2] {
+            near(&quaternions, rotations);
+        }
+        // Eigenvectors are sign-ambiguous. Compare the actual ellipsoid, including off-diagonal terms.
+        assert_eq!(self.covariance.len(), radii.len() * 3);
+        for ((scale, rotation), expected) in radii
+            .chunks_exact(3)
+            .zip(quaternions.chunks_exact(4))
+            .zip(self.covariance.chunks_exact(9))
+        {
+            let [w, x, y, z]: [f32; 4] = rotation.try_into()?;
+            let axes = [
+                [
+                    1. - 2. * (y * y + z * z),
+                    2. * (x * y + w * z),
+                    2. * (x * z - w * y),
+                ],
+                [
+                    2. * (x * y - w * z),
+                    1. - 2. * (x * x + z * z),
+                    2. * (y * z + w * x),
+                ],
+                [
+                    2. * (x * z + w * y),
+                    2. * (y * z - w * x),
+                    1. - 2. * (x * x + y * y),
+                ],
+            ];
+            let mut covariance = [0.; 9];
+            for (axis, radius) in axes.into_iter().zip(scale) {
+                for (product, accumulator) in axis
+                    .into_iter()
+                    .flat_map(|a| axis.map(move |b| a * b))
+                    .zip(&mut covariance)
+                {
+                    *accumulator += product * radius * radius;
+                }
+            }
+            // Quaternion rounding mixes a few ulps of the largest squared radius into each matrix entry.
+            let largest = scale.iter().copied().fold(0.0_f32, f32::max);
+            let tolerance = 8.0 * f32::EPSILON * largest.powi(2);
+            for (value, reference) in covariance.iter().zip(expected) {
+                assert!(
+                    (value - reference).abs() <= tolerance,
+                    "covariance {value} differs from {reference} by more than {tolerance}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn task585_splat_transforms_preserve_anisotropic_covariance_and_padded_batches()
+-> Result<(), Box<dyn Error>> {
+    let registry = generated_native_node_registry_projection(None)?;
+    let name = "TransformSplat";
+    let descriptor = registry.descriptor(name).ok_or("missing TransformSplat")?;
+    descriptor.validate_exact_schema_v2()?;
+    assert_eq!(descriptor.inputs.len(), 10);
+    assert!(
+        descriptor.inputs.iter().all(|port| port.required
+            && !port.lazy
+            && port.allows_literal == (port.name != "splat"))
+    );
+    let implementation = registry.node(name).ok_or("missing transform")?;
+    let cases: Vec<SplatTransformCase> = serde_json::from_slice(include_bytes!(
+        "../fixtures/nodes/three-d-splat-comfy-node-0172/splat-transform.json"
+    ))?;
+    assert_eq!(cases.len(), 7);
+    let memory_limit = 64 * 1024 * 1024;
+    let (backend, authority) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let (other, _) = CpuWorkspaceAuthority::create_backend(memory_limit)?;
+    let backend = Arc::new(backend);
+    let token = CancellationToken::default();
+    let execution = backend.execution_context(
+        StreamId::DEFAULT,
+        authority.authorize_workspace(memory_limit)?,
+        &token,
+    );
+    for (index, case) in cases.into_iter().enumerate() {
+        let source = Arc::new(case.source.materialize(&backend, &execution)?);
+        let transform = |backend, execution| {
+            sim_media::transform_splat(
+                &source,
+                case.translate,
+                case.rotate,
+                case.scale,
+                backend,
+                execution,
+            )
+        };
+        assert!(transform(&other, &execution).is_err());
+        let limited = backend.execution_context(
+            StreamId::DEFAULT,
+            authority.authorize_workspace(16)?,
+            &token,
+        );
+        assert!(transform(&backend, &limited).is_err());
+        assert_eq!(limited.scratch.in_use_bytes(), 0);
+        let attempt = AttemptId(Uuid::from_u128(0x58550 + index as u128));
+        let generation = NativeHandleStoreGeneration::with_capacities(2, memory_limit as usize)?;
+        let store = generation.handle_store_for_attempt(attempt);
+        let handle = store.publish(NativeStoredPayload::Splat(source.clone()), &token)?;
+        let mut inputs =
+            BTreeMap::from([("splat".to_owned(), NativeValue::Handle { value: handle })]);
+        let number = |value| NativeValue::Primitive {
+            value: NativePrimitive::Number(value),
+        };
+        for (name, vector) in [
+            ("translate", case.translate),
+            ("rotate", case.rotate),
+            ("scale", case.scale),
+        ] {
+            for (axis, value) in ["x", "y", "z"].into_iter().zip(vector) {
+                inputs.insert(format!("{name}_{axis}"), number(value));
+            }
+        }
+        let invoke = |inputs, token| -> Result<_, Box<dyn Error>> {
+            let context =
+                image_test_context(name, token, attempt, &backend, &authority, &generation)?;
+            let scratch = context.scratch.clone();
+            let result = smol::block_on(implementation.execute(context, inputs));
+            assert_eq!(scratch.in_use_bytes(), 0);
+            Ok(result)
+        };
+        let cancelled = CancellationToken::default();
+        assert!(cancelled.cancel());
+        assert!(matches!(
+            invoke(inputs.clone(), cancelled)?,
+            Err(NativeNodeFailure {
+                kind: NativeNodeFailureKind::Interrupted,
+                ..
+            })
+        ));
+        for (name, value) in [
+            ("translate_x", 101.),
+            ("rotate_y", f64::NAN),
+            ("scale_z", 0.),
+        ] {
+            let mut invalid = inputs.clone();
+            invalid.insert(name.into(), number(value));
+            assert!(invoke(invalid, token.clone())?.is_err());
+        }
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = invoke(inputs, token.clone())??
+        else {
+            return Err("missing result".into());
+        };
+        assert!(ui.is_none() && effects.is_empty());
+        let [NativeValue::Handle { value }] = outputs.as_slice() else {
+            return Err("missing transform output".into());
+        };
+        let resolved = store.resolve(value, value.handle_type(), &token)?;
+        let NativeStoredPayload::Splat(output) = resolved.as_ref() else {
+            return Err("wrong transform type".into());
+        };
+        assert_eq!(output.opacity().storage_id(), source.opacity().storage_id());
+        assert_eq!(
+            output.spherical_harmonics().storage_id(),
+            source.spherical_harmonics().storage_id()
+        );
+        case.compare(output, &backend, &execution)?;
+        assert_eq!(
+            output.semantic_digest_sha256(),
+            transform(&backend, &execution)?.semantic_digest_sha256()
+        );
+    }
+    Ok(())
+}

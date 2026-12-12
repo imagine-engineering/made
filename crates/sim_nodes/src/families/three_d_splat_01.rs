@@ -2,10 +2,14 @@ use crate::{
     NativeHandleKind, NativeNode, NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext,
     NativeNodeContractError, NativeNodeFailure, NativeNodeOutcome, NativePrimitive,
     NativeStoredPayload, NativeValue,
-    generated_image_transform_02::{check_cancellation, invalid_inputs, required_exact_handle},
+    generated_image_transform_02::{
+        bounded_number, check_cancellation, invalid_inputs, required_exact_handle,
+    },
 };
 use futures::future::BoxFuture;
-use sim_media::{NativeFile3DFormat, merge_splats, splat_from_file, splat_to_file};
+use sim_media::{
+    NativeFile3DFormat, merge_splats, splat_from_file, splat_to_file, transform_splat,
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
@@ -13,6 +17,7 @@ pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "GetSplatCount",
     "MergeSplat",
     "SplatToFile3D",
+    "TransformSplat",
 ];
 pub const NATIVE_NODE_BINDINGS: NativeNodeBindingsFactory = native_node_bindings;
 
@@ -61,6 +66,18 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
             &["model_3d"],
             &["gaussian to ply", "splat to file", "export gaussian"],
         )?,
+        NativeNodeBinding::mapped_pure(
+            SplatNode::Transform,
+            "Transform Splat",
+            "3d/splat",
+            &["splat"],
+            &[
+                "move splat",
+                "rotate splat",
+                "scale splat",
+                "gaussian transform",
+            ],
+        )?,
     ])
 }
 
@@ -69,11 +86,13 @@ enum SplatNode {
     Decode,
     Merge,
     Encode,
+    Transform,
 }
 
 impl NativeNode for SplatNode {
     fn class_type(&self) -> &str {
         match self {
+            Self::Transform => "TransformSplat",
             Self::Count => "GetSplatCount",
             Self::Merge => "MergeSplat",
             Self::Decode => "File3DToSplat",
@@ -155,7 +174,11 @@ impl NativeNode for SplatNode {
                     .map_err(|error| fail(error.to_string()))?;
                 return publish(NativeStoredPayload::Splat(Arc::new(merged)));
             }
-            let expected = if matches!(self, Self::Encode) { 2 } else { 1 };
+            let expected = match self {
+                Self::Transform => 10,
+                Self::Encode => 2,
+                _ => 1,
+            };
             if inputs.len() != expected {
                 return Err(invalid_inputs(format!(
                     "Unexpected inputs to {}",
@@ -191,6 +214,26 @@ impl NativeNode for SplatNode {
             let NativeStoredPayload::Splat(splat) = resolved.as_ref() else {
                 return Err(invalid_inputs("Expected SPLAT storage"));
             };
+            if matches!(self, Self::Transform) {
+                let parameters = |prefix: &str, minimum, maximum| {
+                    let component = |axis| {
+                        let name = format!("{prefix}_{axis}");
+                        bounded_number(inputs.get(&name), &name, minimum, maximum)
+                    };
+                    Ok::<_, NativeNodeFailure>([component("x")?, component("y")?, component("z")?])
+                };
+                let (backend, execution) = compute()?;
+                let payload = transform_splat(
+                    splat,
+                    parameters("translate", -100., 100.)?,
+                    parameters("rotate", -360., 360.)?,
+                    parameters("scale", 0.01, 100.)?,
+                    backend,
+                    &execution,
+                )
+                .map_err(|error| fail(error.to_string()))?;
+                return publish(NativeStoredPayload::Splat(Arc::new(payload)));
+            }
             if matches!(self, Self::Encode) {
                 let Some(NativeValue::Primitive {
                     value: NativePrimitive::String(format),
