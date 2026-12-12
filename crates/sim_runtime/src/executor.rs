@@ -4764,7 +4764,7 @@ impl ExecutionEngine {
                     let outputs = self.run_node(plan, source, state, expansion_depth).await?;
                     inputs.insert(
                         name.clone(),
-                        linked_value(source, *output_index, *mode, &outputs)?,
+                        linked_value(plan, &node, name, source, *output_index, *mode, &outputs)?,
                     );
                 }
                 InputBinding::Link { lazy: true, .. } => {}
@@ -4795,7 +4795,8 @@ impl ExecutionEngine {
                 });
             };
             let outputs = self.run_node(plan, source, state, expansion_depth).await?;
-            inputs.insert(name, linked_value(source, *output_index, *mode, &outputs)?);
+            let value = linked_value(plan, &node, &name, source, *output_index, *mode, &outputs)?;
+            inputs.insert(name, value);
         }
 
         let node_inputs = assemble_structured_inputs(&node.descriptor, &inputs)?;
@@ -5310,12 +5311,15 @@ fn validate_outputs(
 }
 
 fn linked_value(
+    plan: &CompiledPlan,
+    target: &CompiledNode,
+    name: &str,
     source: &NodeId,
     output_index: usize,
     mode: InputMode,
     outputs: &[NativeValue],
 ) -> Result<NativeValue, ExecutionError> {
-    let value =
+    let mut value =
         outputs
             .get(output_index)
             .cloned()
@@ -5323,6 +5327,18 @@ fn linked_value(
                 node: source.clone(),
                 output_index,
             })?;
+    // A Number output may carry an exact integer. Only a declared INT to FLOAT
+    // connection requests a change of representation.
+    if let Some(output) = plan
+        .nodes
+        .get(source)
+        .and_then(|node| node.descriptor.outputs.get(output_index))
+        && output.produced_type
+            == sim_nodes::NativeValueType::Primitive(sim_nodes::NativePrimitiveType::Integer)
+        && let Some((input, _)) = target.resolved_input(name)
+    {
+        crate::prompt_compiler::promote_integer_input(&mut value, &input.accepted_types);
+    }
     if mode == InputMode::List && !matches!(value, NativeValue::List { .. }) {
         Ok(NativeValue::List {
             values: vec![value],

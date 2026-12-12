@@ -37,6 +37,25 @@ pub struct CompiledNode {
     pub unknown: BTreeMap<String, Value>,
 }
 
+impl CompiledNode {
+    pub(crate) fn resolved_input(
+        &self,
+        name: &str,
+    ) -> Option<(
+        sim_nodes::NativeInputDescriptor,
+        Option<sim_nodes::NativeInputSchemaMetadata>,
+    )> {
+        if name.contains('.') {
+            resolve_compiled_structured_input(self, name)
+        } else {
+            Some((
+                resolve_input_descriptor(&self.descriptor, name)?,
+                resolve_input_schema(&self.descriptor, name),
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompiledPlan {
     pub prompt_id: PromptId,
@@ -149,16 +168,9 @@ impl CompiledPlan {
             }
             validate_compiled_structured_inputs(node)?;
             for (name, binding) in &node.inputs {
-                let (input, source_schema) = if name.contains('.') {
-                    resolve_compiled_structured_input(node, name)
-                        .ok_or(PromptCompileError::InvalidCompiledPlan)?
-                } else {
-                    (
-                        resolve_input_descriptor(&node.descriptor, name)
-                            .ok_or(PromptCompileError::InvalidCompiledPlan)?,
-                        resolve_input_schema(&node.descriptor, name),
-                    )
-                };
+                let (input, source_schema) = node
+                    .resolved_input(name)
+                    .ok_or(PromptCompileError::InvalidCompiledPlan)?;
                 match binding {
                     InputBinding::Literal { value } => {
                         value
@@ -1254,6 +1266,29 @@ fn native_literal(
     }
 }
 
+pub(crate) fn promote_integer_input(value: &mut NativeValue, accepted_types: &NativeTypeUnion) {
+    let members = accepted_types.members();
+    if !members.contains(&NativeValueType::Primitive(NativePrimitiveType::Number))
+        || members.contains(&NativeValueType::Primitive(NativePrimitiveType::Integer))
+    {
+        return;
+    }
+    let values = match value {
+        NativeValue::List { values } => values.as_mut_slice(),
+        scalar => std::slice::from_mut(scalar),
+    };
+    for value in values {
+        if let NativeValue::Primitive { value } = value {
+            let number = match value {
+                NativePrimitive::Integer(integer) => *integer as f64,
+                NativePrimitive::UnsignedInteger(integer) => *integer as f64,
+                _ => continue,
+            };
+            *value = NativePrimitive::Number(number);
+        }
+    }
+}
+
 fn native_scalar_literal(value: &Value, accepted_types: &NativeTypeUnion) -> Option<NativeValue> {
     let primitive = match value {
         Value::Null => Some(NativePrimitive::Null),
@@ -1272,18 +1307,9 @@ fn native_scalar_literal(value: &Value, accepted_types: &NativeTypeUnion) -> Opt
         Value::Array(_) | Value::Object(_) => None,
     };
     if let Some(primitive) = primitive {
-        let native = NativeValue::Primitive { value: primitive };
-        if accepted_types.accepts(&native)
-            || accepted_types.members() == [NativeValueType::Any]
-            || matches!(
-                &native,
-                NativeValue::Primitive {
-                    value: NativePrimitive::Integer(_) | NativePrimitive::UnsignedInteger(_)
-                }
-            ) && accepted_types
-                .members()
-                .contains(&NativeValueType::Primitive(NativePrimitiveType::Number))
-        {
+        let mut native = NativeValue::Primitive { value: primitive };
+        promote_integer_input(&mut native, accepted_types);
+        if accepted_types.accepts(&native) {
             return Some(native);
         }
     }
@@ -1967,6 +1993,36 @@ pub(crate) mod tests {
             compile(json!(["missing", 0])),
             Err(PromptCompileError::UnknownLink { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn integer_promotion_respects_list_and_union_types() -> Result<(), Box<dyn std::error::Error>> {
+        let integer = NativeValueType::Primitive(NativePrimitiveType::Integer);
+        let number = NativeValueType::Primitive(NativePrimitiveType::Number);
+        let mixed = NativeTypeUnion::new([integer.clone(), number.clone()])?;
+        let float_only = NativeTypeUnion::new([number])?;
+        let exact = NativeTypeUnion::new([integer])?;
+        let any = NativeTypeUnion::new([NativeValueType::Any])?;
+        let values = json!([-7, u64::MAX]);
+        let expected = json!([-7.0, u64::MAX as f64]);
+        for mode in [NativePortCardinality::Mapped, NativePortCardinality::List] {
+            let integers = native_literal(&values, &exact, mode).ok_or("expected integers")?;
+            let floats = native_literal(&expected, &float_only, mode).ok_or("expected floats")?;
+            assert_eq!(
+                native_literal(&values, &float_only, mode).as_ref(),
+                Some(&floats)
+            );
+            for types in [&mixed, &exact, &any] {
+                assert_eq!(
+                    native_literal(&values, types, mode).as_ref(),
+                    Some(&integers)
+                );
+            }
+            let mut linked = integers;
+            promote_integer_input(&mut linked, &float_only);
+            assert_eq!(linked, floats);
+        }
         Ok(())
     }
 

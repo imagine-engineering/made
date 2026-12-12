@@ -8798,6 +8798,42 @@ fn task679_numeric_workflow_preserves_links_cache_and_png_output() -> Result<(),
 }
 
 #[test]
+fn task679_resolution_accepts_integer_literals_on_float_ports() -> Result<(), Box<dyn Error>> {
+    verify_integer_megapixels(json!(1))
+}
+
+#[test]
+fn task679_resolution_accepts_integer_links_on_float_ports() -> Result<(), Box<dyn Error>> {
+    verify_integer_megapixels(json!(["7", 1]))
+}
+
+fn verify_integer_megapixels(megapixels: Value) -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/numeric-utilities-workflow.json"
+    ))?;
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let mut submission = graph_to_prompt(&workflow, &frontend, "task679-integer")?;
+    let nodes = &mut submission.prompt.0;
+    let converter = nodes
+        .get_mut(&NodeId::from("7"))
+        .ok_or("missing converter")?;
+    converter.inputs.insert("value".to_owned(), json!("1"));
+    let selector = nodes
+        .get_mut(&NodeId::from("6"))
+        .ok_or("missing selector")?;
+    selector.inputs.insert("megapixels".to_owned(), megapixels);
+    selector
+        .inputs
+        .insert("aspect_ratio".to_owned(), json!("1:1 (Square)"));
+    let plan = compile_generated_native_prompt(submission, None)?;
+    verify_utility_workflow(
+        plan,
+        (1024, 1024),
+        vec![numeric_fixture_value(&json!(1024))?; 2],
+    )
+}
+
+#[test]
 fn task679_color_picker_workflow_preserves_links_cache_and_png_output() -> Result<(), Box<dyn Error>>
 {
     let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
