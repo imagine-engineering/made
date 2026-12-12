@@ -1,0 +1,118 @@
+{
+  "ports": [
+    "inputs.input0",
+    "inputs.input1",
+    "inputs.input2",
+    "inputs.input3",
+    "inputs.input4",
+    "inputs.input5",
+    "inputs.input6",
+    "inputs.input7",
+    "inputs.input8",
+    "inputs.input9"
+  ],
+  "minimum": 1,
+  "cases": [
+    {
+      "inputs": {
+        "input0": []
+      },
+      "result": []
+    },
+    {
+      "inputs": {
+        "input0": [
+          42
+        ]
+      },
+      "result": [
+        42
+      ]
+    },
+    {
+      "inputs": {
+        "input0": [
+          "a",
+          "b"
+        ],
+        "input1": [],
+        "input9": [
+          "a",
+          "d"
+        ]
+      },
+      "result": [
+        "a",
+        "b",
+        "a",
+        "d"
+      ]
+    },
+    {
+      "inputs": {
+        "input0": [
+          0,
+          0
+        ],
+        "input1": [
+          1,
+          1
+        ],
+        "input2": [
+          2,
+          2
+        ],
+        "input3": [
+          3,
+          3
+        ],
+        "input4": [
+          4,
+          4
+        ],
+        "input5": [
+          5,
+          5
+        ],
+        "input6": [
+          6,
+          6
+        ],
+        "input7": [
+          7,
+          7
+        ],
+        "input8": [
+          8,
+          8
+        ],
+        "input9": [
+          9,
+          9
+        ]
+      },
+      "result": [
+        0,
+        0,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7,
+        8,
+        8,
+        9,
+        9
+      ]
+    }
+  ]
+}

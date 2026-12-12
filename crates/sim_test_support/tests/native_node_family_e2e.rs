@@ -8960,6 +8960,149 @@ fn task679_tensor_previews_match_source_and_reject_foreign_handles() -> Result<(
 }
 
 #[test]
+fn task679_create_list_matches_source_and_enforces_port_bounds() -> Result<(), Box<dyn Error>> {
+    let bytes =
+        include_bytes!("../fixtures/nodes/utilities-comfy-node-0077/create-list-source.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "9fc3e6dac2b7b476883bbde2eed7568c20a04724290b321266cedc9c773c0f5e"
+    );
+    let fixture: Value = serde_json::from_slice(bytes)?;
+    let registry = generated_native_node_registry_projection(None)?;
+    let node = registry.node("CreateList").ok_or("missing CreateList")?;
+    let descriptor = registry
+        .descriptor("CreateList")
+        .ok_or("missing list descriptor")?;
+    let [dynamic] = descriptor.dynamic_inputs.as_slice() else {
+        return Err("expected one autogrow group".into());
+    };
+    assert_eq!(fixture["minimum"], dynamic.minimum_count);
+    let ports = (dynamic.start_index..dynamic.start_index + dynamic.maximum_count)
+        .map(|index| dynamic.name_template.replace("{index}", &index.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(fixture["ports"], json!(ports));
+    assert!(dynamic.input.required && !dynamic.input.allows_literal && !dynamic.input.lazy);
+    assert_eq!(dynamic.input.cardinality, NativePortCardinality::List);
+    assert_eq!(
+        dynamic.input.accepted_types.members(),
+        &[NativeValueType::Any]
+    );
+    assert!(
+        matches!(descriptor.outputs.as_slice(), [output] if output.is_list && output.produced_type == NativeValueType::Any)
+    );
+    let (_, authority) = CpuWorkspaceAuthority::create_backend(1)?;
+    let attempt = AttemptId(Uuid::from_u128(0x67953));
+    let generation = NativeHandleStoreGeneration::with_capacities(1, 1)?;
+    let store = generation.handle_store_for_attempt(attempt);
+    let context = |cancellation| {
+        Ok::<_, Box<dyn Error>>(sim_nodes::NativeNodeContext::new(
+            PromptId(Uuid::from_u128(0x67954)),
+            attempt,
+            NodeId::from("10"),
+            cancellation,
+            authority.authorize_workspace(0)?,
+            store.clone(),
+        )?)
+    };
+    let list = |source: &Value| -> Result<NativeValue, Box<dyn Error>> {
+        Ok(NativeValue::List {
+            values: source
+                .as_array()
+                .ok_or("missing list values")?
+                .iter()
+                .map(numeric_fixture_value)
+                .collect::<Result<_, _>>()?,
+        })
+    };
+    let cases = fixture["cases"].as_array().ok_or("missing list cases")?;
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let mut inputs = BTreeMap::new();
+        for (name, values) in case["inputs"].as_object().ok_or("missing inputs")? {
+            inputs.insert(format!("inputs.{name}"), list(values)?);
+        }
+        let NativeNodeOutcome::Values {
+            outputs,
+            ui,
+            effects,
+        } = smol::block_on(node.execute(context(CancellationToken::default())?, inputs))?
+        else {
+            return Err("unexpected list outcome".into());
+        };
+        assert_eq!(outputs, vec![list(&case["result"])?]);
+        assert!(ui.is_none() && effects.is_empty());
+    }
+    let first = "inputs.input0".to_owned();
+    for inputs in [
+        BTreeMap::from([("inputs.input1".to_owned(), list(&json!([]))?)]),
+        BTreeMap::from([(first.clone(), numeric_fixture_value(&json!(1))?)]),
+        BTreeMap::from([
+            (first, list(&json!([]))?),
+            ("inputs.input10".to_owned(), list(&json!([]))?),
+        ]),
+    ] {
+        let error = smol::block_on(node.execute(context(CancellationToken::default())?, inputs))
+            .expect_err("invalid input");
+        assert_eq!(error.code, "invalid_node_inputs");
+    }
+    let cancelled = CancellationToken::default();
+    assert!(cancelled.cancel());
+    let error = smol::block_on(node.execute(context(cancelled)?, BTreeMap::new()))
+        .expect_err("cancelled list");
+    assert_eq!(error.kind, NativeNodeFailureKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn task679_create_list_maps_saved_links_through_cache_and_restart() -> Result<(), Box<dyn Error>> {
+    let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
+        "../fixtures/nodes/utilities-comfy-node-0077/create-list-workflow.json"
+    ))?;
+    assert!(workflow.validation_issues().is_empty());
+    let frontend = generated_native_frontend_descriptors(None)?;
+    let submission = graph_to_prompt(&workflow, &frontend, "task679-list")?;
+    let list = NodeId::from("10");
+    let plan = compile_generated_native_prompt(submission.clone(), None)?;
+    let mut incomplete = plan.clone();
+    incomplete
+        .nodes
+        .get_mut(&list)
+        .ok_or("missing list node")?
+        .inputs
+        .remove("inputs.input0");
+    assert!(incomplete.validate_integrity().is_err());
+    for name in [
+        "inputs.input01",
+        "inputs.input+1",
+        "input1",
+        "inputs.input10",
+        "inputs.input-1",
+    ] {
+        let mut invalid = submission.clone();
+        let node = invalid.prompt.0.get_mut(&list).ok_or("missing list")?;
+        let link = node
+            .inputs
+            .remove("inputs.input1")
+            .ok_or("missing second input")?;
+        node.inputs.insert(name.to_owned(), link);
+        assert!(
+            compile_generated_native_prompt(invalid, None).is_err(),
+            "{name}"
+        );
+    }
+    verify_preview_plan(
+        plan,
+        json!([{"text":["314.125"]},{"text":["-42.5"]}]),
+        NativeValue::List {
+            values: vec![
+                numeric_fixture_value(&json!("314.125"))?,
+                numeric_fixture_value(&json!("-42.5"))?,
+            ],
+        },
+    )
+}
+
+#[test]
 fn task679_preview_workflow_survives_cache_and_restart() -> Result<(), Box<dyn Error>> {
     let workflow = sim_runtime::WorkflowFormatDocument::parse(include_bytes!(
         "../fixtures/nodes/utilities-comfy-node-0077/preview-any-workflow.json"
@@ -8968,6 +9111,18 @@ fn task679_preview_workflow_survives_cache_and_restart() -> Result<(), Box<dyn E
     let frontend = generated_native_frontend_descriptors(None)?;
     let submission = graph_to_prompt(&workflow, &frontend, "task679-preview")?;
     let plan = compile_generated_native_prompt(submission, None)?;
+    verify_preview_plan(
+        plan,
+        json!({"text":["314.125"]}),
+        numeric_fixture_value(&json!("314.125"))?,
+    )
+}
+
+fn verify_preview_plan(
+    plan: CompiledPlan,
+    expected_ui: Value,
+    expected_output: NativeValue,
+) -> Result<(), Box<dyn Error>> {
     let persisted: CompiledPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
     persisted.validate_integrity()?;
     let preview = NodeId::from("8");
@@ -9007,11 +9162,11 @@ fn task679_preview_workflow_survives_cache_and_restart() -> Result<(), Box<dyn E
         );
         assert_eq!(
             execution.report.ui_outputs.get(&preview),
-            Some(&json!({"text": ["314.125"]}))
+            Some(&expected_ui)
         );
         assert_eq!(
             execution.report.outputs.get(&preview),
-            Some(&vec![numeric_fixture_value(&json!("314.125"))?])
+            Some(&vec![expected_output.clone()])
         );
         assert!(execution.output_proposals.is_empty());
     }

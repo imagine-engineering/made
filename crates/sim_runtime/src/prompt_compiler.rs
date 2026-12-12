@@ -45,7 +45,7 @@ impl CompiledNode {
         sim_nodes::NativeInputDescriptor,
         Option<sim_nodes::NativeInputSchemaMetadata>,
     )> {
-        if name.contains('.') {
+        if is_structured_input(&self.descriptor, name) {
             resolve_compiled_structured_input(self, name)
         } else {
             Some((
@@ -161,11 +161,8 @@ impl CompiledPlan {
             {
                 return Err(PromptCompileError::InvalidCompiledPlan);
             }
-            for input in &node.descriptor.inputs {
-                if input.required && !input.hidden && !node.inputs.contains_key(&input.name) {
-                    return Err(PromptCompileError::InvalidCompiledPlan);
-                }
-            }
+            validate_required_inputs(node_id, &node.descriptor, &node.inputs)
+                .map_err(|_| PromptCompileError::InvalidCompiledPlan)?;
             validate_compiled_structured_inputs(node)?;
             for (name, binding) in &node.inputs {
                 let (input, source_schema) = node
@@ -506,15 +503,13 @@ impl<'a> PromptCompiler<'a> {
     }
 }
 
-fn compile_inputs(
+fn validate_required_inputs<T>(
     node_id: &NodeId,
-    prompt_node: &PromptNode,
     descriptor: &NativeNodeDescriptor,
-    prompt: &ApiPrompt,
-    descriptors: &BTreeMap<NodeId, &NativeNodeDescriptor>,
-) -> Result<BTreeMap<String, InputBinding>, PromptCompileError> {
+    inputs: &BTreeMap<String, T>,
+) -> Result<(), PromptCompileError> {
     for input in &descriptor.inputs {
-        if input.required && !input.hidden && !prompt_node.inputs.contains_key(&input.name) {
+        if input.required && !input.hidden && !inputs.contains_key(&input.name) {
             return Err(PromptCompileError::MissingInput {
                 node: node_id.clone(),
                 input: input.name.clone(),
@@ -522,11 +517,27 @@ fn compile_inputs(
         }
     }
     for (dynamic_index, dynamic) in descriptor.dynamic_inputs.iter().enumerate() {
-        for name in required_dynamic_input_names(descriptor, dynamic_index, dynamic)? {
-            if dynamic.input.required
-                && !dynamic.input.hidden
-                && !prompt_node.inputs.contains_key(&name)
-            {
+        if !dynamic.input.required || dynamic.input.hidden {
+            continue;
+        }
+        for offset in 0..dynamic.minimum_count {
+            let name = if dynamic.name_template == "{name}" {
+                descriptor
+                    .source_schema
+                    .as_ref()
+                    .and_then(|schema| schema.dynamic_inputs.get(dynamic_index))
+                    .and_then(|schema| schema.names.get(offset as usize))
+                    .cloned()
+            } else {
+                dynamic
+                    .start_index
+                    .checked_add(offset)
+                    .map(|index| dynamic.name_template.replace("{index}", &index.to_string()))
+            }
+            .ok_or_else(|| {
+                PromptCompileError::InvalidRuntimeDescriptor(descriptor.class_type.clone())
+            })?;
+            if !inputs.contains_key(&name) {
                 return Err(PromptCompileError::MissingInput {
                     node: node_id.clone(),
                     input: name,
@@ -534,10 +545,21 @@ fn compile_inputs(
             }
         }
     }
+    Ok(())
+}
+
+fn compile_inputs(
+    node_id: &NodeId,
+    prompt_node: &PromptNode,
+    descriptor: &NativeNodeDescriptor,
+    prompt: &ApiPrompt,
+    descriptors: &BTreeMap<NodeId, &NativeNodeDescriptor>,
+) -> Result<BTreeMap<String, InputBinding>, PromptCompileError> {
+    validate_required_inputs(node_id, descriptor, &prompt_node.inputs)?;
     validate_required_structured_inputs(node_id, prompt_node, descriptor)?;
     let mut compiled = BTreeMap::new();
     for (name, value) in &prompt_node.inputs {
-        let (input, source_schema) = if name.contains('.') {
+        let (input, source_schema) = if is_structured_input(descriptor, name) {
             resolve_active_structured_input(node_id, descriptor, prompt_node, name)?.ok_or_else(
                 || PromptCompileError::UnknownInput {
                     node: node_id.clone(),
@@ -1037,11 +1059,49 @@ fn inject_hidden_inputs(
     Ok(())
 }
 
+fn is_structured_input(descriptor: &NativeNodeDescriptor, name: &str) -> bool {
+    name.contains('.') && dynamic_input_index(descriptor, name).is_none()
+}
+
+fn dynamic_input_index(descriptor: &NativeNodeDescriptor, name: &str) -> Option<usize> {
+    for (index, dynamic) in descriptor.dynamic_inputs.iter().enumerate() {
+        if dynamic.name_template == "{name}" {
+            if descriptor
+                .source_schema
+                .as_ref()
+                .and_then(|schema| schema.dynamic_inputs.get(index))
+                .is_some_and(|schema| schema.names.iter().any(|candidate| candidate == name))
+            {
+                return Some(index);
+            }
+            continue;
+        }
+        let Some((prefix, suffix)) = dynamic.name_template.split_once("{index}") else {
+            continue;
+        };
+        let Some(digits) = name
+            .strip_prefix(prefix)
+            .and_then(|value| value.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        if let Ok(value) = digits.parse::<u32>()
+            && value
+                .checked_sub(dynamic.start_index)
+                .is_some_and(|offset| offset < dynamic.maximum_count)
+            && (!prefix.contains('.') || digits == value.to_string())
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_input_descriptor(
     descriptor: &NativeNodeDescriptor,
     name: &str,
 ) -> Option<sim_nodes::NativeInputDescriptor> {
-    if name.contains('.') {
+    if is_structured_input(descriptor, name) {
         let field = resolve_structured_input_field_any(descriptor, name)?;
         let accepted_types = sim_nodes::native_value_types_for_input_schema(&field.schema).ok()?;
         let allows_literal = accepted_types
@@ -1061,45 +1121,17 @@ pub(crate) fn resolve_input_descriptor(
     if let Some(input) = descriptor.inputs.iter().find(|input| input.name == name) {
         return Some(input.clone());
     }
-    for (dynamic_index, dynamic) in descriptor.dynamic_inputs.iter().enumerate() {
-        if dynamic.name_template == "{name}"
-            && descriptor
-                .source_schema
-                .as_ref()
-                .and_then(|schema| schema.dynamic_inputs.get(dynamic_index))
-                .is_some_and(|schema| schema.names.iter().any(|candidate| candidate == name))
-        {
-            let mut input = dynamic.input.clone();
-            input.name = name.to_owned();
-            return Some(input);
-        }
-        let Some((prefix, suffix)) = dynamic.name_template.split_once("{index}") else {
-            continue;
-        };
-        let Some(index) = name
-            .strip_prefix(prefix)
-            .and_then(|value| value.strip_suffix(suffix))
-            .and_then(|value| value.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Some(end) = dynamic.start_index.checked_add(dynamic.maximum_count) else {
-            continue;
-        };
-        if index >= dynamic.start_index && index < end {
-            let mut input = dynamic.input.clone();
-            input.name = name.to_owned();
-            return Some(input);
-        }
-    }
-    None
+    let index = dynamic_input_index(descriptor, name)?;
+    let mut input = descriptor.dynamic_inputs.get(index)?.input.clone();
+    input.name = name.to_owned();
+    Some(input)
 }
 
 fn resolve_input_schema(
     descriptor: &NativeNodeDescriptor,
     name: &str,
 ) -> Option<sim_nodes::NativeInputSchemaMetadata> {
-    if name.contains('.') {
+    if is_structured_input(descriptor, name) {
         return resolve_structured_input_field_any(descriptor, name).map(|field| field.schema);
     }
     let source_schema = descriptor.source_schema.as_ref()?;
@@ -1111,38 +1143,10 @@ fn resolve_input_schema(
     {
         return source_schema.inputs.get(index).cloned();
     }
-    for (index, dynamic) in descriptor.dynamic_inputs.iter().enumerate() {
-        if dynamic.name_template == "{name}" {
-            let dynamic_schema = source_schema.dynamic_inputs.get(index)?;
-            if dynamic_schema
-                .names
-                .iter()
-                .any(|candidate| candidate == name)
-            {
-                let mut schema = (*dynamic_schema.input).clone();
-                schema.name = name.to_owned();
-                return Some(schema);
-            }
-            continue;
-        }
-        let Some((prefix, suffix)) = dynamic.name_template.split_once("{index}") else {
-            continue;
-        };
-        let Some(value) = name
-            .strip_prefix(prefix)
-            .and_then(|value| value.strip_suffix(suffix))
-            .and_then(|value| value.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let end = dynamic.start_index.checked_add(dynamic.maximum_count)?;
-        if value >= dynamic.start_index && value < end {
-            let mut schema = (*source_schema.dynamic_inputs.get(index)?.input).clone();
-            schema.name = name.to_owned();
-            return Some(schema);
-        }
-    }
-    None
+    let index = dynamic_input_index(descriptor, name)?;
+    let mut schema = (*source_schema.dynamic_inputs.get(index)?.input).clone();
+    schema.name = name.to_owned();
+    Some(schema)
 }
 
 fn resolve_structured_input_field_any(
@@ -1191,38 +1195,6 @@ fn resolve_structured_input_field_any(
         selected_field = Some(first);
     }
     selected_field
-}
-
-fn required_dynamic_input_names(
-    descriptor: &NativeNodeDescriptor,
-    dynamic_index: usize,
-    dynamic: &sim_nodes::NativeDynamicInputDescriptor,
-) -> Result<Vec<String>, PromptCompileError> {
-    if dynamic.name_template == "{name}" {
-        let names = descriptor
-            .source_schema
-            .as_ref()
-            .and_then(|schema| schema.dynamic_inputs.get(dynamic_index))
-            .map(|schema| schema.names.clone())
-            .ok_or_else(|| {
-                PromptCompileError::InvalidRuntimeDescriptor(descriptor.class_type.clone())
-            })?;
-        return Ok(names
-            .into_iter()
-            .take(dynamic.minimum_count as usize)
-            .collect());
-    }
-    (0..dynamic.minimum_count)
-        .map(|offset| {
-            dynamic
-                .start_index
-                .checked_add(offset)
-                .map(|index| dynamic.name_template.replace("{index}", &index.to_string()))
-                .ok_or_else(|| {
-                    PromptCompileError::InvalidRuntimeDescriptor(descriptor.class_type.clone())
-                })
-        })
-        .collect()
 }
 
 fn type_union_accepts_output(union: &NativeTypeUnion, output: &NativeValueType) -> bool {

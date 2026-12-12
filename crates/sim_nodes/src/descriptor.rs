@@ -959,6 +959,18 @@ impl CatalogNodeSchemaMetadata {
             dynamic_inputs: dynamic_inputs.to_vec(),
             outputs,
         };
+        // The catalog omits TemplatePrefix defaults and the enclosing Autogrow group.
+        if self.definition_sha256
+            == "a563dd2ebfe932b78b30940c7930b21d1b603ff5fca6e04cbb2756d50bb46c79"
+            && self.node.feature_id.as_deref() == Some("COMFY-NODE-0123")
+            && let [dynamic] = value.dynamic_inputs.as_mut_slice()
+        {
+            dynamic.identity = "inputs.input{index}".to_owned();
+            dynamic.prefix = Some("inputs.input".to_owned());
+            dynamic.start_index = 0;
+            dynamic.minimum_count = 1;
+            dynamic.maximum_count = 10;
+        }
         // The catalog preserves enum expressions. Resolve only this pinned definition
         // so unknown COMBO expressions stay opaque and the catalog remains intact.
         if self.definition_sha256

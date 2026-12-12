@@ -1,12 +1,12 @@
 use crate::{
-    NATIVE_NODE_CONTRACT_SCHEMA_VERSION, NativeCachePolicy, NativeEffectClass, NativeHandleKind,
-    NativeHandleStoreError, NativeHandleType, NativeInputDescriptor, NativeInputRequirement,
-    NativeNode, NativeNodeBinding, NativeNodeBindingsFactory, NativeNodeContext,
-    NativeNodeContractError, NativeNodeDescriptor, NativeNodeFailure, NativeNodeFailureKind,
-    NativeNodeOutcome, NativeNodePresentation, NativeOutputDescriptor, NativePortCardinality,
-    NativePrimitive, NativeStoredPayload, NativeTextFormatError, NativeTextFormatter, NativeValue,
-    built_in_source_schema, native_value_type_for_output_schema,
-    native_value_types_for_input_schema,
+    NATIVE_NODE_CONTRACT_SCHEMA_VERSION, NativeCachePolicy, NativeDynamicInputDescriptor,
+    NativeEffectClass, NativeHandleKind, NativeHandleStoreError, NativeHandleType,
+    NativeInputDescriptor, NativeInputRequirement, NativeNode, NativeNodeBinding,
+    NativeNodeBindingsFactory, NativeNodeContext, NativeNodeContractError, NativeNodeDescriptor,
+    NativeNodeFailure, NativeNodeFailureKind, NativeNodeOutcome, NativeNodePresentation,
+    NativeOutputDescriptor, NativePortCardinality, NativePrimitive, NativeStoredPayload,
+    NativeTextFormatError, NativeTextFormatter, NativeValue, built_in_source_schema,
+    native_value_type_for_output_schema, native_value_types_for_input_schema,
     text_format::{python_unicode_15_decimal_digit, quoted},
 };
 use futures::future::BoxFuture;
@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 pub const NODE_DESCRIPTOR_IDS: &[&str] = &[
     "ColorToRGBInt",
     "ComfyNumberConvert",
+    "CreateList",
     "CurveEditor",
     "ImageHistogram",
     "PreviewAny",
@@ -40,6 +41,7 @@ pub(crate) const ASPECT_RATIOS: &[(&str, f64, f64)] = &[
 enum Utility {
     ColorPicker,
     NumberConvert,
+    CreateList,
     CurveEditor,
     ImageHistogram,
     PreviewAny,
@@ -50,6 +52,7 @@ fn native_node_bindings() -> Result<Vec<NativeNodeBinding>, NativeNodeContractEr
     [
         Utility::ColorPicker,
         Utility::NumberConvert,
+        Utility::CreateList,
         Utility::CurveEditor,
         Utility::ImageHistogram,
         Utility::PreviewAny,
@@ -79,6 +82,11 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 "string to number",
                 "bool to int",
             ],
+        ),
+        Utility::CreateList => (
+            &[],
+            &["list"],
+            &["Image Iterator", "Text Iterator", "Iterator"],
         ),
         Utility::CurveEditor => (&["curve", "histogram"], &["curve"], &[]),
         Utility::ImageHistogram => (
@@ -112,7 +120,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
     let source_schema = catalog
-        .bind_execution_ports(&input_names, &[], &output_names)
+        .bind_execution_ports(&input_names, &catalog.dynamic_inputs, &output_names)
         .map_err(|error| NativeNodeContractError::InvalidSourceSchema(error.to_string()))?;
     let inputs = source_schema
         .inputs
@@ -137,6 +145,29 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             })
         })
         .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
+    let dynamic_inputs = source_schema
+        .dynamic_inputs
+        .iter()
+        .map(|dynamic| {
+            Ok(NativeDynamicInputDescriptor {
+                name_template: dynamic.identity.clone(),
+                start_index: dynamic.start_index,
+                minimum_count: dynamic.minimum_count,
+                maximum_count: dynamic.maximum_count,
+                input: NativeInputDescriptor {
+                    name: dynamic.input.name.clone(),
+                    accepted_types: native_value_types_for_input_schema(&dynamic.input).map_err(
+                        |error| NativeNodeContractError::InvalidSourceSchema(error.to_string()),
+                    )?,
+                    required: true,
+                    hidden: false,
+                    lazy: false,
+                    cardinality: NativePortCardinality::List,
+                    allows_literal: false,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
     let outputs = source_schema
         .outputs
         .iter()
@@ -146,7 +177,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
                 produced_type: native_value_type_for_output_schema(output).map_err(|error| {
                     NativeNodeContractError::InvalidSourceSchema(error.to_string())
                 })?,
-                is_list: false,
+                is_list: matches!(node, Utility::CreateList),
             })
         })
         .collect::<Result<Vec<_>, NativeNodeContractError>>()?;
@@ -161,7 +192,7 @@ fn native_binding(node: Utility) -> Result<NativeNodeBinding, NativeNodeContract
             implementation_version: node.implementation_version().to_owned(),
             source_schema: Some(source_schema),
             inputs,
-            dynamic_inputs: Vec::new(),
+            dynamic_inputs,
             outputs,
             output_node: matches!(node, Utility::PreviewAny),
             effect: NativeEffectClass::Pure,
@@ -196,6 +227,7 @@ impl NativeNode for Utility {
         match self {
             Self::ColorPicker => "ColorToRGBInt",
             Self::NumberConvert => "ComfyNumberConvert",
+            Self::CreateList => "CreateList",
             Self::CurveEditor => "CurveEditor",
             Self::ImageHistogram => "ImageHistogram",
             Self::PreviewAny => "PreviewAny",
@@ -207,6 +239,7 @@ impl NativeNode for Utility {
         match self {
             Self::ColorPicker => "source-61e37fc0-v1",
             Self::NumberConvert => "source-3249f74c-v1",
+            Self::CreateList => "source-d27a5381-v1",
             Self::CurveEditor | Self::ImageHistogram => "source-1732f560-v1",
             Self::PreviewAny => "source-06539abd-v2",
             Self::ResolutionSelector => "source-2c6ca2d3-v1",
@@ -244,6 +277,7 @@ impl Utility {
             _ => Err(invalid(format!("Expected a primitive input for {name}"))),
         };
         let outputs = match self {
+            Self::CreateList => return create_list(context, inputs),
             Self::ImageHistogram => return image_histogram(context, inputs),
             Self::PreviewAny => return preview_any(context, inputs),
             Self::CurveEditor => return curve_editor(inputs),
@@ -276,6 +310,45 @@ impl Utility {
             effects: Vec::new(),
         })
     }
+}
+
+fn create_list(
+    context: &NativeNodeContext,
+    mut inputs: BTreeMap<String, NativeValue>,
+) -> Result<NativeNodeOutcome, NativeNodeFailure> {
+    let mut values = Vec::new();
+    for index in 0..10 {
+        let name = format!("inputs.input{index}");
+        let Some(input) = inputs.remove(&name) else {
+            if index == 0 {
+                return Err(invalid("Missing inputs.input0"));
+            }
+            continue;
+        };
+        let NativeValue::List { values: items } = input else {
+            return Err(invalid(format!("Expected a list for {name}")));
+        };
+        if items.len() > crate::execution::MAX_LIST_VALUES - values.len() {
+            return Err(invalid("CreateList exceeds the list length limit"));
+        }
+        for item in items {
+            context
+                .cancellation
+                .check()
+                .map_err(|_| interrupted("CreateList"))?;
+            item.validate()
+                .map_err(|error| invalid(error.to_string()))?;
+            values.push(item);
+        }
+    }
+    if !inputs.is_empty() {
+        return Err(invalid("Unexpected CreateList inputs"));
+    }
+    Ok(NativeNodeOutcome::Values {
+        outputs: vec![NativeValue::List { values }],
+        ui: None,
+        effects: Vec::new(),
+    })
 }
 
 fn preview_any(

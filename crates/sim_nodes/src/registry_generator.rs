@@ -645,7 +645,7 @@ impl NodeRegistry {
                 let Some(expected) = catalog_schema
                     .bind_execution_ports(
                         &catalog_input_names,
-                        &schema.dynamic_inputs,
+                        &catalog_schema.dynamic_inputs,
                         &binding
                             .descriptor()
                             .outputs
