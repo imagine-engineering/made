@@ -597,6 +597,22 @@ fn maven_scope_limits_rows_and_search_without_losing_usage_labels(cx: &mut TestA
     });
 }
 
+fn activate_analyzer_button(cx: &mut gpui::VisualTestContext) {
+    let keystroke = gpui::Keystroke::parse("enter").expect("activation key");
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
+    });
+}
+
 #[gpui::test]
 async fn analyzer_item_filters_usages_and_state_survive_tab_switches(cx: &mut TestAppContext) {
     cx.update(|cx| init(cx));
@@ -816,19 +832,7 @@ async fn analyzer_item_filters_usages_and_state_survive_tab_switches(cx: &mut Te
     assert!(cx.update(|window, _| analyzer_focus.is_focused(window)));
     cx.simulate_keystrokes("tab");
     assert!(search_is_focused(cx));
-    let keystroke = gpui::Keystroke::parse("enter").expect("activation key");
-    cx.update(|window, cx| {
-        window.dispatch_event(
-            gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            }
-            .to_platform_input(),
-            cx,
-        );
-        window.dispatch_event(gpui::KeyUpEvent { keystroke }.to_platform_input(), cx);
-    });
+    activate_analyzer_button(cx);
     cx.run_until_parked();
     for _ in 0..2 {
         cx.update(|window, cx| {
@@ -1056,7 +1060,22 @@ async fn analyzer_keyboard_reveals_and_opens_a_usage_menu(cx: &mut TestAppContex
 
 #[gpui::test]
 async fn analyzer_row_menu_deploys_targets_and_dismisses(cx: &mut TestAppContext) {
-    cx.update(|cx| init(cx));
+    cx.update(|cx| {
+        init(cx);
+        let cancel = cx
+            .build_action("menu::Cancel", None)
+            .expect("menu cancel action");
+        let menu = gpui::KeyBindingContextPredicate::parse("menu").expect("menu context");
+        cx.bind_keys([gpui::KeyBinding::load(
+            "escape",
+            cancel,
+            Some(menu.into()),
+            false,
+            None,
+            &gpui::DummyKeyboardMapper,
+        )
+        .expect("standard menu escape binding")]);
+    });
     let fs = project::FakeFs::new(cx.executor());
     fs.insert_tree(
         "/groovy-analyzer-menu",
@@ -1127,11 +1146,8 @@ async fn analyzer_row_menu_deploys_targets_and_dismisses(cx: &mut TestAppContext
     assert!(item.read_with(cx, |item, _| item.row_context_menu_is_deployed()));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let cancel = cx
-            .build_action("menu::Cancel", None)
-            .expect("menu cancel action");
-        window.dispatch_action(cancel, cx);
     });
+    cx.simulate_keystrokes("escape");
 
     use gpui::Focusable as _;
     cx.update(|window, cx| {
@@ -1150,15 +1166,50 @@ async fn analyzer_row_menu_deploys_targets_and_dismisses(cx: &mut TestAppContext
     assert!(item.read_with(cx, |item, _| item.row_context_menu_is_deployed()));
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
-        let cancel = cx
-            .build_action("menu::Cancel", None)
-            .expect("menu cancel action");
-        window.dispatch_action(cancel, cx);
     });
+    cx.simulate_keystrokes("escape");
     cx.update(|window, cx| {
         assert!(item.read(cx).focus_handle(cx).is_focused(window));
         assert!(!item.read(cx).row_context_menu_is_deployed());
         assert_eq!(item.read(cx).selected_key(), Some("leaf"));
+    });
+
+    let actions_focused = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().expect("analyzer toolbar"))
+                    .expect("accessibility JSON");
+            tree["gpui_focus"].as_str().is_some_and(|focus| {
+                tree["nodes"][focus]["aria"]["label"] == "Dependency analyzer actions"
+            })
+        })
+    };
+    assert!((0..20).any(|_| {
+        cx.simulate_keystrokes("tab");
+        actions_focused(cx)
+    }));
+    activate_analyzer_button(cx);
+    assert!(item.read_with(cx, |item, _| item.row_context_menu_is_deployed()));
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let tree: serde_json::Value =
+            serde_json::from_str(&window.debug_a11y_tree_json().expect("analyzer menu"))
+                .expect("accessibility JSON");
+        assert!(
+            tree["nodes"]
+                .as_object()
+                .expect("menu nodes")
+                .values()
+                .any(|node| node["aria"]["label"] == "Show in Dependency Diagram")
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(!item.read_with(cx, |item, _| item.row_context_menu_is_deployed()));
+    assert!(actions_focused(cx));
+    cx.update(|window, cx| {
+        assert_eq!(item.read(cx).selected_key(), Some("leaf"));
+        item.read(cx).focus_handle(cx).focus(window, cx);
     });
 
     // Staging the row menu deploys it anchored at the given position.

@@ -1191,6 +1191,16 @@ impl DependencyAnalyzerItem {
     ) {
         let node_key = analyzer_node_key(&id).map(|key| key.to_owned());
         self.select_node_row(id, cx);
+        self.stage_dependency_menu(node_key, position, window, cx);
+    }
+
+    fn stage_dependency_menu(
+        &mut self,
+        node_key: Option<String>,
+        position: gpui::Point<Pixels>,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         let declaration = node_key
             .as_ref()
             .and_then(|key| analyzer_declaration_target(&self.derivation.graph, key));
@@ -1781,6 +1791,24 @@ impl Render for DependencyAnalyzerItem {
                 .aria_label("Collapse all dependency analyzer rows")
                 .tooltip(ui::Tooltip::text("Collapse all"))
                 .on_click(cx.listener(|item, _, _, cx| item.collapse_all_rows(cx))),
+            )
+            .child(
+                ui::IconButton::new("dependency-analyzer-actions", ui::IconName::Ellipsis)
+                    .shape(ui::IconButtonShape::Square)
+                    .tab_index(0_isize)
+                    .aria_label("Dependency analyzer actions")
+                    .tooltip(ui::Tooltip::text("Actions for the selected dependency"))
+                    .disabled(self.selected_key.is_none())
+                    .on_click(cx.listener(|item, event: &gpui::ClickEvent, window, cx| {
+                        if item.selected_key.is_some() {
+                            item.stage_dependency_menu(
+                                item.selected_key.clone(),
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        }
+                    })),
             )
             .child(crate::DependenciesPanel::ordered_operations_button());
 

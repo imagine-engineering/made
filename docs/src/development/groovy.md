@@ -494,6 +494,9 @@ Use **Dependency diagram actions** (the toolbar ellipsis) for the selected
 dependency or group. With no selection, it opens the diagram menu.
 Use {#kb groovy_dependencies_panel::ShowDependencyDiagramContextMenu} to open
 the context menu for the focused node or canvas.
+In the analyzer, **Dependency analyzer actions** (the toolbar ellipsis)
+opens the menu for the selected dependency, including a search result outside
+the visible list.
 In the analyzer and Dependencies tree, use {#kb groovy_dependencies_panel::ShowDependencyRowMenu}
 on the selected tree row or focused usage. Tab and Shift-Tab scroll the
 focused usage into view. If that usage is replaced, keyboard focus returns
