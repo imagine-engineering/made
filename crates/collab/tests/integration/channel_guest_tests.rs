@@ -5116,6 +5116,10 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
         .await
         .expect("rejoin the coverage room");
     let rejoined = owner.join_remote_project(project_id, cx_owner).await;
+    // Re-sending the shared project's metadata replaces the forwarding stream.
+    // The rejoined member must still receive later edits from the producer.
+    let worktrees = project_host.read_with(cx_host, |project, _| project.worktree_store());
+    worktrees.update(cx_host, |store, cx| store.send_project_updates(cx));
     let rejoined_token = session_token(
         owner
             .client()
@@ -5194,6 +5198,16 @@ async fn rust_tools_relay_separate_enabled_host_coverage_task_capture_revokes_ol
     std::fs::remove_file(&marker).expect("clear the stopped workload marker");
     let pending = executor.spawn(other.client().request(run(73, &other_token, "held")));
     let (_, pending) = await_relay_coverage_start(pending, &marker, &producer, &executor).await;
+    project_host.read_with(cx_host, |project, cx| {
+        let tree = project
+            .visible_worktrees(cx)
+            .find(|tree| tree.read(cx).id() == worktree_id)
+            .expect("shared producing worktree");
+        assert!(
+            tree.read(cx).has_update_observer(),
+            "the replacement must keep forwarding producing-host edits"
+        );
+    });
     let held_source = fixture.path().join("src/bin/held.rs");
     let previous =
         std::fs::read_to_string(&held_source).expect("read the mapped source before the edit");

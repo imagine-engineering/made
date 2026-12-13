@@ -5749,6 +5749,51 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_remote_worktree_late_failure_only_retires_its_own_observer(cx: &mut TestAppContext) {
+    init_test(cx);
+    let worktree = cx.update(|cx| {
+        Worktree::remote(
+            1,
+            clock::ReplicaId::REMOTE_SERVER,
+            proto::WorktreeMetadata {
+                id: 1,
+                root_name: "root".into(),
+                abs_path: path!("/root").into(),
+                visible: true,
+                ..Default::default()
+            },
+            AnyProtoClient::new(NoopProtoClient::new()),
+            PathStyle::local(),
+            cx,
+        )
+    });
+    let observe = |project_id, cx: &mut TestAppContext| {
+        let (reply, pending) = async_channel::bounded(1);
+        worktree.update(cx, |tree, cx| {
+            tree.observe_updates(project_id, cx, move |update| {
+                assert_eq!(update.project_id, project_id);
+                let pending = pending.clone();
+                async move { pending.recv().await.expect("forwarding result") }
+            });
+        });
+        cx.run_until_parked();
+        reply
+    };
+
+    let first = observe(2, cx);
+    let replacement = observe(3, cx);
+    first.try_send(false).expect("fail the old request");
+    cx.run_until_parked();
+    assert!(worktree.read_with(cx, |tree, _| tree.has_update_observer()));
+
+    replacement
+        .try_send(false)
+        .expect("fail the current request");
+    cx.run_until_parked();
+    assert!(!worktree.read_with(cx, |tree, _| tree.has_update_observer()));
+}
+
+#[gpui::test]
 async fn test_remote_worktree_without_git_emits_root_repo_event_after_first_update(
     cx: &mut TestAppContext,
 ) {

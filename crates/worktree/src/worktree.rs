@@ -2724,7 +2724,14 @@ impl RemoteWorktree {
             }
             this.update(cx, |this, _| {
                 let this = this.as_remote_mut().unwrap();
-                this.update_observer.take();
+                // Sharing metadata again can replace this stream while its last RPC is pending.
+                if this
+                    .update_observer
+                    .as_ref()
+                    .is_some_and(|sender| sender.is_connected_to(&rx))
+                {
+                    this.update_observer.take();
+                }
             })
         })
         .detach();
