@@ -1009,7 +1009,24 @@ impl NumericGraphEvaluator {
     }
 
     pub(crate) async fn evaluate(&self) -> Result<TaggedValue, String> {
-        AssertUnwindSafe(async { Executor::execute(&&self.0, Context::default()).await })
+        self.evaluate_with_context(Context::default()).await
+    }
+
+    pub(crate) async fn evaluate_at(
+        &self,
+        time: std::time::Duration,
+    ) -> Result<TaggedValue, String> {
+        let context = graphite_core_types::OwnedContextImpl::default()
+            .with_animation_time(time.as_secs_f64())
+            .into_context();
+        self.evaluate_with_context(context).await
+    }
+
+    async fn evaluate_with_context(
+        &self,
+        context: Context<'static>,
+    ) -> Result<TaggedValue, String> {
+        AssertUnwindSafe(async { Executor::execute(&&self.0, context).await })
             .catch_unwind()
             .await
             .map_err(|_| "The pinned Graphite evaluator stopped while running the numeric graph.")?

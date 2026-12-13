@@ -9,6 +9,43 @@ fn original_real(expression: &str) -> f64 {
 }
 
 #[test]
+fn at_gra_node_001_3_nc01_animation_seconds_are_independent_of_wall_time() {
+    use crate::Input;
+    use graphite_core_types::{
+        Node, OwnedContextImpl,
+        list::{Item, List},
+    };
+    use graphite_std::animation::{AnimationTimeNode, AnimationTimeNodeMapped};
+    futures::executor::block_on(async {
+        let rate =
+            |value| Item::new_from_element(value).with_attribute("origin", String::from("rate"));
+        let scalar = AnimationTimeNode::new(Input(()), Input(rate(2.)));
+        assert_eq!(scalar.eval(None).await, Item::new_from_element(0.));
+        for wall_time in [0., 1_699_999_999_987.] {
+            let context = OwnedContextImpl::default()
+                .with_real_time(wall_time)
+                .with_animation_time(0.5005)
+                .into_context();
+            assert_eq!(
+                scalar.eval(context.clone()).await,
+                Item::new_from_element(1.001)
+            );
+            for values in [vec![], vec![-1., 2., 0., 2.]] {
+                let rates: List<f64> = values.iter().copied().map(rate).collect();
+                let expected: List<f64> = values
+                    .into_iter()
+                    .map(|value| Item::new_from_element(value * 0.5005))
+                    .collect();
+                let output = AnimationTimeNodeMapped::new(Input(()), Input(rates))
+                    .eval(context.clone())
+                    .await;
+                assert_eq!(output, expected);
+            }
+        }
+    });
+}
+
+#[test]
 fn at_gra_node_206_207_208_3_nc26_assertions_keep_order_and_attributes() {
     use crate::Input;
     use graphite_core_types::{

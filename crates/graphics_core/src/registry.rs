@@ -1578,6 +1578,42 @@ mod tests {
     }
 
     #[test]
+    fn at_gra_node_001_1_animation_time_requires_the_animation_context() {
+        use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
+        use graphite_std::animation::animation_time;
+        let identifier = animation_time::IDENTIFIER;
+        assert_eq!(
+            identifier.as_str(),
+            "graphene_core::animation::AnimationTimeNode"
+        );
+        let entry = registered_node(identifier.as_str()).expect("Animation Time");
+        assert_eq!(entry.metadata.display_name, "Animation Time");
+        assert_eq!(entry.metadata.category, "Animation");
+        let [primary, rate] = entry.metadata.fields.as_slice() else {
+            panic!("primary and rate")
+        };
+        assert!(primary.hidden && !rate.hidden && !rate.exposed);
+        assert_eq!(rate.name, "Rate");
+        assert_eq!(animation_time::RateInput::INDEX, 1);
+        assert_eq!(entry.signatures.len(), 2);
+        assert_eq!(
+            entry.signatures.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([
+                ranked_signature([concrete!(()), item!(f64)], concrete!(Item<f64>)),
+                ranked_signature([concrete!(()), list!(f64)], concrete!(List<f64>)),
+            ])
+        );
+        let template = resolve_proto_node_type(identifier).expect("template");
+        assert_eq!(
+            template.node_template.inputs,
+            vec![
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::value(TaggedValue::Number(1.), false)
+            ]
+        );
+    }
+
+    #[test]
     fn at_gra_node_206_207_208_1_numeric_assertions_have_distinct_signed_and_decimal_profiles() {
         use graphite_editor::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
         use graphite_math_nodes::{as_integer, as_number};

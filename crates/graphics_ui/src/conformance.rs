@@ -17694,3 +17694,72 @@ async fn at_gra_text_001_2_create_editable_canvas_text(cx: &mut gpui::TestAppCon
 async fn at_gra_text_002_2_edit_the_addressed_canvas_text(cx: &mut gpui::TestAppContext) {
     crate::document_file::tests::verify_create_canvas_text(cx, true).await;
 }
+
+mod animation_clock_tests {
+    use crate::clock::{AnimationClock, AnimationMode};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn at_r21_3_elapsed_pause_resume_and_restart() -> Result<(), &'static str> {
+        let mut clock = AnimationClock::default();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert_eq!(clock.mode(), AnimationMode::Elapsed);
+        assert_eq!(clock.frames_per_second(), 30.);
+        assert_eq!(clock.time(start)?, Duration::ZERO);
+        clock.play(start);
+        clock.play(at(80));
+        clock.advance()?;
+        assert_eq!(clock.frame(), 1.);
+        clock.seek(AnimationMode::Elapsed, 12., 24.)?;
+        clock.pause(at(250));
+        clock.advance()?;
+        assert_eq!(clock.time(at(1250))?, Duration::from_millis(250));
+        assert_eq!(clock.frame(), 12.);
+        clock.seek(AnimationMode::Elapsed, 12.5, 24.)?;
+        clock.play(at(1250));
+        clock.advance()?;
+        assert_eq!(clock.frame(), 13.5);
+        assert_eq!(clock.time(at(1375))?, Duration::from_millis(375));
+        clock.restart(at(1375));
+        assert!(clock.is_playing());
+        assert_eq!(clock.frame(), 0.);
+        assert_eq!(clock.time(at(1395))?, Duration::from_millis(20));
+        clock.pause(at(1395));
+        clock.restart(at(1500));
+        assert!(!clock.is_playing());
+        assert_eq!(clock.time(at(2000))?, Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn at_r21_3_fractional_frame_time_and_invalid_rates() -> Result<(), &'static str> {
+        let now = Instant::now();
+        let mut clock = AnimationClock::default();
+        for (rate, micros) in [(24., 500_000), (24000. / 1001., 500_500), (60., 200_000)] {
+            clock.seek(AnimationMode::Frames, 12., rate)?;
+            assert_eq!(clock.time(now)?, Duration::from_micros(micros));
+        }
+        clock.seek(AnimationMode::Frames, 12.5, 25.)?;
+        assert_eq!(clock.interval()?, Duration::from_millis(40));
+        for invalid in [
+            0.,
+            -1.,
+            f64::NAN,
+            f64::INFINITY,
+            1e-12,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+        ] {
+            assert!(clock.seek(AnimationMode::Elapsed, 0., invalid).is_err());
+        }
+        for frame in [-0.5, f64::NAN, f64::INFINITY, f64::MIN_POSITIVE, f64::MAX] {
+            assert!(clock.seek(AnimationMode::Frames, frame, 25.).is_err());
+        }
+        assert_eq!(clock.time(now)?, Duration::from_millis(500));
+        clock.play(now);
+        clock.advance()?;
+        assert_eq!(clock.time(now)?, Duration::from_millis(540));
+        Ok(())
+    }
+}

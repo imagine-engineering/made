@@ -2737,6 +2737,7 @@ struct NodeCopyForm {
     opacity_tracks: [Rc<Cell<Option<GraphOpacityDrag>>>; 2],
     opacity_track_focus: [FocusHandle; 2],
     output_preview: NodeOutputPreview,
+    animation_preview: Option<Entity<crate::clock::AnimationPreview>>,
     document_run: NodeOutputPreview,
     document_run_evaluator: Option<Arc<GddNumericGraphEvaluator>>,
     port_rename: Option<PortRenameForm>,
@@ -2813,6 +2814,7 @@ impl NodeCopyForm {
                 })
             }),
             output_preview: NodeOutputPreview::Hidden,
+            animation_preview: None,
             document_run: NodeOutputPreview::Hidden,
             document_run_evaluator: None,
             port_rename: None,
@@ -3101,6 +3103,7 @@ impl NodeCopyForm {
         }
         self.active_network = index;
         self.selected = None;
+        self.animation_preview = None;
         self.output_preview = NodeOutputPreview::Hidden;
         self.port_rename = None;
         self.node_selection.clear();
@@ -16518,6 +16521,16 @@ canvas.resize_armed = !canvas.resize_armed;
         {
             if form.selected != Some(index) {
                 form.output_preview = NodeOutputPreview::Hidden;
+                form.animation_preview = node.is_animation_time().then(|| {
+                    cx.new(|cx| {
+                        crate::clock::AnimationPreview::new(
+                            form.snapshot.clone(),
+                            node.clone(),
+                            window,
+                            cx,
+                        )
+                    })
+                });
             }
             form.selected = Some(index);
             form.string_draft =
@@ -18133,6 +18146,7 @@ canvas.resize_armed = !canvas.resize_armed;
             self.select_copy_node(active, window, cx);
         } else {
             form.selected = None;
+            form.animation_preview = None;
             form.output_preview = NodeOutputPreview::Hidden;
             cx.notify();
         }
@@ -18280,6 +18294,7 @@ canvas.resize_armed = !canvas.resize_armed;
             self.select_copy_node(active, window, cx);
         } else {
             form.selected = None;
+            form.animation_preview = None;
             form.output_preview = NodeOutputPreview::Hidden;
             cx.notify();
         }
@@ -18396,6 +18411,7 @@ canvas.resize_armed = !canvas.resize_armed;
             self.select_copy_node(active, window, cx);
         } else {
             form.selected = None;
+            form.animation_preview = None;
             form.output_preview = NodeOutputPreview::Hidden;
             cx.notify();
         }
@@ -20488,6 +20504,7 @@ canvas.resize_armed = !canvas.resize_armed;
             self.select_copy_node(index, window, cx);
         } else {
             form.selected = None;
+            form.animation_preview = None;
             form.output_preview = NodeOutputPreview::Hidden;
         }
     }
@@ -24428,6 +24445,8 @@ canvas.resize_armed = !canvas.resize_armed;
                             })
                             .when_some(selected.numeric_input(), |panel, value| {
                                 let label = match value {
+                                    GddNumericValue::NumberList(_) if selected.is_animation_time() => "Rates per second (comma-separated)",
+                                    _ if selected.is_animation_time() => "Rate per second",
                                     GddNumericValue::Vector(_) => "Value (x, y)",
                                     GddNumericValue::NumberList(_) => "Value (comma-separated numbers)",
                                     _ => selected.literal_numeric_parameter_name().unwrap_or("Value"),
@@ -24785,7 +24804,8 @@ canvas.resize_armed = !canvas.resize_armed;
                                         }),
                                 )
                             })
-                            .when_some(SavedNodePreview::for_node(selected), |panel, preview| {
+                            .when_some(form.animation_preview.clone(), |panel, preview| panel.child(preview))
+                            .when_some(SavedNodePreview::for_node(selected).filter(|_| form.animation_preview.is_none()), |panel, preview| {
                                 panel.child(Self::render_node_output_preview(&form.output_preview, preview, cx))
                             })
                             .when(matches!(selected.layer_preview(), Some(GddGraphLayerPreview::Artboard { .. })), |panel| {
@@ -27805,6 +27825,111 @@ pub(crate) mod tests {
             );
             assert!(item.is_dirty(cx));
         });
+        assert_eq!(
+            filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
+            original.as_slice()
+        );
+    }
+
+    #[gpui::test]
+    async fn at_r21_3_workspace_previews_animation_frames_without_document_edits(
+        cx: &mut TestAppContext,
+    ) {
+        use graphite_graph_craft::document::{
+            DocumentNode, DocumentNodeImplementation, NodeId, NodeInput, value::TaggedValue,
+        };
+        let node = DocumentNode {
+            implementation: DocumentNodeImplementation::ProtoNode(
+                graphite_std::animation::animation_time::IDENTIFIER,
+            ),
+            inputs: vec![
+                NodeInput::value(TaggedValue::None, false),
+                NodeInput::value(TaggedValue::Number(2.), false),
+            ],
+            context_features: graphite_core_types::ContextDependencies {
+                extract: graphite_core_types::ContextFeatures::ANIMATION_TIME,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let original = inspector_nodes_archive([(NodeId(19), node)]).await;
+        let path = PathBuf::from("/project/animation-time.gdd.zip");
+        let (item, filesystem, window) = open_inspector_draft(cx, &path, &original).await;
+        window.simulate_resize(gpui::size(px(1280.), px(1600.)));
+        let preview = item.read_with(window, |item, _| {
+            let NodeCopyPanel::Ready(form) = &item.node_copy else {
+                panic!("Inspector")
+            };
+            form.animation_preview.clone().expect("Animation Time")
+        });
+        let (rate, frame) = preview.read_with(window, |preview, _| preview.test_inputs());
+        let sample = |window: &mut gpui::VisualTestContext| {
+            window.run_until_parked();
+            preview.read_with(window, |preview, _| preview.test_result())
+        };
+        rate.update_in(window, |editor, window, cx| {
+            editor.set_text("0", window, cx)
+        });
+        frame.update_in(window, |editor, window, cx| {
+            editor.set_text("12", window, cx)
+        });
+        paint(window);
+        click(window, "GRAPHITE-CLOCK-SEEK");
+        assert!(sample(window).is_err());
+        rate.update_in(window, |editor, window, cx| {
+            editor.set_text("24", window, cx)
+        });
+        paint(window);
+        click(window, "GRAPHITE-CLOCK-SEEK");
+        assert_eq!(
+            sample(window).expect("seek").as_deref(),
+            Some("Frame 12  ·  0.500000 s  ·  1")
+        );
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(42));
+        window.run_until_parked();
+        paint(window);
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        let paused = sample(window).expect("pause").expect("sample");
+        assert!(paused.starts_with("Frame 13  ·  0.541667 s"), "{paused}");
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        assert_eq!(sample(window).expect("paused"), Some(paused));
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(42));
+        assert!(
+            sample(window)
+                .expect("resumed")
+                .expect("sample")
+                .starts_with("Frame 14  ·  0.583333 s")
+        );
+        click(window, "GRAPHITE-CLOCK-RESTART");
+        assert_eq!(
+            sample(window).expect("restart").as_deref(),
+            Some("Frame 0  ·  0.000000 s  ·  0")
+        );
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        click(window, "GRAPHITE-CLOCK-ELAPSED");
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(125));
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        let elapsed = sample(window).expect("elapsed time").expect("sample");
+        assert!(elapsed.ends_with("0.125000 s  ·  0.25"), "{elapsed}");
+        click(window, "GRAPHITE-CLOCK-PLAY");
+        let weak_preview = preview.downgrade();
+        drop(preview);
+        item.update_in(window, |item, window, cx| item.toggle_node_copy(window, cx));
+        paint(window);
+        window.run_until_parked();
+        assert!(weak_preview.upgrade().is_none());
+        assert!(!item.read_with(window, |item, cx| item.is_dirty(cx)));
         assert_eq!(
             filesystem.load_bytes(&path).await.expect("ZIP").as_slice(),
             original.as_slice()

@@ -5903,6 +5903,18 @@ pub struct GddResolvedNumericPorts {
 }
 
 impl GddNumericGraphEvaluator {
+    pub async fn evaluate_at(
+        &self,
+        animation_time: std::time::Duration,
+    ) -> Result<GddNumericValue, GddArchiveError> {
+        let output = self
+            .evaluator
+            .evaluate_at(animation_time)
+            .await
+            .map_err(GddArchiveError::GraphNumericPreviewEvaluation)?;
+        preview_numeric_value(&output)
+    }
+
     pub fn resolved_ports(&self, node: &GddGraphNode) -> Option<GddResolvedNumericPorts> {
         if !Arc::ptr_eq(&self.snapshot, &node.snapshot) || self.network_path != node.network_path {
             return None;
@@ -7021,6 +7033,7 @@ pub struct GddGraphNode {
     can_supply_string_row: bool,
     can_supply_mapped_list: bool,
     can_preview_numeric_output: bool,
+    animation_time: bool,
     graphic_profile: Option<SavedGraphicProfile>,
     can_preview_merge_thumbnail: bool,
     is_document_output: bool,
@@ -7840,6 +7853,10 @@ impl GddGraphNode {
 
     pub fn can_preview_string_output(&self) -> bool {
         self.string_operation.is_some()
+    }
+
+    pub fn is_animation_time(&self) -> bool {
+        self.animation_time
     }
 
     pub fn can_preview_numeric_output(&self) -> bool {
@@ -8911,6 +8928,7 @@ impl InspectedGddV1 {
                     can_supply_string_row: false,
                     can_supply_mapped_list: false,
                     can_preview_numeric_output: false,
+                    animation_time: false,
                     graphic_profile: None,
                     can_preview_merge_thumbnail: false,
                     is_document_output: false,
@@ -9151,6 +9169,7 @@ impl InspectedGddV1 {
                 && let Some(document) = interface.document_node(&node.local_id, path)
             {
                 node.boolean_input = graph_boolean_literal(document);
+                node.animation_time = animation_rate_port(document).is_some();
                 node.axis_input = graph_axis_literal(document);
                 node.combine_vec2_inputs =
                     [XY::X, XY::Y].map(|axis| combine_vec2_literal(document, axis));
@@ -11398,7 +11417,7 @@ impl InspectedGddV1 {
             .await
     }
 
-    async fn prepare_graph_numeric_output(
+    pub async fn prepare_graph_numeric_output(
         &self,
         node: &GddGraphNode,
     ) -> Result<GddNumericGraphEvaluator, GddArchiveError> {
@@ -29789,6 +29808,12 @@ fn validate_numeric_preview_literal(
     index: usize,
     value: &TaggedValue,
 ) -> Result<(), GddArchiveError> {
+    if identifier == &graphite_std::animation::animation_time::IDENTIFIER
+        && index == 0
+        && matches!(value, TaggedValue::None)
+    {
+        return Ok(());
+    }
     let boolean_port = numeric_boolean_port(identifier).is_some_and(|(port, _)| port == index);
     if boolean_port && matches!(value, TaggedValue::Bool(_)) {
         return Ok(());
@@ -29817,6 +29842,36 @@ fn validate_numeric_preview_literal(
         .ok_or(GddArchiveError::UnsupportedGraphNumericPreview)
 }
 
+fn animation_rate_port(document: &DocumentNode) -> Option<GddNumericPort> {
+    let [primary, rate] = document.inputs.as_slice() else {
+        return None;
+    };
+    if !matches!(&document.implementation, DocumentNodeImplementation::ProtoNode(identifier)
+        if identifier == &graphite_std::animation::animation_time::IDENTIFIER)
+        || !document.visible
+        || document.call_argument
+            != graphite_core_types::concrete!(graphite_core_types::Context<'static>)
+        || document.context_features
+            != (graphite_core_types::ContextDependencies {
+                extract: graphite_core_types::ContextFeatures::ANIMATION_TIME,
+                ..Default::default()
+            })
+        || primary.is_exposed()
+        || !matches!(primary.as_value(), Some(TaggedValue::None))
+    {
+        return None;
+    }
+    let value = rate.as_value()?;
+    if !matches!(value, TaggedValue::Number(_) | TaggedValue::Numbers(_)) {
+        return None;
+    }
+    Some(GddNumericPort {
+        index: 1,
+        value: preview_numeric_value(value).ok()?,
+        exposed: rate.is_exposed(),
+    })
+}
+
 fn numeric_assertion_port(document: &DocumentNode) -> Option<GddNumericPort> {
     let (value, exposed) = crate::evaluate::numeric_assertion_input(document)?;
     Some(GddNumericPort {
@@ -29830,6 +29885,10 @@ fn numeric_preview_inputs(document: &DocumentNode) -> Option<&[NodeInput]> {
     let DocumentNodeImplementation::ProtoNode(identifier) = &document.implementation else {
         return None;
     };
+    if identifier == &graphite_std::animation::animation_time::IDENTIFIER {
+        animation_rate_port(document)?;
+        return Some(document.inputs.as_slice());
+    }
     if crate::evaluate::numeric_assertion(identifier) {
         numeric_assertion_port(document)?;
         return Some(document.inputs.as_slice());
@@ -30253,6 +30312,12 @@ fn graph_numeric_input(
             value: GddNumericValue::Integer(*count),
             exposed: false,
         }));
+    }
+    if identifier == &graphite_std::animation::animation_time::IDENTIFIER
+        && !interface.is_layer(&node.local_id, path)
+    {
+        return animation_rate_port(interface.document_node(&node.local_id, path)?)
+            .map(GddNumericInput::Literal);
     }
     if crate::evaluate::numeric_assertion(identifier) && !interface.is_layer(&node.local_id, path) {
         let document = interface.document_node(&node.local_id, path)?;
@@ -47320,6 +47385,106 @@ mod tests {
                     .expect("untouched source"),
                 original_archive
             );
+        });
+    }
+
+    #[test]
+    fn at_gra_node_001_2_animation_time_tracks_fractional_context_and_edited_rate() {
+        use graphite_std::animation::animation_time;
+        use std::time::Duration;
+        futures::executor::block_on(async {
+            let mut time = resolve_proto_node_type(animation_time::IDENTIFIER)
+                .expect("Animation Time")
+                .node_template_input_override([])
+                .into_parts()
+                .0;
+            assert!(animation_rate_port(&time).is_some());
+            let mut wrong = time.clone();
+            wrong.context_features = Default::default();
+            assert!(numeric_preview_inputs(&wrong).is_none());
+            wrong = time.clone();
+            wrong.visible = false;
+            assert!(numeric_preview_inputs(&wrong).is_none());
+            for input in [
+                TaggedValue::Number(2.),
+                TaggedValue::Numbers(vec![2., -1., 0.]),
+            ] {
+                *time.inputs.get_mut(1).expect("Rate") = NodeInput::value(input.clone(), false);
+                let graph = NodeNetwork {
+                    nodes: [(NodeId(8), time.clone())].into_iter().collect(),
+                    ..Default::default()
+                };
+                let mut owner = document();
+                let resources = HashMapResourceStorage::new();
+                owner
+                    .commit_from_runtime(
+                        &graph,
+                        &graphite_document_graph_storage::NoMetadata,
+                        &graphite_resource::ResourceRegistry::new(),
+                        &resources,
+                    )
+                    .expect("save animation graph");
+                let bytes: Arc<[u8]> = owner
+                    .export_to_bytes(
+                        ExportFormat::Zip,
+                        ExportOptions::default(),
+                        &resources,
+                        None,
+                    )
+                    .await
+                    .expect("ZIP")
+                    .into();
+                let archive = open_gdd_zip(&bytes, budget()).await.expect("open");
+                let nodes = archive.graph_nodes().await.expect("animation");
+                let [node] = nodes.as_slice() else {
+                    panic!("one animation node")
+                };
+                assert!(node.is_animation_time());
+                let evaluator = archive
+                    .prepare_graph_numeric_output(node)
+                    .await
+                    .expect("compile");
+                for micros in [0, 500000, 500500, 500500, 1000000, 0] {
+                    let time = Duration::from_micros(micros);
+                    let seconds = time.as_secs_f64();
+                    let expected = if matches!(input, TaggedValue::Number(_)) {
+                        GddNumericValue::Number(seconds * 2.)
+                    } else {
+                        GddNumericValue::NumberList(Arc::from([seconds * 2., -seconds, 0.]))
+                    };
+                    assert!(
+                        evaluator
+                            .evaluate_at(time)
+                            .await
+                            .expect("sample")
+                            .same_value(&expected)
+                    );
+                }
+                if matches!(input, TaggedValue::Number(_)) {
+                    let changed = archive
+                        .set_graph_numeric_input_in_copy(
+                            node,
+                            GddNumericValue::Number(4.),
+                            budget(),
+                        )
+                        .await
+                        .expect("edit rate");
+                    let nodes = changed.graph_nodes().await.expect("updated");
+                    let new = nodes.first().expect("node");
+                    assert!(evaluator.resolved_ports(new).is_none());
+                    let updated = changed
+                        .prepare_graph_numeric_output(new)
+                        .await
+                        .expect("new evaluator");
+                    assert!(
+                        updated
+                            .evaluate_at(Duration::from_millis(500))
+                            .await
+                            .expect("new sample")
+                            .same_value(&GddNumericValue::Number(2.))
+                    );
+                }
+            }
         });
     }
 

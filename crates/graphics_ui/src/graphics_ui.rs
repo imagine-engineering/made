@@ -9,6 +9,7 @@ pub mod storage;
 mod canvas;
 mod canvas_grid;
 mod canvas_overlay;
+mod clock;
 mod document_file;
 mod graph;
 mod layers;
