@@ -237,7 +237,7 @@ def main():
             editor = application / "Contents/MacOS" / executable
             if arguments.product == "jvm":
                 for binary in (cli, editor):
-                    run(["lipo", "-verify_arch", "arm64", str(binary)])
+                    run(["lipo", str(binary), "-verify_arch", "arm64"])
             check_launch(cli, editor, plan, version)
         else:
             application = directory / "installed"

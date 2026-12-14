@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -201,6 +202,100 @@ class GroovyLinuxBundleSmoke(unittest.TestCase):
                 self.assertTrue(receipt["product_identity_and_artwork_verified"])
                 self.assertTrue(receipt["qualification_only"])
                 self.assertEqual(receipt["tag"], "")
+
+
+class GroovyMacosBundleSmoke(unittest.TestCase):
+    def test_groovy_macos_lipo_verify_arch_argument_order(self):
+        script = Path(__file__).resolve().with_name("smoke-product-bundle")
+        loader = importlib.machinery.SourceFileLoader("smoke_product_bundle", str(script))
+        smoke = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(smoke)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = "aarch64-apple-darwin"
+            version = "0.1.0-rc.1"
+            display = "Groovy Preview"
+            executable = "groovy"
+            identifier = "dev.ideflavors.jvm.preview"
+            release_dir = root / "release"
+            release_dir.mkdir()
+            artifact = release_dir / f"jvm-{version}-macos-aarch64.dmg"
+            artifact.write_bytes(b"dmg")
+            plan = {
+                "commit_sha": DECISION["commit_sha"], "product_id": "jvm", "platform": "macos",
+                "target": target, "channel": "preview", "version": version, "display_name": display,
+                "application_features": ["agentic-tools", "jvm-tools"], "remote_server_features": ["jvm-tools"],
+                "artifact_name": artifact.name, "preparation_scope": release.MIXED_PREVIEW_SCOPE,
+                "target_dir": str(root), "executable_name": executable, "bundle_identifier": identifier,
+                "update_namespace": "jvm", "url_scheme": "ide-jvm", "signing": "off",
+                "macos_minimum_system_version": "13.3",
+            }
+            plan_file = root / "plan.json"
+            plan_file.write_text(json.dumps(plan))
+            icon_set = Path("assets/product_flavors/jvm")
+            lipo_calls = []
+
+            def fake_run(arguments, **kwargs):
+                command = arguments[0]
+                if command == "ditto":
+                    application = Path(arguments[2])
+                    resources = application / "Contents/Resources"
+                    macos = application / "Contents/MacOS"
+                    git_core = resources / "git/libexec/git-core"
+                    resources.mkdir(parents=True)
+                    macos.mkdir(parents=True)
+                    git_core.mkdir(parents=True)
+                    shutil.copyfile(icon_set / "app-icon.png", resources / "product-app-icon.png")
+                    if (icon_set / "app-icon.icns").is_file():
+                        shutil.copyfile(icon_set / "app-icon.icns", resources / "product-app-icon.icns")
+                        shutil.copyfile(icon_set / "app-icon.icns", resources / "Document.icns")
+                    metadata = {
+                        "CFBundleName": display,
+                        "CFBundleIdentifier": identifier,
+                        "CFBundleExecutable": executable,
+                        "CFBundleShortVersionString": "0.1.0",
+                        "ProductReleaseVersion": version,
+                        "CFBundleVersion": "0.1.0",
+                        "LSMinimumSystemVersion": "13.3",
+                    }
+                    if (icon_set / "app-icon.icns").is_file():
+                        metadata["CFBundleIconFile"] = "product-app-icon.icns"
+                    with (application / "Contents/Info.plist").open("wb") as handle:
+                        plistlib.dump(metadata, handle)
+                    (macos / "cli").write_bytes(b"")
+                    (macos / executable).write_bytes(b"")
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+                if command.endswith("/launch-git"):
+                    if arguments[1] == "--version":
+                        return subprocess.CompletedProcess(arguments, 0, "git version 2.47.0\n", "")
+                    if arguments[1] == "--exec-path":
+                        git_core = Path(command).parent / "libexec/git-core"
+                        return subprocess.CompletedProcess(arguments, 0, f"{git_core}\n", "")
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+                if command == "lipo":
+                    lipo_calls.append(list(arguments))
+                    return subprocess.CompletedProcess(arguments, 0, "", "")
+                return subprocess.CompletedProcess(arguments, 0, "", "")
+
+            environment = dict(
+                CARGO_TARGET_DIR=str(root), RELEASE_VERSION=version, RELEASE_TAG="",
+                RELEASE_PREPARATION_SCOPE=release.MIXED_PREVIEW_SCOPE, ZED_RELEASE_CHANNEL="preview",
+                ZED_PRODUCT_SIGNING="off", ZED_PRODUCT_ARTIFACT_NAME=artifact.name,
+                ZED_PRODUCT_APP_FEATURES=",".join(plan["application_features"]),
+                ZED_PRODUCT_REMOTE_FEATURES=",".join(plan["remote_server_features"]),
+            )
+            argv = [str(script), "--product", "jvm", "--platform", "macos", "--target", target,
+                    "--plan", str(plan_file), "--commit-sha", DECISION["commit_sha"]]
+            with patch.dict(os.environ, environment), patch.object(sys, "argv", argv), \
+                    patch.object(smoke, "run", side_effect=fake_run), \
+                    patch.object(smoke, "check_launch") as launch:
+                smoke.main()
+                launch.assert_called_once()
+            self.assertEqual(len(lipo_calls), 2)
+            for call, binary_name in zip(lipo_calls, ("cli", executable)):
+                self.assertEqual(call[0], "lipo")
+                self.assertTrue(call[1].endswith(f"/Contents/MacOS/{binary_name}"), call)
+                self.assertEqual(call[2:], ["-verify_arch", "arm64"])
 
 
 class Eligibility(unittest.TestCase):
