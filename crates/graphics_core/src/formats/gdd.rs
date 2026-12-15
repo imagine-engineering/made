@@ -28624,7 +28624,7 @@ fn stage_zip(bytes: &[u8], budget: &GddArchiveBudget) -> Result<StagedArchive, G
             .and_then(|start| start.checked_add(entry.compressed_size()))
             .filter(|end| *end <= directory_start)
             .ok_or(GddArchiveError::InconsistentEntries)?;
-        let name = entry.name().to_owned();
+        let name = entry.name()?.into_owned();
         let size = entry.size();
         entries.stage(name, size, entry)?;
     }
