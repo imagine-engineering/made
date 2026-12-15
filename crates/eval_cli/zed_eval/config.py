@@ -75,10 +75,14 @@ def judge_verifier_args(judge: JudgeConfig, judge_model: str) -> list[str]:
 
 
 def redacted_command(command: list[str]) -> str:
-    return shlex.join(
-        "EVAL_API_KEY=<redacted>" if argument.startswith("EVAL_API_KEY=") else argument
-        for argument in command
-    )
+    def _redact_argument(argument: str) -> str:
+        if argument.startswith("EVAL_API_KEY="):
+            return "EVAL_API_KEY=<redacted>"
+        if argument.startswith("secrets="):
+            return "secrets=<redacted>"
+        return argument
+
+    return shlex.join(_redact_argument(argument) for argument in command)
 
 
 JUDGES: dict[str, JudgeConfig] = {
