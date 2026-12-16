@@ -234,6 +234,7 @@ class GroovyMacosBundleSmoke(unittest.TestCase):
             plan_file.write_text(json.dumps(plan))
             icon_set = Path("assets/product_flavors/jvm")
             lipo_calls = []
+            otool_calls = []
 
             def fake_run(arguments, **kwargs):
                 command = arguments[0]
@@ -272,6 +273,15 @@ class GroovyMacosBundleSmoke(unittest.TestCase):
                         git_core = Path(command).parent / "libexec/git-core"
                         return subprocess.CompletedProcess(arguments, 0, f"{git_core}\n", "")
                     return subprocess.CompletedProcess(arguments, 0, "", "")
+                if command == "otool":
+                    otool_calls.append(list(arguments))
+                    stdout = (
+                        f"{arguments[2]}:\n"
+                        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 2420.0.0)\n"
+                        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.100.2)\n"
+                        "\t@rpath/libswiftCore.dylib (compatibility version 1.0.0, current version 5.10.0)\n"
+                    )
+                    return subprocess.CompletedProcess(arguments, 0, stdout, "")
                 if command == "lipo":
                     lipo_calls.append(list(arguments))
                     return subprocess.CompletedProcess(arguments, 0, "", "")
@@ -291,11 +301,40 @@ class GroovyMacosBundleSmoke(unittest.TestCase):
                     patch.object(smoke, "check_launch") as launch:
                 smoke.main()
                 launch.assert_called_once()
+            self.assertEqual(len(otool_calls), 2)
+            for call, binary_name in zip(otool_calls, ("cli", executable)):
+                self.assertEqual(call[:2], ["otool", "-L"])
+                self.assertTrue(call[2].endswith(f"/Contents/MacOS/{binary_name}"), call)
             self.assertEqual(len(lipo_calls), 2)
             for call, binary_name in zip(lipo_calls, ("cli", executable)):
                 self.assertEqual(call[0], "lipo")
                 self.assertTrue(call[1].endswith(f"/Contents/MacOS/{binary_name}"), call)
                 self.assertEqual(call[2:], ["-verify_arch", "arm64"])
+
+    def test_macos_smoke_rejects_non_system_dylibs(self):
+        script = Path(__file__).resolve().with_name("smoke-product-bundle")
+        loader = importlib.machinery.SourceFileLoader("smoke_product_bundle", str(script))
+        smoke = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(smoke)
+        binary = Path("/tmp/Groovy Preview.app/Contents/MacOS/groovy")
+        for bad_dependency in (
+            "/opt/homebrew/opt/freetype/lib/libfreetype.6.dylib",
+            "/usr/local/lib/libfreetype.6.dylib",
+            "@rpath/libfreetype.6.dylib",
+            "/usr/lib/../opt/homebrew/lib/libfreetype.6.dylib",
+        ):
+            with self.subTest(dependency=bad_dependency):
+                stdout = (
+                    f"{binary}:\n"
+                    "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.100.2)\n"
+                    f"\t{bad_dependency} (compatibility version 27.0.0, current version 27.2.0)\n"
+                )
+                with patch.object(smoke, "run", return_value=subprocess.CompletedProcess(["otool", "-L", str(binary)], 0, stdout, "")):
+                    with self.assertRaisesRegex(RuntimeError, "Non-system macOS dynamic library dependencies"):
+                        smoke.check_macos_dynamic_libraries(binary)
+        with patch.object(smoke, "run", return_value=subprocess.CompletedProcess(["otool", "-L", str(binary)], 0, f"{binary}:\n", "")):
+            with self.assertRaisesRegex(RuntimeError, "Empty macOS dynamic library inventory"):
+                smoke.check_macos_dynamic_libraries(binary)
 
 
 class Eligibility(unittest.TestCase):

@@ -137,6 +137,10 @@ fi
 # Deal with versions of macOS that don't include libstdc++ headers
 export CXXFLAGS="-stdlib=libc++"
 
+# Force freetype-sys to compile its bundled static FreeType2 instead of
+# dynamically linking a host Homebrew libfreetype.6.dylib.
+export FREETYPE2_NO_PKG_CONFIG=1
+
 version_info=$(rustc --version --verbose)
 host_line=$(echo "$version_info" | grep host)
 target_triple=${host_line#*: }
@@ -198,12 +202,50 @@ if [[ "$rust_tools" = true && "$bundle_phase" != "remote-server" ]]; then
     test -f "${native_runtime_helper_entitlements}"
 fi
 
+function verify_macos_dynamic_libraries() {
+    local binary_path=$1
+    local libraries
+    libraries=$(/usr/bin/otool -L "$binary_path")
+    python3 - "$binary_path" "$libraries" <<'MACOS_DYLIB_POLICY'
+import sys
+
+binary_path, libraries = sys.argv[1:]
+dependencies = []
+unexpected = []
+for line in libraries.splitlines():
+    if not line.startswith((" ", "\t")):
+        continue
+    dependency = line.strip().split(" (compatibility version ", 1)[0]
+    dependencies.append(dependency)
+    is_system = dependency.startswith(("/usr/lib/", "/System/Library/"))
+    is_swift_rpath = (
+        dependency.startswith("@rpath/libswift")
+        and "/" not in dependency[len("@rpath/"):]
+    )
+    if ".." in dependency.split("/") or not (is_system or is_swift_rpath):
+        unexpected.append(dependency)
+
+if not dependencies:
+    raise SystemExit(f"Empty dynamic library inventory for {binary_path}")
+if unexpected:
+    raise SystemExit(
+        f"Non-system macOS dynamic library dependencies in {binary_path}: {', '.join(unexpected)}"
+    )
+MACOS_DYLIB_POLICY
+}
+
 if [[ "$bundle_phase" == "application" ]]; then
     test -x "${cargo_target_dir}/${target_triple}/${target_dir}/zed"
     test -x "${cargo_target_dir}/${target_triple}/${target_dir}/cli"
+    verify_macos_dynamic_libraries "${cargo_target_dir}/${target_triple}/${target_dir}/zed"
+    verify_macos_dynamic_libraries "${cargo_target_dir}/${target_triple}/${target_dir}/cli"
+    if [[ "$sim" = true ]]; then
+        verify_macos_dynamic_libraries "${cargo_target_dir}/${target_triple}/${target_dir}/sim-worker"
+    fi
     exit 0
 elif [[ "$bundle_phase" == "remote-server" ]]; then
     test -x "${cargo_target_dir}/${target_triple}/${target_dir}/remote_server"
+    verify_macos_dynamic_libraries "${cargo_target_dir}/${target_triple}/${target_dir}/remote_server"
     exit 0
 fi
 
@@ -597,13 +639,17 @@ function sign_binary() {
 
 cp "${cargo_target_dir}/${target_triple}/${target_dir}/zed" "${app_path}/Contents/MacOS/${ZED_PRODUCT_EXECUTABLE}"
 cp "${cargo_target_dir}/${target_triple}/${target_dir}/cli" "${app_path}/Contents/MacOS/cli"
+verify_macos_dynamic_libraries "${app_path}/Contents/MacOS/${ZED_PRODUCT_EXECUTABLE}"
+verify_macos_dynamic_libraries "${app_path}/Contents/MacOS/cli"
 if [[ "$sim" = true ]]; then
     cp "${cargo_target_dir}/${target_triple}/${target_dir}/sim-worker" "${app_path}/Contents/MacOS/sim-worker"
+    verify_macos_dynamic_libraries "${app_path}/Contents/MacOS/sim-worker"
 fi
 if [[ "$rust_tools" = true ]]; then
     cp "${cargo_target_dir}/${target_triple}/${target_dir}/native-cargo-runtime-observer" "${app_path}/Contents/MacOS/native-cargo-runtime-observer"
 fi
 sign_app_binaries
 
+verify_macos_dynamic_libraries "${cargo_target_dir}/${target_triple}/release/remote_server"
 sign_binary "${cargo_target_dir}/${target_triple}/release/remote_server"
 gzip -f --stdout --best "${cargo_target_dir}/${target_triple}/release/remote_server" > "${cargo_target_dir}/${ZED_PRODUCT_ID}-remote-server-macos-$arch_suffix.gz"
