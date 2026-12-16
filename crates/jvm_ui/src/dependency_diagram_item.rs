@@ -16,14 +16,15 @@ use crate::dependency_diagram_menu::{
     DependencyDiagramContextTarget, DependencyDiagramMenuCommand, DependencyDiagramMenuSnapshot,
     dependency_diagram_menu_available, stage_dependency_diagram_target,
 };
-use crate::dependency_graph_canvas::{CanvasGraph, CanvasLayout, CanvasNode, CanvasState};
+use crate::dependency_graph_canvas::{
+    CanvasGraph, CanvasLayout, CanvasNode, CanvasState, GraphPoint, GraphSize,
+};
 use crate::{FocusNextGroovyControl, FocusPreviousGroovyControl};
 use gpui::{
     App, AppContext as _, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, FontWeight,
     Render, SharedString, Task, Window, actions,
 };
 use picker::{Picker, PickerDelegate};
-use sim_runtime::graph::{GraphPoint, GraphSize};
 use std::{collections::BTreeSet, sync::Arc};
 use workspace::Workspace;
 
@@ -392,7 +393,7 @@ pub struct DependencyDiagramItem {
     scope_options: Vec<String>,
     structure_visible: bool,
     overview_drag: bool,
-    overview_origin: std::sync::Arc<std::sync::Mutex<sim_runtime::graph::GraphPoint>>,
+    overview_origin: std::sync::Arc<std::sync::Mutex<GraphPoint>>,
     context_state: std::sync::Arc<crate::dependency_diagram_menu::DependencyDiagramContextState>,
     context_handle: ui::RightClickMenuHandle<ui::ContextMenu>,
     save_image_task: Option<Task<()>>,
@@ -451,9 +452,7 @@ impl DependencyDiagramItem {
             scope_options: derivation.scope_options,
             structure_visible: false,
             overview_drag: false,
-            overview_origin: std::sync::Arc::new(std::sync::Mutex::new(
-                sim_runtime::graph::GraphPoint::ZERO,
-            )),
+            overview_origin: std::sync::Arc::new(std::sync::Mutex::new(GraphPoint::ZERO)),
             context_state,
             context_handle,
             save_image_task: None,
@@ -588,7 +587,7 @@ impl DependencyDiagramItem {
     pub fn zoom_canvas(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.canvas.update(cx, |canvas, cx| {
             let size = *canvas.canvas_size.lock().expect("canvas size");
-            let anchor = sim_runtime::graph::GraphPoint {
+            let anchor = GraphPoint {
                 x: size.width / 2.0,
                 y: size.height / 2.0,
             };
@@ -772,7 +771,7 @@ impl DependencyDiagramItem {
             position
         } else {
             let size = *canvas.canvas_size.lock().expect("canvas size");
-            sim_runtime::graph::GraphPoint {
+            GraphPoint {
                 x: size.width / 2.0,
                 y: size.height / 2.0,
             }
@@ -1577,7 +1576,7 @@ impl DependencyDiagramItem {
                 cx.listener(|item, event: &gpui::MouseDownEvent, _, cx| {
                     item.overview_drag = true;
                     item.move_viewport_to_overview(
-                        sim_runtime::graph::GraphPoint {
+                        GraphPoint {
                             x: event.position.x.into(),
                             y: event.position.y.into(),
                         },
@@ -1588,7 +1587,7 @@ impl DependencyDiagramItem {
             .on_mouse_move(cx.listener(|item, event: &gpui::MouseMoveEvent, _, cx| {
                 if item.overview_drag && event.pressed_button == Some(gpui::MouseButton::Left) {
                     item.move_viewport_to_overview(
-                        sim_runtime::graph::GraphPoint {
+                        GraphPoint {
                             x: event.position.x.into(),
                             y: event.position.y.into(),
                         },
@@ -1606,11 +1605,10 @@ impl DependencyDiagramItem {
             )
             .child(gpui::canvas(
                 move |bounds, _, _| {
-                    *overview_origin.lock().expect("overview origin") =
-                        sim_runtime::graph::GraphPoint {
-                            x: bounds.origin.x.into(),
-                            y: bounds.origin.y.into(),
-                        };
+                    *overview_origin.lock().expect("overview origin") = GraphPoint {
+                        x: bounds.origin.x.into(),
+                        y: bounds.origin.y.into(),
+                    };
                 },
                 |_, _, _, _| {},
             ));
@@ -1724,22 +1722,18 @@ impl DependencyDiagramItem {
 
     /// Recentres the canvas viewport on the graph position the pointer points
     /// at inside the Structure overview.
-    fn move_viewport_to_overview(
-        &mut self,
-        position: sim_runtime::graph::GraphPoint,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_viewport_to_overview(&mut self, position: GraphPoint, cx: &mut Context<Self>) {
         let overview_origin = *self.overview_origin.lock().expect("overview origin");
         let bounds = self.canvas.read(cx).graph.bounds;
         let scale = self.overview_scale(cx);
         if scale <= 0.0 {
             return;
         }
-        let local = sim_runtime::graph::GraphPoint {
+        let local = GraphPoint {
             x: position.x - overview_origin.x,
             y: position.y - overview_origin.y,
         };
-        let graph_position = sim_runtime::graph::GraphPoint {
+        let graph_position = GraphPoint {
             x: bounds.origin.x + local.x / scale,
             y: bounds.origin.y + local.y / scale,
         };
@@ -2447,7 +2441,7 @@ mod tests {
         // Fit uses the painted canvas size; zoom moves within the bounds.
         item.update(cx, |item, cx| {
             item.canvas.update(cx, |canvas, _| {
-                *canvas.canvas_size.lock().expect("canvas size") = sim_runtime::graph::GraphSize {
+                *canvas.canvas_size.lock().expect("canvas size") = GraphSize {
                     width: 800.0,
                     height: 600.0,
                 };
@@ -2523,16 +2517,16 @@ mod tests {
                 .map(|index| {
                     (
                         format!("n{index}"),
-                        sim_runtime::graph::GraphPoint {
+                        GraphPoint {
                             x: index as f32 * 100.0,
                             y: 0.0,
                         },
                     )
                 })
                 .collect(),
-            bounds: sim_runtime::graph::GraphRect {
-                origin: sim_runtime::graph::GraphPoint { x: 0.0, y: 0.0 },
-                size: sim_runtime::graph::GraphSize {
+            bounds: crate::dependency_graph_canvas::GraphRect {
+                origin: GraphPoint { x: 0.0, y: 0.0 },
+                size: GraphSize {
                     width: 2400.0,
                     height: 44.0,
                 },
@@ -2555,7 +2549,7 @@ mod tests {
         });
         item.update(cx, |item, cx| {
             item.canvas.update(cx, |canvas, _| {
-                *canvas.canvas_size.lock().expect("canvas size") = sim_runtime::graph::GraphSize {
+                *canvas.canvas_size.lock().expect("canvas size") = GraphSize {
                     width: 800.0,
                     height: 600.0,
                 };
@@ -2581,7 +2575,7 @@ mod tests {
         // The node sits at the canvas centre: offset = centre - position*scale.
         let expected_offset = {
             let scale = cx.update(|_, cx| item.read(cx).canvas.read(cx).viewport.scale);
-            sim_runtime::graph::GraphPoint {
+            GraphPoint {
                 x: 400.0 - 2300.0 * scale,
                 y: 300.0,
             }
@@ -2667,7 +2661,7 @@ mod tests {
         let press = gpui::point(px(pointer.x), px(pointer.y));
         cx.simulate_mouse_down(press, gpui::MouseButton::Left, Default::default());
         let offset = cx.update(|_, cx| item.read(cx).canvas.read(cx).viewport.offset);
-        let expected = sim_runtime::graph::GraphPoint {
+        let expected = GraphPoint {
             x: canvas_size.width / 2.0 - (bounds_origin.x + 60.0 / scale) * viewport_scale,
             y: canvas_size.height / 2.0 - (bounds_origin.y + 30.0 / scale) * viewport_scale,
         };

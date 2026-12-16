@@ -276,6 +276,9 @@ pub fn run(args: BundleArgs) -> Result<()> {
         });
     }
     command.current_dir(&root);
+    if platform == Platform::Macos {
+        command.env("FREETYPE2_NO_PKG_CONFIG", "1");
+    }
     if let Some(version) = &product.macos_minimum_system_version {
         command.env("ZED_PRODUCT_MACOS_MINIMUM_SYSTEM_VERSION", version);
     }

@@ -11,8 +11,92 @@ use gpui::px;
 use project::jvm_project::{
     GradleDependencyEdge, GradleDependencySelector, GradleResolutionGraph, MavenDependencyGraph,
 };
-use sim_runtime::graph::{GraphPoint, GraphRect, GraphSize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl GraphPoint {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    pub fn translated(self, delta: Self) -> Self {
+        Self {
+            x: self.x + delta.x,
+            y: self.y + delta.y,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Default for GraphSize {
+    fn default() -> Self {
+        Self {
+            width: 240.0,
+            height: 120.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GraphRect {
+    pub origin: GraphPoint,
+    pub size: GraphSize,
+}
+
+impl GraphRect {
+    pub fn contains(self, point: GraphPoint) -> bool {
+        point.x >= self.origin.x
+            && point.y >= self.origin.y
+            && point.x <= self.origin.x + self.size.width
+            && point.y <= self.origin.y + self.size.height
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        self.origin.x <= other.origin.x + other.size.width
+            && self.origin.x + self.size.width >= other.origin.x
+            && self.origin.y <= other.origin.y + other.size.height
+            && self.origin.y + self.size.height >= other.origin.y
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphViewport {
+    pub offset: GraphPoint,
+    pub scale: f32,
+}
+
+impl Default for GraphViewport {
+    fn default() -> Self {
+        Self {
+            offset: GraphPoint::ZERO,
+            scale: 1.0,
+        }
+    }
+}
+
+impl GraphViewport {
+    pub fn screen_to_graph(&self, point: GraphPoint) -> GraphPoint {
+        GraphPoint {
+            x: (point.x - self.offset.x) / self.scale,
+            y: (point.y - self.offset.y) / self.scale,
+        }
+    }
+
+    pub fn graph_to_screen(&self, point: GraphPoint) -> GraphPoint {
+        GraphPoint {
+            x: point.x * self.scale + self.offset.x,
+            y: point.y * self.scale + self.offset.y,
+        }
+    }
+}
 
 /// Visible canvas budgets. They mirror the existing diagram budgets so larger
 /// admitted facts stay bounded and explicitly marked as truncated.
@@ -773,7 +857,7 @@ fn point_segment_distance(point: GraphPoint, start: GraphPoint, end: GraphPoint)
 /// editor item); rendered with `Render`.
 pub struct CanvasState {
     pub graph: CanvasGraph,
-    pub viewport: sim_runtime::graph::GraphViewport,
+    pub viewport: GraphViewport,
     pub selection: BTreeSet<String>,
     /// Node ids of the active inspection highlight (selected node, neighbours,
     /// active paths).
@@ -808,7 +892,7 @@ impl CanvasState {
         Self {
             edge_paths: edge_paths(&graph),
             graph,
-            viewport: sim_runtime::graph::GraphViewport::default(),
+            viewport: GraphViewport::default(),
             selection: BTreeSet::new(),
             inspected: Vec::new(),
             inspected_edges: BTreeSet::new(),

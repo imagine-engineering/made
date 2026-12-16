@@ -21,7 +21,7 @@ use crate::dependency_diagram_item::{
     ToggleDependencyDiagramStructure, UseHorizontalDependencyLayout, UseVerticalDependencyLayout,
     ZoomDependencyDiagramIn, ZoomDependencyDiagramOut,
 };
-use sim_runtime::graph::GraphPoint;
+use crate::dependency_graph_canvas::GraphPoint;
 
 /// The object a context menu acts on, staged from the secondary-click target.
 #[derive(Clone, Debug, Eq, PartialEq)]
