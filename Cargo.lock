@@ -1923,7 +1923,7 @@ dependencies = [
  "hyper-util",
  "pin-project-lite",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -2292,7 +2292,7 @@ dependencies = [
  "clang-sys",
  "itertools 0.11.0",
  "log",
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "regex",
@@ -2417,14 +2417,14 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq 0.4.2",
+ "constant_time_eq",
  "cpufeatures 0.3.0",
 ]
 
 [[package]]
 name = "blending-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "glam 0.33.12",
@@ -2526,7 +2526,7 @@ checksum = "89ec27229c38ed0eb3c0feee3d2c1d6a4379ae44f418a29a658890e062d8f365"
 dependencies = [
  "darling 0.23.0",
  "ident_case",
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "rustversion",
@@ -2574,7 +2574,7 @@ dependencies = [
 [[package]]
 name = "brush-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "brush-types",
  "bytemuck",
@@ -2609,7 +2609,7 @@ dependencies = [
 [[package]]
 name = "brush-types"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "dyn-any",
@@ -2770,31 +2770,11 @@ dependencies = [
 
 [[package]]
 name = "bzip2"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdb116a6ef3f6c3698828873ad02c3014b3c85cadb88496095628e3ef1e347f8"
-dependencies = [
- "bzip2-sys",
- "libc",
-]
-
-[[package]]
-name = "bzip2"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
 dependencies = [
  "libbz2-rs-sys",
-]
-
-[[package]]
-name = "bzip2-sys"
-version = "0.1.13+1.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "225bff33b2141874fe80d71e07d6eec4f85c5c216453dd96388240f96e1acc14"
-dependencies = [
- "cc",
- "pkg-config",
 ]
 
 [[package]]
@@ -3946,7 +3926,7 @@ version = "0.4.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef8a506ec4b81c460798f572caead636d57d3d7e940f998160f52bd254bf2d23"
 dependencies = [
- "bzip2 0.6.1",
+ "bzip2",
  "compression-core",
  "deflate64",
  "flate2",
@@ -4041,12 +4021,6 @@ dependencies = [
  "quote",
  "unicode-xid",
 ]
-
-[[package]]
-name = "constant_time_eq"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "245097e9a4535ee1e3e3931fcfcd55a796a44c643e8596ff6566d68f09b87bbc"
 
 [[package]]
 name = "constant_time_eq"
@@ -4311,7 +4285,7 @@ dependencies = [
 [[package]]
 name = "core-types"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -5304,7 +5278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5842,7 +5816,7 @@ dependencies = [
 [[package]]
 name = "document-container"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "futures 0.3.32",
  "js-sys",
@@ -5854,7 +5828,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "zip 8.6.0",
+ "zip",
 ]
 
 [[package]]
@@ -5869,7 +5843,7 @@ dependencies = [
 [[package]]
 name = "document-format"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "document-container",
@@ -5887,7 +5861,7 @@ dependencies = [
 [[package]]
 name = "document-graph-storage"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "blake3",
  "core-types",
@@ -6006,7 +5980,7 @@ dependencies = [
 [[package]]
 name = "dyn-any"
 version = "0.3.1"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "dyn-any-derive",
  "glam 0.33.12",
@@ -6016,7 +5990,7 @@ dependencies = [
 [[package]]
 name = "dyn-any-derive"
 version = "0.3.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8822,7 +8796,7 @@ dependencies = [
 [[package]]
 name = "graph-craft"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "brush-nodes",
  "core-types",
@@ -8853,7 +8827,7 @@ dependencies = [
 [[package]]
 name = "graphene-application-io"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "blake3",
  "core-types",
@@ -8871,7 +8845,7 @@ dependencies = [
 [[package]]
 name = "graphene-canvas-utils"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "dyn-any",
@@ -8889,7 +8863,7 @@ dependencies = [
 [[package]]
 name = "graphene-core"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "dyn-any",
@@ -8905,7 +8879,7 @@ dependencies = [
 [[package]]
 name = "graphene-hash"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "glam 0.33.12",
  "graphene-hash-derive",
@@ -8914,7 +8888,7 @@ dependencies = [
 [[package]]
 name = "graphene-hash-derive"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8924,7 +8898,7 @@ dependencies = [
 [[package]]
 name = "graphene-resource"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "blake3",
  "core-types",
@@ -8936,7 +8910,7 @@ dependencies = [
 [[package]]
 name = "graphene-std"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "base64 0.22.1",
  "blending-nodes",
@@ -8973,7 +8947,7 @@ dependencies = [
 [[package]]
 name = "graphic-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "brush-types",
  "core-types",
@@ -8990,7 +8964,7 @@ dependencies = [
 [[package]]
 name = "graphic-types"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "brush-types",
  "core-types",
@@ -9039,7 +9013,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "vector-types",
- "zip 9.0.5",
+ "zip",
 ]
 
 [[package]]
@@ -9092,7 +9066,7 @@ dependencies = [
 [[package]]
 name = "graphite-editor"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
@@ -9131,13 +9105,13 @@ dependencies = [
  "vello",
  "wasm-bindgen-futures",
  "web-sys",
- "zip 8.6.0",
+ "zip",
 ]
 
 [[package]]
 name = "graphite-proc-macros"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "convert_case 0.8.0",
  "proc-macro2",
@@ -9792,7 +9766,7 @@ dependencies = [
  "hyper-util",
  "log",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -10295,7 +10269,7 @@ dependencies = [
 [[package]]
 name = "interpreted-executor"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "dyn-any",
@@ -10384,7 +10358,7 @@ checksum = "469fb0b9cefa57e3ef31275ee7cacb78f2fdca44e4765491884a2b119d4eb130"
 [[package]]
 name = "ipsum"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 
 [[package]]
 name = "iroh-base"
@@ -11358,7 +11332,7 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.3.26"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
  "cxx",
  "glib",
@@ -11469,7 +11443,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 [[package]]
 name = "livekit"
 version = "0.7.32"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
  "base64 0.22.1",
  "bmrng",
@@ -11484,7 +11458,7 @@ dependencies = [
  "livekit-runtime",
  "log",
  "parking_lot",
- "prost 0.12.6",
+ "prost 0.14.6",
  "semver",
  "serde",
  "serde_json",
@@ -11495,9 +11469,9 @@ dependencies = [
 [[package]]
 name = "livekit-api"
 version = "0.4.14"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
- "base64 0.21.7",
+ "base64 0.22.1",
  "futures-util",
  "http 1.3.1",
  "livekit-protocol",
@@ -11505,10 +11479,10 @@ dependencies = [
  "log",
  "parking_lot",
  "pbjson-types",
- "prost 0.12.6",
+ "prost 0.14.6",
  "rand 0.9.4",
  "reqwest 0.12.24",
- "rustls-native-certs 0.6.3",
+ "rustls-native-certs",
  "scopeguard",
  "serde",
  "sha2 0.10.9",
@@ -11522,14 +11496,14 @@ dependencies = [
 [[package]]
 name = "livekit-protocol"
 version = "0.7.1"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
  "futures-util",
  "livekit-runtime",
  "parking_lot",
  "pbjson",
  "pbjson-types",
- "prost 0.12.6",
+ "prost 0.14.6",
  "serde",
  "thiserror 1.0.69",
  "tokio",
@@ -11538,7 +11512,7 @@ dependencies = [
 [[package]]
 name = "livekit-runtime"
 version = "0.4.0"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
  "tokio",
  "tokio-stream",
@@ -12059,7 +12033,7 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 [[package]]
 name = "math-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "glam 0.33.12",
@@ -12074,7 +12048,7 @@ dependencies = [
 [[package]]
 name = "math-parser"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "chumsky",
  "num-complex",
@@ -12719,10 +12693,10 @@ dependencies = [
  "libc",
  "log",
  "openssl",
- "openssl-probe 0.2.1",
+ "openssl-probe",
  "openssl-sys",
  "schannel",
- "security-framework 3.5.1",
+ "security-framework",
  "security-framework-sys",
  "tempfile",
 ]
@@ -12870,7 +12844,7 @@ dependencies = [
 [[package]]
 name = "no-std-types"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "bytemuck",
  "dyn-any",
@@ -12889,7 +12863,7 @@ dependencies = [
 [[package]]
 name = "node-macro"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "convert_case 0.8.0",
  "indoc",
@@ -13735,7 +13709,7 @@ dependencies = [
  "md-5",
  "num",
  "num-bigint-dig 0.9.1",
- "pbkdf2 0.12.2",
+ "pbkdf2",
  "serde",
  "serde_bytes",
  "sha2 0.10.9",
@@ -13898,12 +13872,6 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
-
-[[package]]
-name = "openssl-probe"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
 
 [[package]]
 name = "openssl-probe"
@@ -14191,17 +14159,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ffd90b3f3b6477db7478016b9efb1b7e9d38eafd095f0542fe0ec2ea884a13"
 
 [[package]]
-name = "password-hash"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7676374caaee8a325c9e7a2ae557f216c5563a171d6997b0ef8a65af35147700"
-dependencies = [
- "base64ct",
- "rand_core 0.6.4",
- "subtle",
-]
-
-[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14226,7 +14183,7 @@ dependencies = [
 [[package]]
 name = "path-bool-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "glam 0.33.12",
@@ -14278,51 +14235,39 @@ dependencies = [
 
 [[package]]
 name = "pbjson"
-version = "0.6.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1030c719b0ec2a2d25a5df729d6cff1acf3cc230bf766f4f97833591f7577b90"
+checksum = "e8edd1efdd8ab23ba9cb9ace3d9987a72663d5d7c9f74fa00b51d6213645cf6c"
 dependencies = [
- "base64 0.21.7",
+ "base64 0.22.1",
  "serde",
 ]
 
 [[package]]
 name = "pbjson-build"
-version = "0.6.2"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2580e33f2292d34be285c5bc3dba5259542b083cfad6037b6d70345f24dcb735"
+checksum = "2ed4d5c6ae95e08ac768883c8401cf0e8deb4e6e1d6a4e1fd3d2ec4f0ec63200"
 dependencies = [
- "heck 0.4.1",
- "itertools 0.11.0",
- "prost 0.12.6",
- "prost-types 0.12.6",
+ "heck 0.5.0",
+ "itertools 0.14.0",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
 ]
 
 [[package]]
 name = "pbjson-types"
-version = "0.6.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18f596653ba4ac51bdecbb4ef6773bc7f56042dc13927910de1684ad3d32aa12"
+checksum = "a14e2757d877c0f607a82ce1b8560e224370f159d66c5d52eb55ea187ef0350e"
 dependencies = [
  "bytes 1.11.1",
  "chrono",
  "pbjson",
  "pbjson-build",
- "prost 0.12.6",
- "prost-build 0.12.6",
+ "prost 0.14.6",
+ "prost-build 0.14.6",
  "serde",
-]
-
-[[package]]
-name = "pbkdf2"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83a0692ec44e4cf1ef28ca317f14f8f07da2d95ec3fa01f86e4467b725e60917"
-dependencies = [
- "digest 0.10.7",
- "hmac",
- "password-hash",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -15432,7 +15377,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "preprocessor"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "graph-craft",
  "graphene-std",
@@ -15483,6 +15428,16 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -15874,12 +15829,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.12.6"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deb1435c188b76130da55f17a466d252ff7b1418b2ad3e037d127b94e3411f29"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
 dependencies = [
  "bytes 1.11.1",
- "prost-derive 0.12.6",
+ "prost-derive 0.14.6",
 ]
 
 [[package]]
@@ -15904,22 +15859,20 @@ dependencies = [
 
 [[package]]
 name = "prost-build"
-version = "0.12.6"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22505a5c94da8e3b7c2996394d1c933236c4d743e81a410bcca4e6989fc066a4"
+checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
- "bytes 1.11.1",
  "heck 0.5.0",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
- "once_cell",
- "petgraph 0.6.5",
- "prettyplease",
- "prost 0.12.6",
- "prost-types 0.12.6",
+ "petgraph 0.8.3",
+ "prettyplease 0.3.0",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
  "regex",
- "syn 2.0.117",
+ "syn 3.0.3",
  "tempfile",
 ]
 
@@ -15938,12 +15891,12 @@ dependencies = [
 
 [[package]]
 name = "prost-derive"
-version = "0.12.6"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81bddcdb20abf9501610992b6759a4c888aef7d1a7247ef75e2404275ac24af1"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -15961,11 +15914,11 @@ dependencies = [
 
 [[package]]
 name = "prost-types"
-version = "0.12.6"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9091c90b0a32608e984ff2fa4091273cbdd755d54935c51d520887f4a1dbd5b0"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
- "prost 0.12.6",
+ "prost 0.14.6",
 ]
 
 [[package]]
@@ -16459,7 +16412,7 @@ checksum = "973443cf09a9c8656b574a866ab68dfa19f0867d0340648c7d2f6a71b8a8ea68"
 [[package]]
 name = "raster-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "bytemuck",
  "core-types",
@@ -16486,7 +16439,7 @@ dependencies = [
 [[package]]
 name = "raster-types"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -17025,7 +16978,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 [[package]]
 name = "rendering"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "base64 0.22.1",
  "brush-types",
@@ -17051,7 +17004,7 @@ dependencies = [
 [[package]]
 name = "repeat-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "dyn-any",
@@ -17183,7 +17136,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -17673,26 +17626,14 @@ dependencies = [
 
 [[package]]
 name = "rustls-native-certs"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9aace74cb666635c918e9c12bc0d348266037aa8eb599b5cba565709a8dff00"
-dependencies = [
- "openssl-probe 0.1.6",
- "rustls-pemfile 1.0.4",
- "schannel",
- "security-framework 2.11.1",
-]
-
-[[package]]
-name = "rustls-native-certs"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "612460d5f7bea540c490b2b6395d8e34a953e52b491accd6c86c8164c5932a63"
 dependencies = [
- "openssl-probe 0.2.1",
+ "openssl-probe",
  "rustls-pki-types",
  "schannel",
- "security-framework 3.5.1",
+ "security-framework",
 ]
 
 [[package]]
@@ -17735,10 +17676,10 @@ dependencies = [
  "log",
  "once_cell",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "rustls-platform-verifier-android",
  "rustls-webpki",
- "security-framework 3.5.1",
+ "security-framework",
  "security-framework-sys",
  "webpki-root-certs 0.26.11",
  "windows-sys 0.59.0",
@@ -17756,10 +17697,10 @@ dependencies = [
  "log",
  "once_cell",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "rustls-platform-verifier-android",
  "rustls-webpki",
- "security-framework 3.5.1",
+ "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.10",
  "windows-sys 0.61.2",
@@ -18209,19 +18150,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
 dependencies = [
  "zeroize",
-]
-
-[[package]]
-name = "security-framework"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
-dependencies = [
- "bitflags 2.13.1",
- "core-foundation 0.9.4",
- "core-foundation-sys",
- "libc",
- "security-framework-sys",
 ]
 
 [[package]]
@@ -20981,7 +20909,7 @@ dependencies = [
 [[package]]
 name = "text-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "convert_case 0.8.0",
  "core-types",
@@ -21466,7 +21394,7 @@ dependencies = [
  "futures-util",
  "log",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -21801,13 +21729,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fb391ac70462b3097a755618fbf9c8f95ecc1eb379a414f7b46f202ed10db1f"
 dependencies = [
  "cc",
- "windows-targets 0.48.5",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
 name = "transform-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "glam 0.33.12",
@@ -22206,9 +22134,9 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typeid"
@@ -22669,7 +22597,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vector-nodes"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "core-types",
  "delaunator",
@@ -22691,7 +22619,7 @@ dependencies = [
 [[package]]
 name = "vector-types"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
@@ -23762,7 +23690,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sys"
 version = "0.3.23"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
  "cc",
  "cxx",
@@ -23776,7 +23704,7 @@ dependencies = [
 [[package]]
 name = "webrtc-sys-build"
 version = "0.3.13"
-source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=d0e27be0cdad89eadab3e36207cda0a2b6e359ee#d0e27be0cdad89eadab3e36207cda0a2b6e359ee"
+source = "git+https://github.com/zed-industries/livekit-rust-sdks?rev=67115b4dbbecb8ffef630688f5a0006f5facde7a#67115b4dbbecb8ffef630688f5a0006f5facde7a"
 dependencies = [
  "anyhow",
  "fs2",
@@ -23784,7 +23712,7 @@ dependencies = [
  "reqwest 0.12.24",
  "scratch",
  "semver",
- "zip 0.6.6",
+ "zip",
 ]
 
 [[package]]
@@ -23896,7 +23824,7 @@ dependencies = [
 [[package]]
 name = "wgpu-executor"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -23981,7 +23909,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "0.0.0"
-source = "git+https://github.com/GraphiteEditor/Graphite?rev=28ed22824fae8828756f6f4163db62f3585f21e0#28ed22824fae8828756f6f4163db62f3585f21e0"
+source = "git+https://github.com/asvegah/Graphite?rev=9d89a61973f955b29ded6984b135869abb8f516d#9d89a61973f955b29ded6984b135869abb8f516d"
 dependencies = [
  "wgpu",
 ]
@@ -25081,7 +25009,7 @@ dependencies = [
  "anyhow",
  "heck 0.5.0",
  "indexmap 2.14.0",
- "prettyplease",
+ "prettyplease 0.2.37",
  "syn 2.0.117",
  "wasm-metadata 0.227.1",
  "wit-bindgen-core 0.41.0",
@@ -25097,7 +25025,7 @@ dependencies = [
  "anyhow",
  "heck 0.5.0",
  "indexmap 2.14.0",
- "prettyplease",
+ "prettyplease 0.2.37",
  "syn 2.0.117",
  "wasm-metadata 0.244.0",
  "wit-bindgen-core 0.51.0",
@@ -25125,7 +25053,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ad19eec017904e04c60719592a803ee5da76cb51c81e3f6fbf9457f59db49799"
 dependencies = [
  "anyhow",
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -25140,7 +25068,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c0f9bfd77e6a48eccf51359e3ae77140a7f50b1e2ebfe62422d8afdaffab17a"
 dependencies = [
  "anyhow",
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -26034,7 +25962,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
- "rustls-native-certs 0.8.3",
+ "rustls-native-certs",
  "rustls-pemfile 2.2.0",
  "rustls-pki-types",
  "serde",
@@ -26319,49 +26247,18 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "0.6.6"
+version = "9.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "760394e246e4c28189f19d488c058bf16f564016aefac5d32bb1f3b51d5e9261"
-dependencies = [
- "aes",
- "byteorder",
- "bzip2 0.4.4",
- "constant_time_eq 0.1.5",
- "crc32fast",
- "crossbeam-utils",
- "flate2",
- "hmac",
- "pbkdf2 0.11.0",
- "sha1",
- "time",
- "zstd",
-]
-
-[[package]]
-name = "zip"
-version = "8.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+checksum = "1156b39d142a34b999c2310a50455e0cb3760bf7efad0122f796d813bee26ccb"
 dependencies = [
  "crc32fast",
  "flate2",
- "indexmap 2.14.0",
- "memchr",
- "typed-path",
-]
-
-[[package]]
-name = "zip"
-version = "9.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
-dependencies = [
- "crc32fast",
- "flate2",
+ "getrandom 0.4.1",
  "indexmap 2.14.0",
  "memchr",
  "nix 0.31.3",
  "typed-path",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
