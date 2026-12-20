@@ -301,27 +301,27 @@ publish = false
 edition = "2024"
 
 [workspace.dependencies]
-graphite-math-parser = { package = "math-parser", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
+graphite-math-parser = { package = "math-parser", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
 graphite-glam = { package = "glam", version = "=0.33.12", default-features = false }
 graphics_ui = { path = "crates/graphics_ui" }
 graphics_core = { path = "crates/graphics_core" }
-graphite-math-nodes = { package = "math-nodes", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
-graphite-core-types = { package = "core-types", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
-graphite-resource = { package = "graphene-resource", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-editor = { git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-document-container = { package = "document-container", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-document-format = { package = "document-format", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-document-graph-storage = { package = "document-graph-storage", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-graph-craft = { package = "graph-craft", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-preprocessor = { package = "preprocessor", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-interpreted-executor = { package = "interpreted-executor", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-std = { package = "graphene-std", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-graphic-nodes = { package = "graphic-nodes", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
-graphite-raster-types = { package = "raster-types", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
-graphite-raster-nodes = { package = "raster-nodes", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
-graphite-graphic-types = { package = "graphic-types", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-rendering = { package = "rendering", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0", default-features = false }
-graphite-vector-types = { package = "vector-types", git = "https://github.com/GraphiteEditor/Graphite", rev = "28ed22824fae8828756f6f4163db62f3585f21e0" }
+graphite-math-nodes = { package = "math-nodes", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
+graphite-core-types = { package = "core-types", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
+graphite-resource = { package = "graphene-resource", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-editor = { git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-document-container = { package = "document-container", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-document-format = { package = "document-format", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-document-graph-storage = { package = "document-graph-storage", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-graph-craft = { package = "graph-craft", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-preprocessor = { package = "preprocessor", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-interpreted-executor = { package = "interpreted-executor", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-std = { package = "graphene-std", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-graphic-nodes = { package = "graphic-nodes", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
+graphite-raster-types = { package = "raster-types", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
+graphite-raster-nodes = { package = "raster-nodes", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
+graphite-graphic-types = { package = "graphic-types", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-rendering = { package = "rendering", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d", default-features = false }
+graphite-vector-types = { package = "vector-types", git = "https://github.com/asvegah/Graphite", rev = "9d89a61973f955b29ded6984b135869abb8f516d" }
 graphite-skrifa = { package = "skrifa", version = "=0.42.1" }
 
 #
@@ -1077,11 +1077,11 @@ async-process = { git = "https://github.com/zed-industries/async-process.git", r
 async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
 windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
 calloop = { git = "https://github.com/zed-industries/calloop" }
-livekit = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "d0e27be0cdad89eadab3e36207cda0a2b6e359ee" }
-libwebrtc = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "d0e27be0cdad89eadab3e36207cda0a2b6e359ee" }
+livekit = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "67115b4dbbecb8ffef630688f5a0006f5facde7a" }
+libwebrtc = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "67115b4dbbecb8ffef630688f5a0006f5facde7a" }
 notify = { git = "https://github.com/zed-industries/notify", rev = "0890bbb8ca40a4b5d1f67031698dd7918b37d991" }
 notify-types = { git = "https://github.com/zed-industries/notify", rev = "0890bbb8ca40a4b5d1f67031698dd7918b37d991" }
-webrtc-sys = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "d0e27be0cdad89eadab3e36207cda0a2b6e359ee" }
+webrtc-sys = { git = "https://github.com/zed-industries/livekit-rust-sdks", rev = "67115b4dbbecb8ffef630688f5a0006f5facde7a" }
 
 [profile.dev]
 split-debuginfo = "unpacked"

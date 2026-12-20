@@ -40,10 +40,10 @@ sim_media.workspace = true
 lzma-rust2 = { version = "=0.16.2", default-features = false, features = ["std", "xz"] }
 tar = { version = "=0.4.44", default-features = false }
 thiserror.workspace = true
-zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 base64.workspace = true
 
 [package.metadata.graphite]
-source-revision = "28ed22824fae8828756f6f4163db62f3585f21e0"
+source-revision = "9d89a61973f955b29ded6984b135869abb8f516d"
